@@ -14,9 +14,8 @@ done
 root=$1
 [[ -d $root/settings && ! -L $root && ! -L $root/settings ]] || { echo 'not a plausible user folder' >&2; exit 1; }
 logical=$(cd "$root" && pwd -L)
-physical=$(cd "$root" && pwd -P)
-[[ $logical == "$physical" ]] || { echo 'refusing a symlinked user folder' >&2; exit 1; }
-root=$physical
+[[ ! -L $logical ]] || { echo 'refusing a symlinked user folder' >&2; exit 1; }
+root=$(cd "$root" && pwd -P)
 record=$root/arcade-playtest-installed
 [[ ! -L $record ]] || { echo "bad install record: symlink" >&2; exit 1; }
 old=()

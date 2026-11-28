@@ -65,6 +65,12 @@ for path in "$root/link" "$root/link/" "$root/link//" "$root/link/."; do
  if bash "$installer" "$path" 2>"$root/error"; then exit 1; fi
  test -s "$root/error"
 done
+mkdir -p "$root/real/current/settings"
+ln -s "$root/real" "$root/parent-link"
+bash "$installer" "$root/parent-link/current"
+test -f "$root/real/current/lua/ge/extensions/arcadePlaytest.lua"
+bash "$installer" --remove "$root/parent-link/current"
+test ! -e "$root/real/current/arcade-playtest-installed"
 if bash "$installer" --suites 2>"$root/error"; then exit 1; fi
 grep -Fq 'missing --suites directory' "$root/error"
 ln -s target "$root/clean/arcade-playtest-installed"
