@@ -31,7 +31,7 @@ return function(h)
 end
 ```
 
-A custom step has `name`, optional `timeout`, `enter(ctx)`, `poll(ctx)`, `onTimeout(ctx)` and `fatal`. Poll returns true to advance, `"abort"` to stop, or nil to continue. A timeout fails the step, calls `onTimeout`, and stops if fatal. Poll errors fail the step and also stop if fatal. An unanswered question is skipped.
+A custom step has `name`, optional `timeout`, `enter(ctx)`, `poll(ctx)`, `onTimeout(ctx)` and `fatal`. Only a literal `true` advances the step; other truthy values do not. Poll returns true to advance, `"abort"` to stop, or nil to continue. A timeout fails the step, calls `onTimeout`, and stops if fatal. Poll errors fail the step and also stop if fatal. An unanswered question is skipped when its timeout expires. An ask without a timeout waits until answered or the run is stopped.
 
 The context offers `pass(name, detail)`, `fail(name, detail)`, `check(name, ok, detail)`, `note(text)`, `send(event, payload)`, `listen(event, fn)`, `events(event)`, `toast(text, ttl)`, `elapsed()`, `t` and shared `state`. Events contain `at` and `data`; listeners are removed when the run ends. String event payloads that decode to tables are decoded before delivery.
 

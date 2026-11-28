@@ -14,4 +14,16 @@ ext.run('demo'); ext.onUpdate(0); assert(handlers.event); ext.stop(); assert(rem
 assert(files['settings/arcade-playtest/demo.txt']:find('PASS check: ok',1,true))
 assert(files['settings/arcade-playtest/demo.txt']:find('Summary: 1 PASS',1,true))
 ext.run('demo'); ext.onUpdate(0); ext.onExtensionUnloaded(); assert(removed.event and cleaned==2)
+local required=0
+for _,name in ipairs({'bad-name','..'}) do
+ package.preload['arcadePlaytest/suites/'..name]=function() required=required+1; return {} end
+ files={}; ext.run(name); assert(required==0 and next(files)==nil)
+end
+ext.run('demo'); assert(files['settings/arcade-playtest/demo.txt']:match('^Suite demo started %d%d%d%d%-%d%d%-%d%d %d%d:%d%d:%d%d\n'))
+ext.onUpdate(0); assert(files['settings/arcade-playtest/demo.txt']:find('PASS check',1,true)); ext.run('demo'); assert(not files['settings/arcade-playtest/demo.txt']:find('PASS check',1,true)); ext.stop()
+local sent
+TriggerServerEvent=function(e,p) sent=p end
+package.preload['arcadePlaytest/suites/send']=function() return {{name='send',enter=function(c) c.send('event') end}} end
+ext.run('send'); ext.onUpdate(0); assert(sent=='')
+
 print('extension tests passed')

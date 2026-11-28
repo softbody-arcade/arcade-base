@@ -7,7 +7,7 @@ local env = {
  listen = function(e, f) handlers[e] = f end,
  remove = function(e) removed[e] = true end,
  send = function() end, toast = function() end,
- decode = function(s) if s == 'json' then return {value=1} end end,
+ decode = function(s) if s == '{}'  then return {value=1} end end,
 }
 local r = runner.new(env)
 local order = {}
@@ -17,7 +17,7 @@ r:start('suite', {
  {name='second', timeout=1, poll=function(c) order[#order+1]=2; return true end},
  h.ask('question', 'Continue?', 2),
 })
-r:update(0); handlers.event('json'); r:update(0); r:update(0); r:answer('pass', 'yes'); r:update(0)
+r:update(0); handlers.event('{}'); r:update(0); r:update(0); r:answer('pass', 'yes'); r:update(0)
 assert(order[1] == 1 and order[2] == 2 and removed.event)
 assert(r.counts.pass == 2 and r.counts.fail == 0 and r.counts.skip == 0)
 assert(lines[#lines]:find('PASS') and statuses[#statuses].question == nil)
@@ -32,7 +32,6 @@ r:update(0); r:update(1); assert(timed and r.counts.fail == 1 and not r.running)
 r:start('suite', {{name='error',poll=function() error('broken') end}, {name='abort',poll=function() return 'abort' end}})
 r:update(0); r:update(0); assert(r.counts.fail == 1 and not r.running)
 r:start('suite', {h.action('listen',function(c) c:listen('stop',function() end) end), h.wait('wait', 2)}); r:update(0); r:stop(); assert(removed.stop)
-print('runner tests passed')
 for _, ending in ipairs({'finish','stop','abort','fatal'}) do
  local calls=0
  local steps={h.action('listen',function(c) c.listen('cleanup-event',function() end) end)}
@@ -49,3 +48,31 @@ local steps={h.action('done',function() end)}
 steps.cleanup=function() error('cleanup broke') end
 r:start('cleanup',steps); r:update(0)
 assert(r.counts.fail==1 and lines[#lines-1]:find('FAIL suite cleanup',1,true) and lines[#lines]:find('1 FAIL',1,true))
+local callbacks, saved, captured = 0
+r:start('listeners', {h.action('listen',function(c)
+ captured=c; c.listen('same',function() callbacks=callbacks+1 end); c.listen('same',function() callbacks=callbacks+1 end)
+ end),h.wait('wait',5)})
+r:update(0); saved=handlers.same; saved('{}'); assert(#captured.events('same')==1 and callbacks==2)
+r:stop(); local n=#lines; saved('{}'); captured.pass('late'); assert(#lines==n and callbacks==2)
+r:start('next',{h.wait('waiting',1)}); saved('{}'); assert(callbacks==2); r:stop()
+local after=false
+r:start('abort',{{name='abort',poll=function() return 'abort' end},h.action('never',function() after=true end)}); r:update(0); r:update(0); assert(not after)
+for _, callback in ipairs({'enter','poll'}) do
+ local s={name=callback,timeout=2}; s[callback]=function() r:stop() end
+ r:start('stop', {s}); assert(pcall(function() r:update(0) end) and not r.running)
+end
+r:start('bad',{true,h.action('after',function() after=true end)}); r:update(0); r:update(0); assert(r.counts.fail==1 and after)
+local elapsed
+local early={h.wait('wait',1)}; early.cleanup=function(c) elapsed=c.elapsed() end
+r:start('early',early); r:stop(); assert(elapsed==0)
+r:start('empty',{}); r:update(0); assert(statuses[#statuses].index==0)
+r:start('timeouts',{{name='slow',timeout=1,poll=function() end},h.action('after',function() after=true end)})
+after=false; r:update(0); r:update(1); assert(lines[#lines]=='FAIL slow: timed out after 1 s'); r:update(0); assert(after)
+r:start('ask',{h.ask('ask','Really?',1)}); r:update(0); assert(statuses[#statuses].question=='Really?'); r:update(1); assert(lines[#lines-1]=='SKIP ask: no answer')
+local decodeCalls=0
+local oldDecode=env.decode
+env.decode=function(s) decodeCalls=decodeCalls+1; return oldDecode(s) end
+local received={}
+r:start('decode',{h.action('listen',function(c) c.listen('raw',function(d) received[#received+1]=d end) end),h.wait('wait',1)})
+r:update(0); handlers.raw('plain'); handlers.raw(' {}'); assert(decodeCalls==1 and received[1]=='plain'); r:stop()
+print('runner tests passed')

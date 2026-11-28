@@ -6,7 +6,7 @@ local env = {
   status=function(s) guihooks.trigger('ArcadePlaytestStatus',s) end,
   listen=function(e,fn) AddEventHandler(e,fn,'arcadePlaytest') end,
   remove=function(e) RemoveEventHandler(e,'arcadePlaytest') end,
-  send=function(e,p) TriggerServerEvent(e,type(p)=='string' and p or jsonEncode(p)) end,
+  send=function(e,p) TriggerServerEvent(e,p==nil and '' or (type(p)=='string' and p or jsonEncode(p))) end,
   decode=function(s) return jsonDecode(s) end,
   toast=function(s,ttl) ui_message(s,ttl or 10,'arcade-playtest') end,
 }
