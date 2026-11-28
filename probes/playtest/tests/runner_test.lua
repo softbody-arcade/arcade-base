@@ -111,6 +111,7 @@ r:update(0); assert(statuses[#statuses].description=='Waiting for weather' and s
 r:update(3); r:status(); assert(statuses[#statuses].remaining==7)
 live.say('round ended'); assert(statuses[#statuses].say=='round ended' and lines[#lines]=='NOTE round ended')
 live:fail('check','broken'); assert(statuses[#statuses].reason=='broken')
+live.say('after fail'); assert(statuses[#statuses].reasonLine=='FAIL check: broken')
 live:skip('check','missing'); assert(statuses[#statuses].reason=='missing' and statuses[#statuses].reasonLine=='SKIP check: missing')
 live.say('next thing'); assert(statuses[#statuses].reason=='missing' and statuses[#statuses].reasonLine=='SKIP check: missing')
 live:pass('check'); assert(statuses[#statuses].reason==nil and statuses[#statuses].reasonLine==nil)
