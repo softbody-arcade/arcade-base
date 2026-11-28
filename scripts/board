@@ -226,6 +226,8 @@ resolve_version() {
 }
 apply_version() {
   load_issue_version "$1"
+  [[ $issue_state == OPEN ]] || return 0
+  if [[ $chosen_how != given ]] && open_issue_version; then chosen=$issue_ms_title chosen_how=kept; fi
   ensure_milestone "$chosen"
   if [[ $issue_ms_title != "$chosen" ]]; then issue edit "$1" --milestone "$chosen" >/dev/null; fi
   echo "Version: $chosen ($chosen_how)"

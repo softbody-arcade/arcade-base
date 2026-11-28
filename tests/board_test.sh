@@ -153,13 +153,18 @@ case "$*" in
     touch "$LOG.state"
     edited=$(sed -n "s|^issue edit $id --milestone \([^ ]*\) --repo $repo_key\$|\1|p; s|^issue edit $id --remove-milestone --repo $repo_key\$|__none__|p" "$LOG.state" | tail -n 1)
     milestones=${MILESTONES:-'{"softbody-arcade/arcade-base":[{"number":1,"title":"1.0.0","state":"open"}]}'}
-    jq -n --arg id "$id" --arg repo "$repo_key" --arg state "${ISSUE_STATE:-${STATE:-OPEN}}" \
+    reads=$(grep -Ec "^api repos/$repo_key/issues/$id( |\$)" "$LOG" || true)
+    race= race_closed=
+    if [[ $reads -gt ${RACE_AFTER:-2} ]]; then race=${RACE_MS:-} race_closed=${RACE_CLOSED:-}; fi
+    jq -n --arg race "$race" --arg race_closed "$race_closed" --arg id "$id" --arg repo "$repo_key" --arg state "${ISSUE_STATE:-${STATE:-OPEN}}" \
       --arg title "${MS_TITLE-1.0.0}" --arg msstate "${MS_STATE-OPEN}" --arg none "${MS_NONE:-}" \
       --arg edited "$edited" --argjson issues "$ISSUES" --argjson milestones "$milestones" '
       ({state:($state|ascii_downcase), milestone:(if $none == "1" then null else {title:$title,state:($msstate|ascii_downcase)} end)}
        + ($issues[($repo + "#" + $id)] // {})
        | if $edited == "__none__" then .milestone = null elif $edited != "" then .milestone = ([$milestones[$repo][]? | select(.title == $edited)][0] // {title:$edited,state:"open"}) else . end)
-      + {id:123} + (if $id == "33" then {pull_request:{url:"https://example.com/pr"}} else {} end)' | api_response "${@:3}"
+      + {id:123} + (if $id == "33" then {pull_request:{url:"https://example.com/pr"}} else {} end)
+      | if $race != "" then .milestone = {title:$race,state:"open"} else . end
+      | if $race_closed == "1" then .state = "closed" else . end' | api_response "${@:3}"
     ;;
   'pr view '*--json\ body*) echo "${BODY:-}" ;;
   'issue edit '*--milestone*)
@@ -365,6 +370,17 @@ earliest_version 2.0.0 18446744073709551617.0.0 2.0.0
 [[ ! -e $tmp/pwned ]]
 fresh
 LANE=Inbox MS_TITLE=Later MILESTONES=$(open_versions Later 1.3.0) expect 0 'Version: 1.3.0 (defaulted)' triage 1 task High
+# A maintainer sets a version between the script's first and second read: an implicit choice never overwrites it,
+# an explicit --milestone does, and a card closed meanwhile is left alone.
+fresh
+LANE=Inbox MS_NONE=1 RACE_MS=1.4.0 MILESTONES=$(open_versions 1.3.0 1.4.0) expect 0 'Version: 1.4.0 (kept)' triage 1 task High
+absent 'issue edit 1 --milestone'
+fresh
+LANE=Inbox MS_NONE=1 RACE_MS=1.4.0 MILESTONES=$(open_versions 1.3.0 1.4.0) expect 0 'Version: 1.3.0 (given)' triage 1 task High --milestone 1.3.0
+wrote 'issue edit 1 --milestone 1.3.0'
+fresh
+LANE=Inbox MS_NONE=1 RACE_CLOSED=1 MILESTONES=$(open_versions 1.3.0) expect 0 '' triage 1 task High
+absent 'issue edit 1 --milestone'
 fresh
 versions=$(open_versions 1.3.0 1.4.0)
 MS_TITLE=1.4.0 MILESTONES=$versions expect 0 'Version: 1.4.0 (kept)' triage 1 task High
