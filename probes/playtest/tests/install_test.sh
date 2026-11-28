@@ -20,10 +20,22 @@ rm -rf "$root/user/lua" "$root/user/ui"
 bash "$installer" --suites "$root/suites" "$root/user"
 cp -a "$root/user" "$root/before"
 mkdir -p "$root/bin"
+real_cp=$(command -v cp)
+export real_cp
+printf "return { changed = true }\n" > "$root/suites/demo.lua"
 cat > "$root/bin/cp" <<'SCRIPT'
 #!/bin/bash
 case "${*: -1}" in */user/ui/modules/apps/ArcadePlaytest/app.json) exit 1;; esac
-exec /usr/bin/cp "$@"
+exec "$real_cp" "$@"
+SCRIPT
+chmod +x "$root/bin/cp"
+if PATH="$root/bin:$PATH" bash "$installer" --suites "$root/suites" "$root/user" 2>"$root/error"; then exit 1; fi
+diff -r "$root/before" "$root/user"
+test -z "$(find "$root/user" -maxdepth 1 -name '.arcade-playtest.*' -print)"
+cat > "$root/bin/cp" <<'SCRIPT'
+#!/bin/bash
+if [[ ${1:-} == -p ]]; then exit 1; fi
+exec "$real_cp" "$@"
 SCRIPT
 chmod +x "$root/bin/cp"
 if PATH="$root/bin:$PATH" bash "$installer" --suites "$root/suites" "$root/user" 2>"$root/error"; then exit 1; fi
@@ -47,7 +59,19 @@ if bash "$installer" --suites "$root/bad-suites" "$root/user" 2>"$root/error"; t
 test -s "$root/error"
 if bash "$installer" --remove --suites "$root/suites" "$root/user" 2>"$root/error"; then exit 1; fi
 test -s "$root/error"
-ln -s "$root/user" "$root/link"
-if bash "$installer" "$root/link/" 2>"$root/error"; then exit 1; fi
-test -s "$root/error"
+mkdir -p "$root/clean/settings"
+ln -s "$root/clean" "$root/link"
+for path in "$root/link" "$root/link/" "$root/link//" "$root/link/."; do
+ if bash "$installer" "$path" 2>"$root/error"; then exit 1; fi
+ test -s "$root/error"
+done
+if bash "$installer" --suites 2>"$root/error"; then exit 1; fi
+grep -Fq 'missing --suites directory' "$root/error"
+ln -s target "$root/clean/arcade-playtest-installed"
+if bash "$installer" "$root/clean" 2>"$root/error"; then exit 1; fi
+grep -Fq 'bad install record: symlink' "$root/error"
+rm "$root/clean/arcade-playtest-installed"
+mkdir -p "$root/clean/lua/ge/extensions/arcadePlaytest.lua"
+if bash "$installer" "$root/clean" 2>"$root/error"; then exit 1; fi
+grep -Fq 'target is a directory' "$root/error"
 echo 'installer tests passed'

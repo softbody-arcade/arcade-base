@@ -14,7 +14,7 @@ Add the Arcade Playtest UI app in BeamNG, then start a suite with one console li
 extensions.load("arcadePlaytest"); arcadePlaytest.run("example")
 ```
 
-The app displays progress and asks for Pass, Fail or Skip when a human judgment is needed. Refresh retrieves the current status. Results are logged with the `arcade-playtest` tag and written to `settings/arcade-playtest/example.txt`; each run replaces the previous file. Lines include PASS, FAIL, SKIP and NOTE, followed by summary counts. `arcadePlaytest.stop()` stops a run.
+The app displays progress and asks for Pass, Fail or Skip when a human judgment is needed. Refresh retrieves the current status. Results are logged with the `arcade-playtest` tag and written to `settings/arcade-playtest/example.txt`; each run replaces the previous file. Lines include PASS, FAIL, SKIP and NOTE, followed by summary counts. A run survives a level change; `arcadePlaytest.stop()` or `extensions.unload("arcadePlaytest")` ends it.
 
 A suite is a Lua file named with letters, digits or underscores. It returns a step list or a function receiving the helpers. For example:
 

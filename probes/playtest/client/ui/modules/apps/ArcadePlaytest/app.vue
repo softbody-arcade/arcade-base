@@ -37,7 +37,7 @@ function answer(value) {
 onMounted(refresh)
 </script>
 <style scoped>
-.playtest { padding: 0.5rem; background: rgba(0, 0, 0, 0.8); color: white; }
+.playtest { height: 100%; box-sizing: border-box; overflow: auto; padding: 0.5rem; background: rgba(0, 0, 0, 0.8); color: white; }
 button, input { background: #fff; color: #111; border: 1px solid #777; }
 button { min-height: 2.5em; margin-right: 0.75em; }
 .last { overflow-wrap: anywhere; max-height: 4em; overflow: auto; }

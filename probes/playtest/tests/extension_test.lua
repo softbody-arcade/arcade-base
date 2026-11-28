@@ -26,4 +26,10 @@ TriggerServerEvent=function(e,p) sent=p end
 package.preload['arcadePlaytest/suites/send']=function() return {{name='send',enter=function(c) c.send('event') end}} end
 ext.run('send'); ext.onUpdate(0); assert(sent=='')
 
+local modeName, modeValue
+setExtensionUnloadMode=function(name,mode) modeName,modeValue=name,mode end
+ext.onExtensionLoaded(); assert(modeName=='arcadePlaytest' and modeValue=='manual')
+setExtensionUnloadMode=nil
+assert(pcall(ext.onExtensionLoaded))
+
 print('extension tests passed')

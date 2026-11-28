@@ -11,10 +11,12 @@ while (($#)); do
   esac
 done
 (($# == 1)) || { echo 'usage: install.sh [--suites DIR | --remove] <user folder>' >&2; exit 1; }
-root=${1%/}
-[[ -n $root ]] || root=/
+root=$1
 [[ -d $root/settings && ! -L $root && ! -L $root/settings ]] || { echo 'not a plausible user folder' >&2; exit 1; }
-root=$(cd "$root" && pwd -P)
+logical=$(cd "$root" && pwd -L)
+physical=$(cd "$root" && pwd -P)
+[[ $logical == "$physical" ]] || { echo 'refusing a symlinked user folder' >&2; exit 1; }
+root=$physical
 record=$root/arcade-playtest-installed
 [[ ! -L $record ]] || { echo "bad install record: symlink" >&2; exit 1; }
 old=()
@@ -53,8 +55,8 @@ if [[ -n $suites ]]; then
 fi
 for p in "${paths[@]}"; do
   checkpath "$p" || exit 1
-  if [[ -e $root/$p && -z ${seen[$p]:-} ]]; then echo "foreign file: $p" >&2; exit 1; fi
   [[ ! -d $root/$p ]] || { echo "target is a directory: $p" >&2; exit 1; }
+  if [[ -e $root/$p && -z ${seen[$p]:-} ]]; then echo "foreign file: $p" >&2; exit 1; fi
 done
 backup=$(mktemp -d "$root/.arcade-playtest.XXXXXX")
 mutating=false

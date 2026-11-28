@@ -42,8 +42,8 @@ function M.new(env)
     ctx.check=function(a,b,c,d) local n,ok,detail; if a==runCtx then n,ok,detail=b,c,d else n,ok,detail=a,b,c end; if activeRun==runCtx then result(ok and 'pass' or 'fail',n,detail) end end
     ctx.note=function(a,b) local n=args(a,b); if activeRun==runCtx then result('note',n) end end
     ctx.elapsed=function() return self.t-started end
-    ctx.send=function(a,b,c) local e,p=args(a,b,c); env.send(e,p) end
-    ctx.toast=function(a,b,c) local t,ttl=args(a,b,c); env.toast(t,ttl) end
+    ctx.send=function(a,b,c) local e,p=args(a,b,c); if activeRun==runCtx and (self.running or cleaning) then env.send(e,p) end end
+    ctx.toast=function(a,b,c) local t,ttl=args(a,b,c); if activeRun==runCtx and (self.running or cleaning) then env.toast(t,ttl) end end
     ctx.events=function(a,b) local e=args(a,b); eventData[e]=eventData[e] or {}; return eventData[e] end
     ctx.listen=function(a,b,c)
       local e,fn=args(a,b,c)
