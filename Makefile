@@ -1,6 +1,6 @@
-.PHONY: test hooks privacy doctor version probes-check
+.PHONY: test hooks privacy doctor version probes-check playtest-check
 
-test:
+test: playtest-check
 	python3 -I tests/privacy_check_test.py
 	bash tests/board_test.sh
 	bash tests/doctor_test.sh
@@ -27,3 +27,10 @@ probes-check:
 	luajit probes/engine/tests/versions_test.lua
 	bash -n probes/engine/install.sh
 	bash probes/engine/tests/install_test.sh
+
+playtest-check:
+	luajit probes/playtest/tests/runner_test.lua
+	luajit probes/playtest/tests/extension_test.lua
+	for f in $$(find probes/playtest -name '*.lua'); do luajit -bl "$$f" >/dev/null || exit 1; done
+	bash -n probes/playtest/install.sh
+	bash probes/playtest/tests/install_test.sh

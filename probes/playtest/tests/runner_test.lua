@@ -1,0 +1,108 @@
+package.path = 'probes/playtest/client/lua/ge/extensions/?.lua;' .. package.path
+local runner = require('arcadePlaytest/runner')
+local lines, handlers, removed, statuses = {}, {}, {}, {}
+local sends, toasts = 0, 0
+local env = {
+ line = function(s) lines[#lines+1] = s end,
+ status = function(s) statuses[#statuses+1] = s end,
+ listen = function(e, f) handlers[e] = handlers[e] or {}; table.insert(handlers[e], f) end,
+ remove = function(e) removed[e] = true end,
+ send = function() sends=sends+1 end, toast = function() toasts=toasts+1 end,
+ decode = function(s) if s == '{}'  then return {value=1} end end,
+}
+local r = runner.new(env)
+local order = {}
+local h = runner.helpers
+r:start('suite', {
+ h.action('first', function(c) order[#order+1]=1; c:pass('one'); c:listen('event', function(d) assert(d.value == 1) end) end),
+ {name='second', timeout=1, poll=function(c) order[#order+1]=2; return true end},
+ h.ask('question', 'Continue?', 2),
+})
+r:update(0); handlers.event[1]('{}'); r:update(0); r:update(0); r:answer('pass', 'yes'); r:update(0)
+assert(order[1] == 1 and order[2] == 2 and removed.event)
+assert(r.counts.pass == 2 and r.counts.fail == 0 and r.counts.skip == 0)
+assert(lines[#lines]:find('PASS') and statuses[#statuses].question == nil)
+for _, answer in ipairs({'fail','skip'}) do
+ r:start('suite', {h.ask('q','?',1)}); r:update(0); r:answer(answer,'note'); r:update(0)
+ assert(r.counts[answer] == 1)
+end
+local beforeAsk=#lines
+r:start('suite', {h.ask('q','?',1)}); r:update(0); r:update(1); assert(r.counts.skip == 1 and r.counts.fail==0)
+for i=beforeAsk+1,#lines do assert(not lines[i]:match('^FAIL')) end
+local timed = false
+r:start('suite', {{name='timeout', timeout=1, poll=function() end, onTimeout=function() timed=true end, fatal=true}, h.action('never',function() error('ran') end)})
+r:update(0); r:update(1); assert(timed and r.counts.fail == 1 and not r.running)
+r:start('suite', {{name='error',poll=function() error('broken') end}, {name='abort',poll=function() return 'abort' end}})
+r:update(0); r:update(0); assert(r.counts.fail == 1 and not r.running)
+r:start('suite', {h.action('listen',function(c) c:listen('stop',function() end) end), h.wait('wait', 2)}); r:update(0); r:stop(); assert(removed.stop)
+for _, ending in ipairs({'finish','stop','abort','fatal'}) do
+ local calls=0
+ local listenerPresent=false
+ local sendsBefore=sends
+ local steps={h.action('listen',function(c) c.listen('cleanup-event',function() end) end)}
+ removed['cleanup-event']=nil
+ if ending=='abort' then steps[2]={name='abort',poll=function() return 'abort' end}
+ elseif ending=='fatal' then steps[2]={name='fatal',fatal=true,poll=function() error('fatal') end}
+ elseif ending=='stop' then steps[2]=h.wait('wait',10) end
+ steps.cleanup=function(c) calls=calls+1; listenerPresent=not removed['cleanup-event']; c.send('cleanup',{}) end
+ r:start('cleanup',steps); r:update(0)
+ if ending=='stop' then r:stop() elseif r.running then r:update(0) end
+ r:stop(); assert(calls==1 and listenerPresent and removed['cleanup-event'] and sends==sendsBefore+1)
+end
+local steps={h.action('done',function() end)}
+steps.cleanup=function() error('cleanup broke') end
+r:start('cleanup',steps); r:update(0)
+assert(r.counts.fail==1 and lines[#lines-1]:find('FAIL suite cleanup',1,true) and lines[#lines]:find('1 FAIL',1,true))
+local callbacks, saved, captured = 0
+r:start('listeners', {h.action('listen',function(c)
+ captured=c; c.listen('same',function() callbacks=callbacks+1 end); c.listen('same',function() callbacks=callbacks+1 end)
+ end),h.wait('wait',5)})
+r:update(0); saved=handlers.same[1]; assert(#handlers.same==1); saved('{}'); assert(#captured.events('same')==1 and callbacks==2)
+r:stop(); local n=#lines; saved('{}'); captured.pass('late'); assert(#lines==n and callbacks==2)
+local nextCtx
+r:start('next',{h.action('capture',function(c) nextCtx=c end),h.wait('waiting',1)}); r:update(0); saved('{}'); local beforeSends,beforeToasts=sends,toasts; captured.send('late'); captured.toast('late'); assert(callbacks==2 and #nextCtx.events('same')==0 and sends==beforeSends and toasts==beforeToasts); r:stop()
+local after=false
+r:start('abort',{{name='abort',poll=function() return 'abort' end},h.action('never',function() after=true end)}); r:update(0); r:update(0); assert(not after)
+for _, callback in ipairs({'enter','poll'}) do
+ local s={name=callback,timeout=2}; s[callback]=function() r:stop() end
+ r:start('stop', {s}); assert(pcall(function() r:update(0) end) and not r.running)
+end
+r:start('bad',{true,h.action('after',function() after=true end)}); r:update(0); r:update(0); assert(r.counts.fail==1 and after)
+local elapsed
+local early={h.wait('wait',1)}; early.cleanup=function(c) elapsed=c.elapsed() end
+r:start('early',early); r:stop(); assert(elapsed==0)
+r:start('empty',{}); r:update(0); assert(statuses[#statuses].index==0)
+r:start('timeouts',{{name='slow',timeout=1,poll=function() end},h.action('after',function() after=true end)})
+after=false; r:update(0); r:update(1); assert(lines[#lines]=='FAIL slow: timed out after 1 s'); r:update(0); assert(after)
+beforeAsk=#lines
+r:start('ask',{h.ask('ask','Really?',1)}); r:update(0); assert(statuses[#statuses].question=='Really?'); r:update(1); assert(lines[#lines-1]=='SKIP ask: no answer' and r.counts.skip==1 and r.counts.fail==0); for i=beforeAsk+1,#lines do assert(not lines[i]:match('^FAIL')) end
+local decodeCalls=0
+local oldDecode=env.decode
+env.decode=function(s) decodeCalls=decodeCalls+1; return oldDecode(s) end
+local received={}
+r:start('decode',{h.action('listen',function(c) c.listen('raw',function(d) received[#received+1]=d end) end),h.wait('wait',1)})
+r:update(0); handlers.raw[1]('plain'); handlers.raw[1](' {}'); assert(decodeCalls==1 and received[1]=='plain'); r:stop()
+r:start('stringtimeout',{{name='slow',timeout='1',poll=function() end},h.action('after',function() after=true end)})
+after=false; r:update(0); r:update(1); assert(lines[#lines]=='FAIL slow: timed out after 1 s'); r:update(0); assert(after)
+local polled=false
+r:start('badtimeout',{{name='bad',timeout='five',poll=function() polled=true end},h.action('after',function() after=true end)})
+after=false; r:update(0); assert(lines[#lines]=='FAIL bad: invalid timeout: five' and not polled); r:update(0); assert(after)
+r:start('badfatal',{{name='bad',timeout='five',fatal=true,poll=function() end},h.action('after',function() after=true end)})
+after=false; r:update(0); assert(not r.running and not after)
+for _,bad in ipairs({'nan','1e999','-1e999',0/0,math.huge}) do
+ r:start('nonfinite',{h.ask('q','?',bad)}); r:update(0)
+ assert(not r.running and r.counts.fail==1 and r.counts.skip==0)
+end
+local extendSteps
+extendSteps={{name='extend',timeout=1,poll=function(c) if c.elapsed()>=1 then extendSteps[1].timeout=2 end end}}
+r:start('extend',extendSteps); r:update(0); r:update(1); assert(r.running and r.counts.fail==0)
+r:update(1); assert(r.counts.fail==1 and lines[#lines-1]=='FAIL extend: timed out after 2 s')
+local breakSteps
+breakSteps={{name='break',timeout=1,poll=function() breakSteps[1].timeout='nan' end}}
+r:start('break',breakSteps); r:update(0); assert(r.counts.fail==1 and lines[#lines-1]=='FAIL break: invalid timeout: nan')
+local inner=false
+local outer={h.action('one',function(c) c.pass('one') end)}
+outer.cleanup=function() r:start('inner',{h.action('inner',function() inner=true end)}) end
+r:start('outer',outer); r:update(0); r:update(0)
+assert(not r.running and r.suite=='outer' and lines[#lines]=='Summary: 1 PASS, 0 FAIL, 0 SKIP'); r:update(0); assert(not inner)
+print('runner tests passed')
