@@ -81,7 +81,8 @@ function M.new(env)
     if not self.running then return end
     self.t=self.t+dt; ctx.t=self.t
     if not step then advance(); if not self.running or not step then return end end
-    if step.timeout~=nil and not tonumber(step.timeout) then
+    local limit=tonumber(step.timeout)
+    if step.timeout~=nil and not (limit and limit==limit and limit~=math.huge and limit~=-math.huge) then
       result('fail',step.name,'invalid timeout: '..tostring(step.timeout))
       if step.fatal then finish() else step=nil; if self.index == #self.steps then finish() end end
       return
@@ -91,7 +92,6 @@ function M.new(env)
     if not self.running or step~=current then return end
     if not ok then result('fail',step.name,value); if step.fatal then finish() else step=nil end; return end
     if value=='abort' then finish(); return elseif value==true then step=nil; if self.index == #self.steps then finish() end; return end
-    local limit=tonumber(step.timeout)
     if limit and ctx.elapsed()>=limit then
       if not step.ask then result('fail',step.name,'timed out after '..limit..' s') end
       if step.onTimeout then local good,err=pcall(step.onTimeout,ctx); if not self.running or step~=current then return end; if not good then result('fail',step.name,err) end end

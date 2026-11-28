@@ -89,6 +89,10 @@ r:start('badtimeout',{{name='bad',timeout='five',poll=function() polled=true end
 after=false; r:update(0); assert(lines[#lines]=='FAIL bad: invalid timeout: five' and not polled); r:update(0); assert(after)
 r:start('badfatal',{{name='bad',timeout='five',fatal=true,poll=function() end},h.action('after',function() after=true end)})
 after=false; r:update(0); assert(not r.running and not after)
+for _,bad in ipairs({'nan','1e999','-1e999',0/0,math.huge}) do
+ r:start('nonfinite',{h.ask('q','?',bad)}); r:update(0)
+ assert(not r.running and r.counts.fail==1 and r.counts.skip==0)
+end
 local inner=false
 local outer={h.action('one',function(c) c.pass('one') end)}
 outer.cleanup=function() r:start('inner',{h.action('inner',function() inner=true end)}) end
