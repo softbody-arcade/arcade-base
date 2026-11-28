@@ -93,6 +93,13 @@ for _,bad in ipairs({'nan','1e999','-1e999',0/0,math.huge}) do
  r:start('nonfinite',{h.ask('q','?',bad)}); r:update(0)
  assert(not r.running and r.counts.fail==1 and r.counts.skip==0)
 end
+local extendSteps
+extendSteps={{name='extend',timeout=1,poll=function(c) if c.elapsed()>=1 then extendSteps[1].timeout=2 end end}}
+r:start('extend',extendSteps); r:update(0); r:update(1); assert(r.running and r.counts.fail==0)
+r:update(1); assert(r.counts.fail==1 and lines[#lines-1]=='FAIL extend: timed out after 2 s')
+local breakSteps
+breakSteps={{name='break',timeout=1,poll=function() breakSteps[1].timeout='nan' end}}
+r:start('break',breakSteps); r:update(0); assert(r.counts.fail==1 and lines[#lines-1]=='FAIL break: invalid timeout: nan')
 local inner=false
 local outer={h.action('one',function(c) c.pass('one') end)}
 outer.cleanup=function() r:start('inner',{h.action('inner',function() inner=true end)}) end
