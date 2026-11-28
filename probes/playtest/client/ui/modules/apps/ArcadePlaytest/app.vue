@@ -8,7 +8,7 @@
     <div v-if="remaining !== null">{{ remaining }} s left</div>
     <div>{{ status.say }}</div>
     <div>P {{ status.counts?.pass || 0 }} · F {{ status.counts?.fail || 0 }} · S {{ status.counts?.skip || 0 }}</div>
-    <div v-if="status.last !== status.reasonLine" class="last">{{ status.last }}</div>
+    <div v-if="status.last !== status.reasonLine && status.last !== 'NOTE ' + status.say" class="last">{{ status.last }}</div>
     <div v-if="status.reasonLine" class="reason">{{ status.reasonLine }}</div>
     <div v-if="status.question" class="question">
       <h3>Question</h3>

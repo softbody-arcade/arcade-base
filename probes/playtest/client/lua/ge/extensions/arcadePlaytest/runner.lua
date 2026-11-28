@@ -48,7 +48,7 @@ function M.new(env)
     for _, kind in ipairs({'pass','fail','skip'}) do ctx[kind]=function(a,b,c) local n,d=args(a,b,c); if activeRun==runCtx then result(kind,n,d) end end end
     ctx.check=function(a,b,c,d) local n,ok,detail; if a==runCtx then n,ok,detail=b,c,d else n,ok,detail=a,b,c end; if activeRun==runCtx then result(ok and 'pass' or 'fail',n,detail) end end
     ctx.note=function(a,b) local n=args(a,b); if activeRun==runCtx then result('note',n) end end
-    ctx.say=function(a,b) local n=args(a,b); if activeRun==runCtx and (self.running or cleaning) then self.say=n; result('note',n) end end
+    ctx.say=function(a,b) local n=args(a,b); if n~=nil and n~=self.say and activeRun==runCtx and (self.running or cleaning) then self.say=n; result('note',n) end end
     ctx.elapsed=function() return self.t-started end
     ctx.send=function(a,b,c) local e,p=args(a,b,c); if activeRun==runCtx and (self.running or cleaning) then env.send(e,p) end end
     ctx.toast=function(a,b,c) local t,ttl=args(a,b,c); if activeRun==runCtx and (self.running or cleaning) then env.toast(t,ttl) end end
