@@ -147,10 +147,10 @@ r:update(0); r:update(0); r:update(0)
 local notes=0; for i=linesBefore+1,#lines do if lines[i]=='NOTE waiting' then notes=notes+1 end end
 assert(notes==1 and #statuses-statusesBefore<=2)
 sayer.say('changed'); assert(lines[#lines]=='NOTE changed' and statuses[#statuses].say=='changed')
-local beforeNil=#lines; sayer.say(nil); assert(#lines==beforeNil and statuses[#statuses].say=='changed'); r:stop()
+local beforeNil, statusesNil = #lines, #statuses; sayer.say(nil); assert(#lines==beforeNil and #statuses==statusesNil and statuses[#statuses].say=='changed'); r:stop()
 local resetCtx
 r:start('reset',{h.action('grab',function(c) resetCtx=c; c.say('hello'); c.fail('x','bad') end),h.wait('wait',10)}); r:update(0)
-r:start('reset2',{h.wait('wait',10)}); r:update(0); assert(statuses[#statuses].say==nil and statuses[#statuses].reason==nil and statuses[#statuses].reasonLine==nil)
+r:start('reset2',{h.wait('wait',10)}); assert(statuses[#statuses].suite=='reset2' and statuses[#statuses].say==nil and statuses[#statuses].reason==nil and statuses[#statuses].reasonLine==nil); r:stop()
 local passCtx
 r:start('passdetail',{h.action('grab',function(c) passCtx=c; c.fail('x','bad'); c.pass('y','fine') end)}); r:update(0); assert(r.reason==nil and r.reasonLine==nil)
 print('runner tests passed')
