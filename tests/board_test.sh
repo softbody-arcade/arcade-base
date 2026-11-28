@@ -155,7 +155,7 @@ case "$*" in
     milestones=${MILESTONES:-'{"softbody-arcade/arcade-base":[{"number":1,"title":"1.0.0","state":"open"}]}'}
     reads=$(grep -Ec "^api repos/$repo_key/issues/$id( |\$)" "$LOG" || true)
     race= race_closed=
-    if [[ $reads -gt ${RACE_AFTER:-2} ]]; then race=${RACE_MS:-} race_closed=${RACE_CLOSED:-}; fi
+    if [[ $reads -gt ${RACE_AFTER:-2} && ( -z ${RACE_ID:-} || $id == "$RACE_ID" ) ]]; then race=${RACE_MS:-} race_closed=${RACE_CLOSED:-}; fi
     jq -n --arg race "$race" --arg race_closed "$race_closed" --arg id "$id" --arg repo "$repo_key" --arg state "${ISSUE_STATE:-${STATE:-OPEN}}" \
       --arg title "${MS_TITLE-1.0.0}" --arg msstate "${MS_STATE-OPEN}" --arg none "${MS_NONE:-}" \
       --arg edited "$edited" --argjson issues "$ISSUES" --argjson milestones "$milestones" '
@@ -381,6 +381,9 @@ wrote 'issue edit 1 --milestone 1.3.0'
 fresh
 LANE=Inbox MS_NONE=1 RACE_CLOSED=1 MILESTONES=$(open_versions 1.3.0) expect 0 '' triage 1 task High
 absent 'issue edit 1 --milestone'
+if grep -q '^Version:' "$tmp/out"; then echo 'Unexpected Version line for a card closed meanwhile' >&2; exit 1; fi
+fresh
+LANE=Inbox MS_NONE=1 RACE_CLOSED=1 MILESTONES=$(open_versions 1.3.0) guard 'A closed issue takes no version' triage 1 task High --milestone 1.3.0
 fresh
 versions=$(open_versions 1.3.0 1.4.0)
 MS_TITLE=1.4.0 MILESTONES=$versions expect 0 'Version: 1.4.0 (kept)' triage 1 task High
@@ -780,6 +783,20 @@ absent 'issue edit'
 absent 'project item-edit'
 absent 'pr comment'
 absent 'issue comment'
+fresh
+RACE_ID=22 RACE_AFTER=1 RACE_CLOSED=1 MILESTONES=$recovery_versions recovered_check Accepted "$missing" expect 0 ''
+absent 'issue edit 22'
+absent 'project item-add'
+absent '/issues/22 --field Status'
+absent 'setIssueFieldValue'
+wrote "issue comment 1 --body $deferred_report"
+fresh
+TYPE='In-game check' STATE=OPEN ISSUE_STATE=closed LANE=Backlog MS_NONE=1 MILESTONES='{"softbody-arcade/arcade-base":[]}' expect 0 '' move 1 playtest
+absent 'issue edit 1 --milestone'
+wrote '--field Status --value Playtest'
+fresh
+TYPE='In-game check' STATE=CLOSED ISSUE_STATE=open LANE=Backlog MS_NONE=1 expect 0 '' move 1 playtest
+wrote 'issue edit 1 --milestone'
 fresh
 STATE=CLOSED MS_NONE=1 expect 0 '' result 1 fail
 wrote 'pr edit 42'
