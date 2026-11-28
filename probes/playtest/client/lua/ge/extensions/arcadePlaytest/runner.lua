@@ -81,6 +81,11 @@ function M.new(env)
     if not self.running then return end
     self.t=self.t+dt; ctx.t=self.t
     if not step then advance(); if not self.running or not step then return end end
+    if step.timeout~=nil and not tonumber(step.timeout) then
+      result('fail',step.name,'invalid timeout: '..tostring(step.timeout))
+      if step.fatal then finish() else step=nil; if self.index == #self.steps then finish() end end
+      return
+    end
     local current=step
     local ok,value=pcall(current.poll or function() return true end,ctx)
     if not self.running or step~=current then return end

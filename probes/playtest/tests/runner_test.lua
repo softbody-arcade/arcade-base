@@ -84,6 +84,11 @@ r:start('decode',{h.action('listen',function(c) c.listen('raw',function(d) recei
 r:update(0); handlers.raw[1]('plain'); handlers.raw[1](' {}'); assert(decodeCalls==1 and received[1]=='plain'); r:stop()
 r:start('stringtimeout',{{name='slow',timeout='1',poll=function() end},h.action('after',function() after=true end)})
 after=false; r:update(0); r:update(1); assert(lines[#lines]=='FAIL slow: timed out after 1 s'); r:update(0); assert(after)
+local polled=false
+r:start('badtimeout',{{name='bad',timeout='five',poll=function() polled=true end},h.action('after',function() after=true end)})
+after=false; r:update(0); assert(lines[#lines]=='FAIL bad: invalid timeout: five' and not polled); r:update(0); assert(after)
+r:start('badfatal',{{name='bad',timeout='five',fatal=true,poll=function() end},h.action('after',function() after=true end)})
+after=false; r:update(0); assert(not r.running and not after)
 local inner=false
 local outer={h.action('one',function(c) c.pass('one') end)}
 outer.cleanup=function() r:start('inner',{h.action('inner',function() inner=true end)}) end
