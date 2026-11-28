@@ -12,6 +12,7 @@ local env = {
 }
 local runner=engine.new(env)
 function M.run(name)
+  if runner:finishing() then log('E','arcade-playtest','run() during suite cleanup is ignored'); return end
   if type(name)~='string' or not name:match('^[%w_]+$') then log('E','arcade-playtest','Invalid suite name'); return end
   local module='arcadePlaytest/suites/'..name
   package.loaded[module]=nil

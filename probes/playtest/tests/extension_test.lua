@@ -21,6 +21,11 @@ for _,name in ipairs({'bad-name','..'}) do
 end
 ext.run('demo'); assert(files['settings/arcade-playtest/demo.txt']:match('^Suite demo started %d%d%d%d%-%d%d%-%d%d %d%d:%d%d:%d%d\n'))
 ext.onUpdate(0); assert(files['settings/arcade-playtest/demo.txt']:find('PASS check',1,true)); ext.run('demo'); assert(not files['settings/arcade-playtest/demo.txt']:find('PASS check',1,true)); ext.stop()
+package.preload['arcadePlaytest/suites/nested']=function() local steps={{name='one',poll=function(c) c.pass('one'); return true end}}; steps.cleanup=function() ext.run('demo') end; return steps end
+local demoBefore=files['settings/arcade-playtest/demo.txt']
+ext.run('nested'); ext.onUpdate(0); ext.onUpdate(0)
+assert(files['settings/arcade-playtest/nested.txt']:find('Summary: 1 PASS',1,true))
+assert(files['settings/arcade-playtest/demo.txt']==demoBefore)
 local sent
 TriggerServerEvent=function(e,p) sent=p end
 package.preload['arcadePlaytest/suites/send']=function() return {{name='send',enter=function(c) c.send('event') end}} end

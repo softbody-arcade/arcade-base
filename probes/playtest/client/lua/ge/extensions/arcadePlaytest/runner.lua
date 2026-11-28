@@ -33,6 +33,7 @@ function M.new(env)
     env.line(r.last); env.toast(r.last); status()
   end
   function r:start(suite, steps)
+    if cleaning then return false end
     if self.running then finish() end
     self.suite=suite; self.steps=steps; self.index=0; self.t=0; self.counts={pass=0,fail=0,skip=0}; self.running=true; self.last=nil
     eventData={}; listeners={}; step=nil; started=0
@@ -85,8 +86,9 @@ function M.new(env)
     if not self.running or step~=current then return end
     if not ok then result('fail',step.name,value); if step.fatal then finish() else step=nil end; return end
     if value=='abort' then finish(); return elseif value==true then step=nil; if self.index == #self.steps then finish() end; return end
-    if step.timeout and ctx.elapsed()>=step.timeout then
-      if not step.ask then result('fail',step.name,'timed out after '..step.timeout..' s') end
+    local limit=tonumber(step.timeout)
+    if limit and ctx.elapsed()>=limit then
+      if not step.ask then result('fail',step.name,'timed out after '..limit..' s') end
       if step.onTimeout then local good,err=pcall(step.onTimeout,ctx); if not self.running or step~=current then return end; if not good then result('fail',step.name,err) end end
       if step.fatal then finish() else step=nil; if self.index == #self.steps then finish() end end
     end
@@ -96,6 +98,7 @@ function M.new(env)
     ctx.answer=answer; result(answer,step.name,note); status()
   end
   function r:stop() finish() end
+  function r:finishing() return cleaning==true end
   function r:status() status() end
   return r
 end

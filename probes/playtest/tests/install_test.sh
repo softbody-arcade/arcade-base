@@ -17,6 +17,7 @@ for args in '--remove' ''; do
 done
 rm "$root/user/arcade-playtest-installed"
 rm -rf "$root/user/lua" "$root/user/ui"
+printf 'return {}\n' > "$root/suites/zzz.lua"
 bash "$installer" --suites "$root/suites" "$root/user"
 cp -a "$root/user" "$root/before"
 mkdir -p "$root/bin"
@@ -25,7 +26,7 @@ export real_cp
 printf "return { changed = true }\n" > "$root/suites/demo.lua"
 cat > "$root/bin/cp" <<'SCRIPT'
 #!/bin/bash
-case "${*: -1}" in */user/ui/modules/apps/ArcadePlaytest/app.json) exit 1;; esac
+case "${*: -1}" in */user/lua/ge/extensions/arcadePlaytest/suites/zzz.lua) exit 1;; esac
 exec "$real_cp" "$@"
 SCRIPT
 chmod +x "$root/bin/cp"
