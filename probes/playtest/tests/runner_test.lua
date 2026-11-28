@@ -133,4 +133,24 @@ r:update(0); handlers.restart[#handlers.restart]('{}'); assert(#prior.events('re
 local sayCtx
 r:start('say-clear',{{name='one',enter=function(c) sayCtx=c; c:say('working') end,poll=function() return true end},h.wait('two',10)})
 r:update(0); assert(statuses[#statuses].say=='working'); r:update(0); assert(statuses[#statuses].step=='two' and statuses[#statuses].say==nil); r:stop()
+local staleCtx
+r:start('stale-listen',{h.action('grab',function(c) staleCtx=c end),h.wait('wait',10)}); r:update(0); r:stop()
+handlers.late=nil; staleCtx.listen('late',function() end); assert(handlers.late==nil)
+local fresh, freshCalls = nil, 0
+r:start('fresh-listen',{h.action('grab',function(c) fresh=c end),h.wait('wait',10)}); r:update(0)
+handlers.shared=nil; staleCtx.listen('shared',function() error('stale') end); fresh.listen('shared',function() freshCalls=freshCalls+1 end)
+assert(handlers.shared and #handlers.shared==1); handlers.shared[1]('x'); assert(freshCalls==1 and #fresh.events('shared')==1 and r.counts.fail==0); r:stop()
+local sayer
+r:start('say-once',{{name='wait',enter=function(c) sayer=c end,poll=function(c) c.say('waiting') end},h.wait('after',1)})
+local linesBefore, statusesBefore = #lines, #statuses
+r:update(0); r:update(0); r:update(0)
+local notes=0; for i=linesBefore+1,#lines do if lines[i]=='NOTE waiting' then notes=notes+1 end end
+assert(notes==1 and #statuses-statusesBefore<=2)
+sayer.say('changed'); assert(lines[#lines]=='NOTE changed' and statuses[#statuses].say=='changed')
+local beforeNil, statusesNil = #lines, #statuses; sayer.say(nil); assert(#lines==beforeNil and #statuses==statusesNil and statuses[#statuses].say=='changed'); r:stop()
+local resetCtx
+r:start('reset',{h.action('grab',function(c) resetCtx=c; c.say('hello'); c.fail('x','bad') end),h.wait('wait',10)}); r:update(0)
+r:start('reset2',{h.wait('wait',10)}); assert(statuses[#statuses].suite=='reset2' and statuses[#statuses].say==nil and statuses[#statuses].reason==nil and statuses[#statuses].reasonLine==nil); r:stop()
+local passCtx
+r:start('passdetail',{h.action('grab',function(c) passCtx=c; c.fail('x','bad'); c.pass('y','fine') end)}); r:update(0); assert(r.reason==nil and r.reasonLine==nil)
 print('runner tests passed')
