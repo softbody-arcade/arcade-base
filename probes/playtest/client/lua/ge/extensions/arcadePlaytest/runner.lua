@@ -14,12 +14,18 @@ function M.new(env)
   local r = {counts={pass=0,fail=0,skip=0}, running=false}
   local ctx, step, started, eventData, listeners, activeRun, cleaning
   local function status()
-    env.status({suite=r.suite, step=step and step.name, index=r.index, total=#r.steps, counts=r.counts, question=step and not ctx.answer and step.question, last=r.last, running=r.running})
+    local limit=step and tonumber(step.timeout)
+    if limit and (limit~=limit or limit==math.huge or limit==-math.huge) then limit=nil end
+    env.status({description=step and step.description, say=r.say, timeout=limit, remaining=limit and math.max(0,limit-(r.t-started)), reason=r.reason, reasonLine=r.reasonLine, suite=r.suite, step=step and step.name, index=r.index, total=#r.steps, counts=r.counts, question=step and not ctx.answer and step.question, last=r.last, running=r.running})
   end
   local function result(kind, name, detail)
     if not r.running and not cleaning then return end
-    if kind ~= 'note' then r.counts[kind] = r.counts[kind] + 1 end
     r.last = kind:upper() .. ' ' .. tostring(name or '') .. (detail and detail ~= '' and ': ' .. tostring(detail) or '')
+    if kind ~= 'note' then
+      r.counts[kind] = r.counts[kind] + 1
+      local failed = kind=='fail' or kind=='skip'
+      r.reason = failed and detail or nil; r.reasonLine = failed and r.last or nil
+    end
     env.line(r.last); status()
   end
   local function finish()
@@ -28,30 +34,31 @@ function M.new(env)
     if r.steps.cleanup then local ok,err=pcall(r.steps.cleanup,ctx); if not ok then result('fail','suite cleanup',err) end end
     cleaning=false
     for e in pairs(listeners) do env.remove(e) end
-    step=nil
+    step=nil; r.say=nil
     r.last=string.format('Summary: %d PASS, %d FAIL, %d SKIP',r.counts.pass,r.counts.fail,r.counts.skip)
     env.line(r.last); env.toast(r.last); status()
   end
   function r:start(suite, steps)
     if cleaning then return false end
     if self.running then finish() end
-    self.suite=suite; self.steps=steps; self.index=0; self.t=0; self.counts={pass=0,fail=0,skip=0}; self.running=true; self.last=nil
+    self.suite=suite; self.steps=steps; self.index=0; self.t=0; self.counts={pass=0,fail=0,skip=0}; self.running=true; self.last=nil; self.say=nil; self.reason=nil; self.reasonLine=nil
     eventData={}; listeners={}; step=nil; started=0
     ctx={state={},t=0}; local runCtx=ctx; activeRun=runCtx
     local function args(a,b,c) if a == runCtx then return b,c end return a,b end
     for _, kind in ipairs({'pass','fail','skip'}) do ctx[kind]=function(a,b,c) local n,d=args(a,b,c); if activeRun==runCtx then result(kind,n,d) end end end
     ctx.check=function(a,b,c,d) local n,ok,detail; if a==runCtx then n,ok,detail=b,c,d else n,ok,detail=a,b,c end; if activeRun==runCtx then result(ok and 'pass' or 'fail',n,detail) end end
     ctx.note=function(a,b) local n=args(a,b); if activeRun==runCtx then result('note',n) end end
+    ctx.say=function(a,b) local n=args(a,b); if activeRun==runCtx and (self.running or cleaning) then self.say=n; result('note',n) end end
     ctx.elapsed=function() return self.t-started end
     ctx.send=function(a,b,c) local e,p=args(a,b,c); if activeRun==runCtx and (self.running or cleaning) then env.send(e,p) end end
     ctx.toast=function(a,b,c) local t,ttl=args(a,b,c); if activeRun==runCtx and (self.running or cleaning) then env.toast(t,ttl) end end
-    ctx.events=function(a,b) local e=args(a,b); eventData[e]=eventData[e] or {}; return eventData[e] end
+    local runEvents=eventData
+    ctx.events=function(a,b) local e=args(a,b); runEvents[e]=runEvents[e] or {}; return runEvents[e] end
     ctx.listen=function(a,b,c)
       local e,fn=args(a,b,c)
       if not r.running or activeRun~=runCtx then return end
       if listeners[e] then if fn then table.insert(listeners[e],fn) end; return end
       local callbacks={}; listeners[e]=callbacks; if fn then callbacks[1]=fn end
-      local runEvents=eventData
       env.listen(e,function(payload)
         if not r.running or activeRun~=runCtx then return end
         local d=payload
@@ -67,7 +74,7 @@ function M.new(env)
   end
   local function advance()
     if r.index >= #r.steps then finish(); return end
-    r.index=r.index+1; step=r.steps[r.index]; ctx.answer=nil
+    r.index=r.index+1; step=r.steps[r.index]; ctx.answer=nil; r.say=nil
     if type(step)~='table' then step=nil; result('fail','step '..r.index,'invalid step'); if r.index==#r.steps then finish() end; return end
     started=r.t; status()
     local current=step
@@ -102,8 +109,8 @@ function M.new(env)
       if step.fatal then finish() else step=nil; if self.index == #self.steps then finish() end end
     end
   end
-  function r:answer(answer,note)
-    if not self.running or not step or not step.ask or ctx.answer or not ({pass=true,fail=true,skip=true})[answer] then return end
+  function r:answer(answer,note,index)
+    if not self.running or not step or not step.ask or ctx.answer or (index~=nil and index~=self.index) or not ({pass=true,fail=true,skip=true})[answer] then return end
     ctx.answer=answer; result(answer,step.name,note); status()
   end
   function r:stop() finish() end

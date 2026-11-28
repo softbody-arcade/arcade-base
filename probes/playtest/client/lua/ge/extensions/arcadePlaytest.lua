@@ -26,11 +26,14 @@ function M.run(name)
   runner:start(name,suite)
 end
 function M.onUpdate(dt) runner:update(dt) end
-function M.answer(answer,note) runner:answer(answer,note) end
+function M.answer(answer,note,index) runner:answer(answer,note,index) end
 function M.status() if runner.steps then runner:status() end end
 function M.stop() runner:stop() end
 function M.onExtensionLoaded()
   if type(setExtensionUnloadMode)=="function" then setExtensionUnloadMode("arcadePlaytest", "manual") end
 end
-function M.onExtensionUnloaded() runner:stop() end
+function M.onExtensionUnloaded()
+  runner:stop()
+  if type(setExtensionUnloadMode)=="function" then setExtensionUnloadMode("arcadePlaytest", "auto") end
+end
 return M
