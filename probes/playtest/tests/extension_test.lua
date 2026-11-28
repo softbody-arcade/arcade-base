@@ -34,7 +34,10 @@ ext.run('send'); ext.onUpdate(0); assert(sent=='')
 local modeName, modeValue
 setExtensionUnloadMode=function(name,mode) modeName,modeValue=name,mode end
 ext.onExtensionLoaded(); assert(modeName=='arcadePlaytest' and modeValue=='manual')
+ext.onExtensionUnloaded(); assert(modeName=='arcadePlaytest' and modeValue=='auto')
+package.preload['arcadePlaytest/suites/questions']=function() return function(h) return {h.ask('one','?',10)} end end
+ext.run('questions'); ext.onUpdate(0); ext.answer('pass','wrong',2); assert(statuses[#statuses].question=='?'); ext.answer('pass','right',1); assert(not statuses[#statuses].question)
 setExtensionUnloadMode=nil
-assert(pcall(ext.onExtensionLoaded))
+assert(pcall(ext.onExtensionLoaded) and pcall(ext.onExtensionUnloaded))
 
 print('extension tests passed')

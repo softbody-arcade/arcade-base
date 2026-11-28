@@ -105,4 +105,30 @@ local outer={h.action('one',function(c) c.pass('one') end)}
 outer.cleanup=function() r:start('inner',{h.action('inner',function() inner=true end)}) end
 r:start('outer',outer); r:update(0); r:update(0)
 assert(not r.running and r.suite=='outer' and lines[#lines]=='Summary: 1 PASS, 0 FAIL, 0 SKIP'); r:update(0); assert(not inner)
+local live, old
+r:start('clarity', {{name='waiting', description='Waiting for weather', timeout=10, enter=function(c) live=c end, poll=function() end}, h.ask('question','?',10), h.ask('next','?',10)})
+r:update(0); assert(statuses[#statuses].description=='Waiting for weather' and statuses[#statuses].timeout==10 and statuses[#statuses].remaining==10)
+r:update(3); r:status(); assert(statuses[#statuses].remaining==7)
+live.say('round ended'); assert(statuses[#statuses].say=='round ended' and lines[#lines]=='NOTE round ended')
+live:fail('check','broken'); assert(statuses[#statuses].reason=='broken')
+live:skip('check','missing'); assert(statuses[#statuses].reason=='missing')
+live:pass('check'); assert(statuses[#statuses].reason==nil)
+old=live; r:stop()
+r:start('questions',{h.ask('first','?',10),h.ask('second','?',10),h.ask('third','?',10)})
+r:update(0); assert(statuses[#statuses].say==nil); r:answer('pass','',2); assert(r.counts.pass==0); r:answer('pass','',1); assert(r.counts.pass==1); r:update(0); r:update(0); r:answer('pass',''); assert(r.counts.pass==2); r:update(0); r:update(0); r:answer('skip','',3); assert(r.counts.skip==1)
+local current
+r:start('events',{h.action('capture',function(c) current=c end),h.wait('wait',10)}); r:update(0)
+old.events('isolated')[1]='old'; assert(#current.events('isolated')==0)
+r:stop(); local sb,tb=sends,toasts; current.send('late'); current.toast('late'); assert(sends==sb and toasts==tb)
+local firstCtx, later=false, false
+r:start('guards',{h.action('listen',function(c) firstCtx=c; c.listen('guard',function() r:stop() end); c.listen('guard',function() later=true end) end),h.wait('wait',10)})
+r:update(0); local guard=handlers.guard[#handlers.guard]; guard('{}'); assert(not later); guard('{}'); assert(#firstCtx.events('guard')==1)
+local prior, replacement
+local decodeBefore=env.decode
+env.decode=function() r:start('replacement',{h.action('capture',function(c) replacement=c end),h.wait('wait',10)}); r:update(0); return {} end
+r:start('decode-restart',{h.action('listen',function(c) prior=c; c.listen('restart',function() error('stale callback') end) end),h.wait('wait',10)})
+r:update(0); handlers.restart[#handlers.restart]('{}'); assert(#prior.events('restart')==1 and #replacement.events('restart')==0 and r.counts.fail==0); env.decode=decodeBefore; r:stop()
+local sayCtx
+r:start('say-clear',{{name='one',enter=function(c) sayCtx=c; c:say('working') end,poll=function() return true end},h.wait('two',10)})
+r:update(0); assert(statuses[#statuses].say=='working'); r:update(0); assert(statuses[#statuses].step=='two' and statuses[#statuses].say==nil); r:stop()
 print('runner tests passed')
