@@ -80,4 +80,24 @@ rm "$root/clean/arcade-playtest-installed"
 mkdir -p "$root/clean/lua/ge/extensions/arcadePlaytest.lua"
 if bash "$installer" "$root/clean" 2>"$root/error"; then exit 1; fi
 grep -Fq 'target is a directory' "$root/error"
+installer_abs=$(pwd -P)/$installer
+mkdir -p "$root/real" "$root/other/deep" "$root/real/current/settings" "$root/other/current/settings"
+ln -s "$root/real" "$root/lib"
+ln -s "$root/other/deep" "$root/real/slot"
+bash "$installer" "$root/lib/slot/../current"
+test -f "$root/other/current/lua/ge/extensions/arcadePlaytest.lua"
+test ! -e "$root/real/current/arcade-playtest-installed"
+bash "$installer" --remove "$root/lib/slot/../current"
+test ! -e "$root/other/current/arcade-playtest-installed"
+mkdir -p "$root/nltarget/settings"
+ln -s "$root/nltarget" "$root/nl"$'\n'
+if bash "$installer" "$root/nl"$'\n/' 2>"$root/error"; then exit 1; fi
+test ! -e "$root/nltarget/arcade-playtest-installed"
+mkdir -p "$root/work/current/settings" "$root/cdp/current/settings"
+(cd "$root/work" && CDPATH="$root/cdp" bash "$installer_abs" current >/dev/null)
+test -f "$root/work/current/arcade-playtest-installed"
+test ! -e "$root/cdp/current/arcade-playtest-installed"
+mkdir -p "$root/dash/-current/settings"
+(cd "$root/dash" && bash "$installer_abs" -current)
+test -f "$root/dash/-current/arcade-playtest-installed"
 echo 'installer tests passed'

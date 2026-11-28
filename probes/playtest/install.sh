@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+unset CDPATH
 here=$(cd "$(dirname "$0")" && pwd)
 remove=false suites=
 while (($#)); do
@@ -11,11 +12,13 @@ while (($#)); do
   esac
 done
 (($# == 1)) || { echo 'usage: install.sh [--suites DIR | --remove] <user folder>' >&2; exit 1; }
-root=$1
-[[ -d $root/settings && ! -L $root && ! -L $root/settings ]] || { echo 'not a plausible user folder' >&2; exit 1; }
-logical=$(cd "$root" && pwd -L)
-[[ ! -L $logical ]] || { echo 'refusing a symlinked user folder' >&2; exit 1; }
-root=$(cd "$root" && pwd -P)
+given=$1
+[[ -n $given && $given != - ]] || { echo 'not a plausible user folder' >&2; exit 1; }
+while [[ $given == ?*/ || $given == ?*/. ]]; do given=${given%/}; given=${given%/.}; done
+[[ ! -L $given ]] || { echo 'refusing a symlinked user folder' >&2; exit 1; }
+root=$(cd -P -- "$1" 2>/dev/null && pwd -P && printf x) || { echo 'not a plausible user folder' >&2; exit 1; }
+root=${root%$'\n'x}
+[[ -d $root/settings && ! -L $root/settings ]] || { echo 'not a plausible user folder' >&2; exit 1; }
 record=$root/arcade-playtest-installed
 [[ ! -L $record ]] || { echo "bad install record: symlink" >&2; exit 1; }
 old=()
