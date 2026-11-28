@@ -73,6 +73,8 @@ jobs:
         run: '[[ "$(git rev-parse HEAD)" == "$SHA" ]]'
       - name: Check version
         run: '[[ "$(cat VERSION)" == "$VERSION" ]]'
+      - name: Install LuaJIT
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends luajit
       - name: Test
         run: make test
 
