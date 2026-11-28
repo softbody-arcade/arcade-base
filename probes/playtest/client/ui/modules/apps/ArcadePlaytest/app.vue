@@ -8,7 +8,8 @@
     <div v-if="remaining !== null">{{ remaining }} s left</div>
     <div>{{ status.say }}</div>
     <div>P {{ status.counts?.pass || 0 }} · F {{ status.counts?.fail || 0 }} · S {{ status.counts?.skip || 0 }}</div>
-    <div class="last">{{ lastLabel }}<span v-if="showReason" class="reason">: {{ status.reason }}</span></div>
+    <div class="last">{{ status.last }}</div>
+    <div v-if="status.reasonLine" class="reason">{{ status.reasonLine }}</div>
     <div v-if="status.question" class="question">
       <h3>Question</h3>
       <p>{{ status.question }}</p>
@@ -30,8 +31,6 @@ const note = ref('')
 const receivedAt = ref(Date.now())
 const now = ref(Date.now())
 const remaining = computed(() => status.value.remaining == null ? null : Math.max(0, Math.ceil(status.value.remaining - (now.value - receivedAt.value) / 1000)))
-const showReason = computed(() => status.value.reason && /^(FAIL|SKIP) /.test(status.value.last || '') && status.value.last.endsWith(': ' + status.value.reason))
-const lastLabel = computed(() => showReason.value ? status.value.last.slice(0, -String(status.value.reason).length - 2) : status.value.last)
 let timer
 useEvents().on('ArcadePlaytestStatus', data => { status.value = data || {}; receivedAt.value = Date.now(); now.value = receivedAt.value })
 function refresh() { api.engineLua('if arcadePlaytest then arcadePlaytest.status() end') }
@@ -54,7 +53,7 @@ button, input { background: #fff; color: #111; border: 1px solid #777; }
 button { min-height: 2.5em; margin-right: 0.75em; }
 .last { overflow-wrap: anywhere; max-height: 4em; overflow: auto; }
 .description { color: #ccc; }
-.reason { color: #ffd36a; }
+.reason { color: #ffd36a; overflow-wrap: anywhere; }
 .question { border: 2px solid #f5ca55; padding: 0.4rem; }
 h3 { margin: 0; }
 </style>

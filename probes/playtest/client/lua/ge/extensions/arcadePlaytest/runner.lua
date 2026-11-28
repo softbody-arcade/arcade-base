@@ -16,12 +16,16 @@ function M.new(env)
   local function status()
     local limit=step and tonumber(step.timeout)
     if limit and (limit~=limit or limit==math.huge or limit==-math.huge) then limit=nil end
-    env.status({description=step and step.description, say=r.say, timeout=limit, remaining=limit and math.max(0,limit-(r.t-started)), reason=r.reason, suite=r.suite, step=step and step.name, index=r.index, total=#r.steps, counts=r.counts, question=step and not ctx.answer and step.question, last=r.last, running=r.running})
+    env.status({description=step and step.description, say=r.say, timeout=limit, remaining=limit and math.max(0,limit-(r.t-started)), reason=r.reason, reasonLine=r.reasonLine, suite=r.suite, step=step and step.name, index=r.index, total=#r.steps, counts=r.counts, question=step and not ctx.answer and step.question, last=r.last, running=r.running})
   end
   local function result(kind, name, detail)
     if not r.running and not cleaning then return end
-    if kind ~= 'note' then r.counts[kind] = r.counts[kind] + 1; r.reason=(kind=='fail' or kind=='skip') and detail or nil end
     r.last = kind:upper() .. ' ' .. tostring(name or '') .. (detail and detail ~= '' and ': ' .. tostring(detail) or '')
+    if kind ~= 'note' then
+      r.counts[kind] = r.counts[kind] + 1
+      local failed = kind=='fail' or kind=='skip'
+      r.reason = failed and detail or nil; r.reasonLine = failed and r.last or nil
+    end
     env.line(r.last); status()
   end
   local function finish()
@@ -37,7 +41,7 @@ function M.new(env)
   function r:start(suite, steps)
     if cleaning then return false end
     if self.running then finish() end
-    self.suite=suite; self.steps=steps; self.index=0; self.t=0; self.counts={pass=0,fail=0,skip=0}; self.running=true; self.last=nil; self.say=nil; self.reason=nil
+    self.suite=suite; self.steps=steps; self.index=0; self.t=0; self.counts={pass=0,fail=0,skip=0}; self.running=true; self.last=nil; self.say=nil; self.reason=nil; self.reasonLine=nil
     eventData={}; listeners={}; step=nil; started=0
     ctx={state={},t=0}; local runCtx=ctx; activeRun=runCtx
     local function args(a,b,c) if a == runCtx then return b,c end return a,b end
