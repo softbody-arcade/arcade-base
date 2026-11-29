@@ -322,12 +322,14 @@ own_check() {
   jq -e '.enableMcp == true' <<< "$input" >/dev/null 2>&1 || refuse "$file" 'enableMcp must be true'
 }
 
+declare -A own_target_start=() own_target_cmd=()
+
 own_games() {
-  local table output line pid parent comm cmd status=0
+  local table output line pid parent comm cmd start status=0
   local -A cmds=()
-  table=$(process_table)
+  table=$(process_table) || return 1
   output=$(pgrep -u "$(id -u)" -af 'BeamNG.drive.x64') || status=$?
-  (( status <= 1 )) || refuse pgrep 'cannot list processes'
+  if (( status > 1 )); then printf 'pgrep: cannot list processes\n' >&2; return 1; fi
   while IFS= read -r line; do
     if [[ $line =~ ^([0-9]+)[[:space:]]+(.*)$ ]]; then cmds[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}; fi
   done <<< "$output"
@@ -335,22 +337,16 @@ own_games() {
     [[ $comm == BeamNG.drive.x6* ]] || continue
     cmd=${cmds[$pid]-}
     [[ -n $cmd && " $cmd " != *" -nosteam "* ]] || continue
-    printf '%s\t%s\t%s\n' "$pid" "$parent" "$cmd"
+    start=$(proc_start "$pid") || continue
+    printf '%s\t%s\t%s\t%s\n' "$pid" "$parent" "$start" "$cmd"
   done <<< "$table"
-}
-
-own_pids() {
-  local games pid parent cmd
-  games=$(own_games) || exit 2
-  while IFS=$'\t' read -r pid parent cmd; do
-    [[ -z $pid ]] || printf '%s\n' "$pid"
-  done <<< "$games"
+  return 0
 }
 
 own_launched() {
-  local games pid parent cmd
+  local games pid parent start cmd
   games=$(own_games) || exit 2
-  while IFS=$'\t' read -r pid parent cmd; do
+  while IFS=$'\t' read -r pid parent start cmd; do
     [[ -n $pid && " $cmd " == *" -arcadeLaunch $1 "* ]] || continue
     printf '%s\t%s\n' "$pid" "$parent"
     return 0
@@ -366,25 +362,66 @@ parent_of() {
   return 1
 }
 
+own_survivors() {
+  local games pid parent start cmd
+  games=$(own_games) || return 1
+  while IFS=$'\t' read -r pid parent start cmd; do
+    if [[ -n $pid && ${own_target_start[$pid]-} == "$start" && ${own_target_cmd[$pid]-} == "$cmd" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done <<< "$games"
+  return 0
+}
+
+own_signal() {
+  local signal=$1 target=$2 games pid parent start cmd
+  games=$(own_games) || return 1
+  while IFS=$'\t' read -r pid parent start cmd; do
+    [[ $pid == "$target" ]] || continue
+    if [[ ${own_target_start[$pid]-} == "$start" && ${own_target_cmd[$pid]-} == "$cmd" ]]; then
+      arcade_signal "$signal" "$pid" || printf 'pid %s: cannot send %s\n' "$pid" "$signal" >&2
+    else
+      printf 'pid %s: process identity changed, not sending %s\n' "$pid" "$signal" >&2
+    fi
+    return 0
+  done <<< "$games"
+  return 0
+}
+
 own_stop() {
-  local pids pid signaled deadline listeners owners holder remaining current
-  pids=$(own_pids) || return 1
-  signaled=" ${pids//$'\n'/ } "
-  for pid in $pids; do arcade_signal TERM "$pid"; done
+  local games pid parent start cmd deadline survivors listeners owners holder killed=false
+  own_target_start=()
+  own_target_cmd=()
+  games=$(own_games) || return 1
+  while IFS=$'\t' read -r pid parent start cmd; do
+    [[ -n $pid ]] || continue
+    own_target_start[$pid]=$start
+    own_target_cmd[$pid]=$cmd
+  done <<< "$games"
+  for pid in "${!own_target_start[@]}"; do own_signal TERM "$pid" || return 1; done
   deadline=$(( $(now_ms) + $(wait_ms "$own_term_wait") ))
   while :; do
-    remaining=
-    current=$(own_pids) || return 1
-    for pid in $current; do
-      [[ $signaled == *" $pid "* ]] && remaining+=" $pid"
-    done
-    [[ -n $remaining ]] || break
+    survivors=$(own_survivors) || return 1
+    [[ -n $survivors ]] || break
     if (( $(now_ms) >= deadline )); then
-      for pid in $remaining; do arcade_signal KILL "$pid"; done
+      for pid in $survivors; do own_signal KILL "$pid" || return 1; done
+      killed=true
       break
     fi
     sleep "$poll_interval"
   done
+  if $killed; then
+    deadline=$(( $(now_ms) + $(wait_ms "$own_port_wait") ))
+    while :; do
+      survivors=$(own_survivors) || return 1
+      [[ -n $survivors ]] || break
+      if (( $(now_ms) >= deadline )); then
+        printf 'pid %s: still running after KILL\n' "${survivors//$'\n'/, }" >&2
+        return 1
+      fi
+      sleep "$poll_interval"
+    done
+  fi
   deadline=$(( $(now_ms) + $(wait_ms "$own_port_wait") ))
   while :; do
     listeners=$(ss -ltnpH) || { printf 'ss: cannot list listeners\n' >&2; return 1; }
@@ -399,16 +436,28 @@ own_stop() {
   done
 }
 
+own_wrapper() {
+  local want=$1 output line status=0
+  output=$(pgrep -u "$(id -u)" -af 'beammp-steam') || status=$?
+  if (( status > 1 )); then printf 'pgrep: cannot list processes\n' >&2; return 2; fi
+  while IFS= read -r line; do
+    if [[ $line =~ ^([0-9]+)[[:space:]]+(.*)$ && ${BASH_REMATCH[1]} == "$want" && ${BASH_REMATCH[2]} == *beammp-steam* ]]; then
+      return 0
+    fi
+  done <<< "$output"
+  return 1
+}
+
 own_paired() {
-  local game=$1 parent=$2 listeners owners table pid holder listener_parent conns line state local_address peer_address
+  local game=$1 parent=$2 listeners owners table pid holder listener_parent conns line local_address peer_address status
   local -a fields
   local -a game_ends=()
   own_reason='no listener on port 4444'
-  listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
+  listeners=$(ss -ltnpH) || { own_reason='cannot list listeners'; return 2; }
   owners=$(listener_owners 4444 "$listeners")
   [[ -n $owners ]] || return 1
-  table=$(process_table)
-  conns=$(ss -tnpH) || refuse ss 'cannot list connections'
+  table=$(process_table) || { own_reason='cannot list processes'; return 2; }
+  conns=$(ss -tnpH) || { own_reason='cannot list connections'; return 2; }
   while IFS= read -r line; do
     read -ra fields <<< "$line"
     (( ${#fields[@]} >= 5 )) && [[ ${fields[0]} == ESTAB && ${fields[4]##*:} == 4444 && $line =~ pid=$game[,\)] ]] || continue
@@ -418,6 +467,13 @@ own_paired() {
     listener_parent=$(parent_of "$pid" "$table") || listener_parent=
     if (( pid <= 0 )) || [[ $listener_parent != "$parent" ]]; then
       own_reason="the listener on port 4444 ($holder, pid $pid) does not have the game's parent (${listener_parent:-unknown} instead of $parent)"
+      continue
+    fi
+    status=0
+    own_wrapper "$parent" || status=$?
+    if (( status == 2 )); then own_reason='cannot list processes'; return 2; fi
+    if (( status == 1 )); then
+      own_reason="the parent (pid $parent) shared by the game and the listener on port 4444 is not the Steam wrapper beammp-steam"
       continue
     fi
     own_reason="the game (pid $game) has no established connection to the listener on port 4444 ($holder, pid $pid)"
@@ -446,7 +502,7 @@ own_start() {
   load_timing
   own_check
   command -v steam >/dev/null || refuse steam 'command not found'
-  running=$(own_pids) || exit 1
+  running=$(own_games) || exit 1
   if [[ -n $running ]]; then
     printf 'Closing the running game to restart it for the playtest.\n' >&2
     own_stop || exit 1
@@ -477,8 +533,10 @@ own_start() {
   deadline=$(( $(now_ms) + $(wait_ms "$own_join_wait") ))
   own_listener=
   while :; do
-    if own_paired "$game" "$parent"; then break; fi
-    if (( $(now_ms) >= deadline )); then fail_own_start "$game" "$own_reason"; fi
+    status=0
+    own_paired "$game" "$parent" || status=$?
+    (( status != 0 )) || break
+    if (( status == 2 || $(now_ms) >= deadline )); then fail_own_start "$game" "$own_reason"; fi
     sleep "$poll_interval"
   done
   printf 'game_pid=%s\nlauncher_pid=%s\nlauncher_log_offset=%s\n' "$game" "$own_listener" "$offset"

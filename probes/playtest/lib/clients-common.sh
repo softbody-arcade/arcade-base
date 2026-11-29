@@ -39,7 +39,21 @@ own_launcher_log() {
 if [[ ${ARCADE_TEST_MODE:-} == 1 ]] && declare -F arcade_signal >/dev/null; then
   :
 else
-  arcade_signal() { kill -s "$1" -- "$2" 2>/dev/null || true; }
+  arcade_signal() { kill -s "$1" -- "$2" 2>/dev/null; }
+fi
+
+if [[ ${ARCADE_TEST_MODE:-} == 1 ]] && declare -F proc_start >/dev/null; then
+  :
+else
+  proc_start() {
+    local stat rest
+    local -a fields
+    stat=$(cat -- "/proc/$1/stat" 2>/dev/null) || return 1
+    rest=${stat##*) }
+    read -ra fields <<< "$rest"
+    [[ ${fields[19]-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
+  }
 fi
 
 declare -a protected_dirs=()

@@ -18,13 +18,16 @@ cat > "$tmp/world-bin/ss" <<'STUB'
 #!/usr/bin/env bash
 case "$*" in
   -ltnpH) cat -- "$WORLD/listeners" ;;
-  -tnpH) cat -- "$WORLD/connections" ;;
+  -tnpH)
+    [[ -z ${SS_CONN_FAILS:-} ]] || { echo 'ss: connection query failed' >&2; exit 1; }
+    cat -- "$WORLD/connections" ;;
   *) echo "unexpected ss $*" >&2; exit 2 ;;
 esac
 STUB
 cat > "$tmp/world-bin/ps" <<'STUB'
 #!/usr/bin/env bash
 [[ $* == '-eo pid=,ppid=,comm=' ]] || { echo "unexpected ps $*" >&2; exit 2; }
+[[ -z ${PS_FAILS:-} ]] || { echo 'ps: process listing failed' >&2; exit 1; }
 cat -- "$WORLD/processes"
 STUB
 cat > "$tmp/world-bin/systemd-run" <<'STUB'
@@ -267,6 +270,7 @@ reset_world() {
   : > "$world/cmdlines"
   : > "$world/signals"
   rm -rf -- "$world/pair"
+  rm -f -- "$world"/start-* "$world"/startcalls-*
   mkdir -p "$world/pair"
   echo 5000 > "$world/nextpid"
 }
@@ -523,6 +527,7 @@ no_calls
 cat > "$tmp/world-bin/pgrep" <<'STUB'
 #!/usr/bin/env bash
 [[ $1 == -u && $3 == -af ]] || { echo "unexpected pgrep $*" >&2; exit 2; }
+[[ -z ${PGREP_FAILS:-} ]] || { echo 'pgrep: listing failed' >&2; exit 2; }
 grep -E -- "$4" "$WORLD/cmdlines"
 STUB
 cat > "$tmp/world-bin/steam" <<'STUB'
@@ -534,12 +539,14 @@ scenario=${STEAM_SCENARIO:-ok}
 launcher_parent=6290
 [[ $scenario != other-parent ]] || launcher_parent=6999
 peer=50000
+wrapper_command='bash /fixture/bin/beammp-steam'
+[[ $scenario != bad-wrapper ]] || wrapper_command='bash /fixture/bin/other-script'
 [[ $scenario != bad-tuple ]] || peer=50001
 {
   printf '6290 1 beammp-steam\n6999 1 other-wrapper\n6300 6290 BeamNG.drive.x6\n6301 %s BeamMP-Launcher\n' "$launcher_parent"
 } >> "$WORLD/processes"
 {
-  printf '6290 bash /fixture/bin/beammp-steam /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$4"
+  printf '6290 %s /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$wrapper_command" "$4"
   printf '6300 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$4"
 } >> "$WORLD/cmdlines"
 printf 'LISTEN 0      4096       127.0.0.1:4444       0.0.0.0:*    users:(("BeamMP-Launcher",pid=6301,fd=3))\n' >> "$WORLD/listeners"
@@ -560,9 +567,20 @@ world_die() {
 }
 arcade_signal() {
   printf '%s %s\n' "$1" "$2" >> "$WORLD/signals"
+  [[ -z ${SIGNAL_FAILS:-} ]] || return 1
+  if [[ -n ${TERM_REUSES:-} ]]; then echo 2000 > "$WORLD/start-$2"; return 0; fi
+  if [[ $1 == KILL && -n ${SURVIVE_KILL:-} ]]; then return 0; fi
   if [[ $1 == KILL || -z ${STUBBORN:-} ]]; then world_die "$2"; fi
 }
-export -f world_die arcade_signal
+proc_start() {
+  local count
+  grep -q "^$1 " "$WORLD/processes" || return 1
+  count=$(( $(cat "$WORLD/startcalls-$1" 2>/dev/null || echo 0) + 1 ))
+  echo "$count" > "$WORLD/startcalls-$1"
+  if [[ $1 == "${START_FLIP_PID:-}" ]] && (( count >= ${START_FLIP_CALL:-1000000} )); then echo 2000; return 0; fi
+  if [[ -f $WORLD/start-$1 ]]; then cat "$WORLD/start-$1"; else echo 1000; fi
+}
+export -f world_die arcade_signal proc_start
 own=$ARCADE_OWN_USER
 own_settings=$own/settings/settings.json
 own_fast=(ARCADE_OWN_TIMEOUT=1 ARCADE_CLIENTS_POLL=0.05)
@@ -577,6 +595,10 @@ own_game() {
   printf '6100 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OLD\n' >> "$world/cmdlines"
   listen 127.0.0.1 4444 BeamMP-Launcher 6101
   echo 6101 > "$world/pair/6100"
+}
+bare_game() {
+  process 6100 1 BeamNG.drive.x6
+  printf '6100 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OLD\n' >> "$world/cmdlines"
 }
 extra_game() {
   process 6200 1 BeamNG.drive.x6
@@ -746,6 +768,69 @@ reset_world
 own_start STEAM_SCENARIO=bad-tuple
 exit_is "$start_status" 1 'connection tuple that does not match'
 has connection "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
+[[ ! -s $tmp/output ]]
+cmp "$tmp/expected" "$sentinel"
+
+reset_world
+bare_game
+status=0
+PS_FAILS=1 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop when the process list fails'
+has 'process listing failed' "$tmp/error"
+no_signals
+status=0
+PGREP_FAILS=1 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop when pgrep fails'
+no_signals
+own_start PS_FAILS=1
+exit_is "$start_status" 1 'own-start when the process list fails'
+lacks steam "$world/calls"
+no_signals
+status=0
+SIGNAL_FAILS=1 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop when signals fail'
+has 'pid 6100: cannot send TERM' "$tmp/error"
+has 'pid 6100: cannot send KILL' "$tmp/error"
+: > "$world/signals"
+status=0
+SURVIVE_KILL=1 STUBBORN=1 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop with a game that survives KILL and a free port'
+has 'pid 6100: still running after KILL' "$tmp/error"
+[[ $(cat "$world/signals") == $'TERM 6100\nKILL 6100' ]]
+lacks 6100 "$world/listeners"
+
+reset_world
+bare_game
+status=0
+START_FLIP_PID=6100 START_FLIP_CALL=2 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with a PID reused before TERM'
+has 'pid 6100: process identity changed, not sending TERM' "$tmp/error"
+no_signals
+status=0
+TERM_REUSES=1 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with a PID reused after TERM'
+[[ $(cat "$world/signals") == 'TERM 6100' ]]
+reset_world
+bare_game
+status=0
+STUBBORN=1 START_FLIP_PID=6100 START_FLIP_CALL=3 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with a PID reused while waiting'
+[[ $(cat "$world/signals") == 'TERM 6100' ]]
+
+reset_world
+own_start STEAM_SCENARIO=ok SS_CONN_FAILS=1
+exit_is "$start_status" 1 'connection query failing after the launch'
+has 'connection query failed' "$tmp/error"
+has 'cannot list connections' "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
+[[ ! -s $tmp/output ]]
+
+reset_world
+own_start STEAM_SCENARIO=bad-wrapper
+exit_is "$start_status" 1 'game and listener under an unrelated parent'
+has beammp-steam "$tmp/error"
+has 6290 "$tmp/error"
 [[ $(cat "$world/signals") == 'TERM 6300' ]]
 [[ ! -s $tmp/output ]]
 cmp "$tmp/expected" "$sentinel"
