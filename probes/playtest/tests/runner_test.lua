@@ -153,4 +153,22 @@ r:start('reset',{h.action('grab',function(c) resetCtx=c; c.say('hello'); c.fail(
 r:start('reset2',{h.wait('wait',10)}); assert(statuses[#statuses].suite=='reset2' and statuses[#statuses].say==nil and statuses[#statuses].reason==nil and statuses[#statuses].reasonLine==nil); r:stop()
 local passCtx
 r:start('passdetail',{h.action('grab',function(c) passCtx=c; c.fail('x','bad'); c.pass('y','fine') end)}); r:update(0); assert(r.reason==nil and r.reasonLine==nil)
+r:start('progress-wait',{{name='wait',enter=function(c) c.pass('partial') end,poll=function() end}}); r:update(0); assert(not r:progress().firstDone); r:stop()
+local records={}
+env.now=function() return 123.5 end
+local oldLine=env.line
+env.line=function(s,record) oldLine(s); records[#records+1]=record end
+local called=0
+r:start('conducted',{h.action('first',function() end)}, {context=function(c,api) called=called+1; api.result('look','sky',nil,{shot='a.png'}) end})
+assert(called==1 and records[#records].at==123.5 and records[#records].shot=='a.png')
+assert(not r:progress().firstDone); r:update(0); assert(r.outcome=='completed' and r:progress().firstDone and not r:progress().running)
+r:start('stop',{h.wait('wait',5)}); r:stop('lease'); assert(r.outcome=='stopped' and r.stopReason=='lease')
+r:start('stop',{h.wait('wait',5)}); r:stop(); assert(r.outcome=='stopped' and r.stopReason=='stop')
+local badCleanup={h.action('x',function() end)}; badCleanup.cleanup=function() error('bad') end
+r:start('cleanup',badCleanup); r:update(0); assert(r.outcome=='stopped')
+local entered=false
+r:start('resume',{h.action('skip',function() error('entered') end),h.action('resume',function() entered=true end)}, {from='resume'}); r:update(0); assert(entered and r.outcome=='completed')
+r:start('resume',{h.action('x',function() end)}, {from='missing'}); assert(r.outcome=='stopped' and lines[#lines-1]=='FAIL resume: no step missing')
+r:start('defaults',{{name='plain',poll=function() end},h.ask('ask','?')},{defaults={step=120,ask=300}}); r:update(0); assert(statuses[#statuses].timeout==120); r:update(120); r:update(0); assert(statuses[#statuses].timeout==300 and r:progress().index==2 and r:progress().firstDone); r:stop()
+env.line=oldLine
 print('runner tests passed')

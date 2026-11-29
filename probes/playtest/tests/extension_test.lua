@@ -40,4 +40,16 @@ ext.run('questions'); ext.onUpdate(0); ext.answer('pass','wrong',2); assert(stat
 setExtensionUnloadMode=nil
 assert(pcall(ext.onExtensionLoaded) and pcall(ext.onExtensionUnloaded))
 
+local encoded, serial={},0
+jsonEncode=function(v) serial=serial+1; local key='json'..serial; encoded[key]=v; return key end
+local prefix='settings/arcade-playtest/'
+package.preload['arcadePlaytest/suites/conducted']=function() return function(h) local steps={h.action('one',function(c) c.pass('ok') end),h.ask('ask','?')}; steps.required={you={'ready'}}; steps.cleanup=function() cleaned=cleaned+1 end; return steps end end
+files={}; local started,err=ext.run('conducted',{invocation='i1',run='r',launch='L',defaults={step=120,ask=300}})
+assert(started==true and not err and files[prefix..'conducted.txt']:match(' invocation i1\n'))
+local meta=encoded[files[prefix..'meta.json']]; assert(meta.run=='r' and meta.launch=='L' and meta.invocation=='i1' and meta.required.you[1]=='ready' and meta.timeoutSum==420)
+ext.onUpdate(0); local linekey=files[prefix..'conducted.lines.jsonl']:match('([^\n]+)'); local line=encoded[linekey]; assert(line.run=='r' and line.launch=='L' and line.invocation=='i1' and line.kind=='pass')
+local existing=files[prefix..'conducted.txt']; started,err=ext.run('missing',{invocation='i2'}); assert(started==false and err and files[prefix..'conducted.txt']==existing)
+local before=cleaned; ext.stop('lease'); local outcome=encoded[files[prefix..'outcome.json']]; assert(outcome.run=='r' and outcome.launch=='L' and outcome.invocation=='i1' and outcome.outcome=='stopped' and outcome.reason=='lease' and cleaned==before+1)
+ext.run('conducted',{invocation='i1',run='r',launch='L'}); ext.onExtensionUnloaded(); outcome=encoded[files[prefix..'outcome.json']]; assert(outcome.reason=='unloaded')
+files={}; ext.run('demo'); ext.onUpdate(0); ext.stop(); assert(not files[prefix..'meta.json'] and not files[prefix..'outcome.json'] and not files[prefix..'demo.lines.jsonl'])
 print('extension tests passed')
