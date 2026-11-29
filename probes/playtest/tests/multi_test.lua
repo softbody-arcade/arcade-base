@@ -19,7 +19,7 @@ local r = runner.new({status=noop, toast=noop, now=function() return 0 end,
 local function start(role, step)
   if r.running then r:stop() end
   lines = {}
-  r:start('suite', {step}, {context=function(c, api)
+  r:start('suite', step.name and {step} or step, {context=function(c, api)
     ctx = c
     multi.context(mb, {run='run', launch='launch', role=role, own=role=='you'})(c, api)
   end})
@@ -68,4 +68,55 @@ local missing = multi.missingRequired({required={second={'check 1','check 2'},yo
   {kind='fail', role='second', name='check 1'}, {kind='note', role='second', name='check 2'},
   {kind='pass', role='you', name='check 2'}})
 assert(#missing == 1 and missing[1] == 'second: check 2')
+local calls, blocked = 0, false
+local actions = {switch_next_vehicle={ctx='tlua',
+  onDown='extensions.core_input_vehicleSwitching.switchCycleVehicle(PLAYER, 1)'}}
+extensions = {core_input_vehicleSwitching={switchCycleVehicle=function(player, direction)
+  assert(player == 0 and direction == 1)
+  calls = calls + 1
+end}}
+be = {getPlayerVehicleID=function(_, player) assert(player == 0) return 42 end}
+core_input_actionFilter = {isActionBlocked=function(action) return blocked and action == 'switch_next_vehicle' end}
+core_input_actions = {getActiveActions=function() return actions end,
+  executeCommand=function(evt, value, vehicle, player)
+    assert(evt == actions.switch_next_vehicle and value == 1 and vehicle == 42 and player == 0)
+    assert(loadstring((evt.onDown:gsub('PLAYER', tostring(player)))))()
+    return 1
+  end}
+local cycle = h.input('cycle', 'switch_next_vehicle')
+start('you', cycle)
+assert(calls == 1 and lines[1].kind == 'pass')
+blocked = true
+start('you', cycle)
+assert(calls == 1 and lines[1].kind == 'fail' and lines[1].detail == 'blocked: switch_next_vehicle')
+start('you', h.input('unknown', 'absent'))
+assert(calls == 1 and lines[1].kind == 'fail' and lines[1].detail:find('absent'))
+
+local files, completed = {}, {}
+package.loaded.screenshot = {createScreenshotTracked=function(params)
+  assert(params.writeJPG == false)
+  files[#files+1] = params.filename .. '.png'
+  return #files
+end, getScreenshotCompletion=function(id)
+  assert(files[id])
+  return completed[id]
+end}
+local look = h.look('sky / check', '?')
+start('you', {look, look})
+r:update(1)
+assert(#files == 1 and files[1] == 'screenshots/arcade-playtest/run/launch-1.png' and #lines == 0)
+completed[1] = {id=1, result=0, filename=files[1], phase='done'}
+r:update(1)
+r:update(0)
+assert(#lines == 1 and lines[1].kind == 'look' and lines[1].name == 'sky / check')
+assert(lines[1].detail == '?' and lines[1].shot == files[1])
+assert(#files == 2 and files[2] == 'screenshots/arcade-playtest/run/launch-2.png')
+completed[2] = {id=2, result=1, filename=files[2], phase='error'}
+r:update(0)
+assert(lines[2].kind == 'fail' and lines[2].name == 'sky / check')
+start('you', look)
+r:update(14)
+assert(#lines == 0)
+r:update(1)
+assert(lines[1].kind == 'fail' and lines[1].detail == 'timed out after 15 s')
 print('multi_test passed')

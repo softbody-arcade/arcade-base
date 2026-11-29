@@ -46,6 +46,46 @@ function M.context(mailbox, info)
 end
 
 function M.install(h)
+  function h.input(name, action)
+    return h.action(name, function(ctx)
+      if core_input_actionFilter.isActionBlocked(action) then error('blocked: ' .. action, 0) end
+      local evt = core_input_actions.getActiveActions()[action]
+      if not evt then error('unknown action: ' .. action, 0) end
+      if not evt.onDown then error('no onDown: ' .. action, 0) end
+      local vehicle = be:getPlayerVehicleID(0)
+      if (not evt.ctx or evt.ctx == 'vlua') and not scenetree.findObject(vehicle) then
+        error('no player vehicle: ' .. action, 0)
+      end
+      if core_input_actions.executeCommand(evt, 1, vehicle, 0) == 0 then
+        error('could not dispatch: ' .. action, 0)
+      end
+      ctx.pass(name)
+    end)
+  end
+  local shotRun, shotLaunch
+  local counter = 0
+  function h.look(name, question)
+    local key = {}
+    return {name=name, timeout=15, enter=function(ctx)
+      if shotRun ~= ctx.run or shotLaunch ~= ctx.launch then
+        shotRun, shotLaunch, counter = ctx.run, ctx.launch, 0
+      end
+      counter = counter + 1
+      local stem = string.format('screenshots/arcade-playtest/%s/%s-%d', ctx.run, ctx.launch, counter)
+      local id = require('screenshot').createScreenshotTracked({filename=stem, writeJPG=false, superSampling=1})
+      if not id or id == 0 then error('could not start screenshot', 0) end
+      ctx.state[key] = {id=id, path=stem .. '.png'}
+    end, poll=function(ctx)
+      local shot = ctx.state[key]
+      local completion = require('screenshot').getScreenshotCompletion(shot.id)
+      if not completion then return end
+      if completion.phase ~= 'done' or completion.result ~= 0 then
+        error('screenshot failed: ' .. tostring(completion.result), 0)
+      end
+      ctx.result('look', name, question, {shot=shot.path})
+      return true
+    end}
+  end
   local ask = h.ask
   function h.ask(...)
     local step = ask(...)
