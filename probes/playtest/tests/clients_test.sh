@@ -14,7 +14,7 @@ one=$ARCADE_CLIENTS_HOME/slot1
 two=$ARCADE_CLIENTS_HOME/slot2
 settings=$one/current/settings
 cfg=$one/launcher/Launcher.cfg
-game=$settings/game-settings.json
+game=$settings/settings.json
 refused() {
   local path=$1 status=0
   shift
@@ -42,18 +42,18 @@ grep -Fiq intro "$tmp/message"
 [[ $("$clients" check slot1) == ok && $(cat "$one/current/.arcade-client") == slot1 ]]
 jq -e '.Port == 4446 and .Build == "Default" and .CachingDirectory == "./Resources"' "$cfg" >/dev/null
 jq -e '. == {"tos":true}' "$settings/beammp/config.json" >/dev/null
-jq -e '.launcherPort == 4446 and .enableMcp == false and .GraphicDisplayModes == "Window"
+jq -e '.launcherPort == 4446 and .enableMcp == true and .GraphicDisplayModes == "Window"
   and .GraphicDisplayResolutions == "1280 720" and .GraphicAntialias == 0
   and .fpsLimitBackgroundEnabled == true and .fpsLimitBackground == 20
   and ([.GraphicOverallQuality,.GraphicMeshQuality,.GraphicTextureQuality,.GraphicLightingQuality,
-    .GraphicShaderQuality,.GraphicPostfxQuality] | all(. == "Lowest"))' "$game" >/dev/null
+    .GraphicShaderQuality,.GraphicPostfxQuality,.GraphicShadowsQuality,.GraphicTerrainQuality] | all(. == "Lowest"))' "$game" >/dev/null
 mkdir -p "$settings/cloud" "$settings/arcade-playtest" "$settings/input maps"
 touch "$settings/cloud/private" "$settings/arcade-playtest/private"
 printf 'binding' > "$settings/input maps/.key"
 jq '.launcherIp="localhost" | .custom=42 | .enableMcp=true' "$game" > "$tmp/game"
 cp "$tmp/game" "$game"
 "$clients" create slot2 2
-jq -e '.launcherPort == 4448 and .enableMcp == false and .custom == 42 and (has("launcherIp") | not)' "$two/current/settings/game-settings.json" >/dev/null
+jq -e '.launcherPort == 4448 and .enableMcp == true and .custom == 42 and (has("launcherIp") | not)' "$two/current/settings/settings.json" >/dev/null
 cmp "$settings/input maps/.key" "$two/current/settings/input maps/.key"
 [[ ! -e $two/current/settings/cloud && ! -e $two/current/settings/arcade-playtest ]]
 for missing in current/.arcade-client launcher current/settings; do

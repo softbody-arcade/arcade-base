@@ -43,7 +43,7 @@ seed_settings() {
   local source=$1 target=$2 entry dest
   (cd -- "$source" && find . -mindepth 1 \( -path ./cloud -o -path ./arcade-playtest \) -prune -o -printf '%P\0') |
     while IFS= read -r -d '' entry; do
-      case $entry in game-settings.json|beammp/config.json) continue ;; esac
+      case $entry in settings.json|beammp/config.json) continue ;; esac
       dest=$target/$entry
       entry=$source/$entry
       if [[ -d $entry ]]; then
@@ -62,22 +62,22 @@ game_settings() {
   if [[ -f $game ]]; then input=$(cat -- "$game") || return 1; fi
   jq -es --argjson port "$port" '
     select(length == 1) | .[0] | select(type == "object") | del(.launcherIp) | . + {
-      launcherPort: $port, enableMcp: false,
+      launcherPort: $port, enableMcp: true,
       GraphicDisplayModes: "Window", GraphicDisplayResolutions: "1280 720",
       GraphicOverallQuality: "Lowest", GraphicMeshQuality: "Lowest", GraphicTextureQuality: "Lowest",
-      GraphicLightingQuality: "Lowest", GraphicShaderQuality: "Lowest", GraphicPostfxQuality: "Lowest",
+      GraphicLightingQuality: "Lowest", GraphicShaderQuality: "Lowest", GraphicPostfxQuality: "Lowest", GraphicShadowsQuality: "Lowest", GraphicTerrainQuality: "Lowest",
       GraphicAntialias: 0, fpsLimitBackgroundEnabled: true, fpsLimitBackground: 20
     }' <<< "$input"
 }
 
 create_client() {
   local other=$clients_home/slot$((3 - $1)) settings=$root/current/settings
-  local marker=$root/current/.arcade-client game=$settings/game-settings.json seed=false
+  local marker=$root/current/.arcade-client game=$settings/settings.json seed=false
   local settings_input=$game
   if [[ ! -f $marker || ! -f $game ]]; then
     if [[ -d $other/current/settings ]]; then
       check_tree "$other" create
-      if [[ ! -e $game ]]; then settings_input=$other/current/settings/game-settings.json; fi
+      if [[ ! -e $game ]]; then settings_input=$other/current/settings/settings.json; fi
       check_file "$settings_input"
       seed=true
     else
