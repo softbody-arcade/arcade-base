@@ -1,0 +1,177 @@
+local joinkit = require('arcadePlaytest/joinkit')
+local mailbox = require('arcadePlaytest/mailbox')
+local multi = require('arcadePlaytest/multi')
+local M = {}
+local joinPath = 'settings/arcade-playtest/join.json'
+local status = {phase='idle', attempt=1, player='', session=false, part='none', ready=false}
+local req, box, null
+local initialized, dirty, ended = false, false, false
+local phaseAt, nextRetry, lastFps, frameCount, frameTime
+local triedLogin, joinRequested = false, false
+
+local function now()
+  if type(socket) == 'table' and type(socket.gettime) == 'function' then return socket.gettime() end
+  return os.time()
+end
+
+local function set(field, value)
+  if status[field] ~= value then status[field], dirty = value, true end
+end
+
+local function publish()
+  if dirty then
+    box:writeStatus(status)
+    dirty = false
+  end
+end
+
+local function phase(name, detail)
+  phaseAt = now()
+  set('phase', name)
+  publish()
+  log((name == 'refused' or name == 'failed') and 'E' or 'I', 'arcade-kit', detail and name .. ': ' .. detail or name)
+end
+
+function M.identity()
+  return {run=req and req.run, launch=req and req.launch, role=req and req.role, phase=status.phase, player=status.player}
+end
+
+local function initialize()
+  initialized = true
+  local raw = readFile(joinPath)
+  if not raw then return end
+  null = jsonDecode('null')
+  local value = jsonDecode(raw)
+  req = type(value) == 'table' and value or {}
+  for _, field in ipairs({'suite', 'invocation', 'resumeAt'}) do
+    if req[field] == null then req[field] = nil end
+  end
+  status.server, status.fps = null, null
+  box = mailbox.new({read=readFile, write=writeFile, encode=jsonEncode, decode=jsonDecode, now=now}, req)
+  box:poll()
+  local port = settings.getValue('launcherPort')
+  local ok, why = joinkit.validate(req, {
+    now=now(), args=Engine.getStartingArgs(), launcherIp=settings.getValue('launcherIp'),
+    launcherPort=tonumber(port), leaseOk=box:leaseOk()
+  })
+  if port ~= nil and not tonumber(port) then ok, why = false, 'launcherPort' end
+  if not ok then phase('refused', why); return end
+  log('I', 'arcade-kit', 'launch ' .. req.launch)
+  set('part', req.suite and 'waiting' or 'none')
+  phase('waitLauncher')
+  nextRetry = phaseAt
+end
+
+local function prepare(t, net)
+  if status.phase == 'waitLauncher' then
+    if t - phaseAt >= 180 then phase('failed', 'launcher timed out')
+    elseif net and net.isLauncherConnected() then phase('login')
+    elseif net and t >= nextRetry then
+      nextRetry = t + 5
+      net.connectToLauncher(true)
+    end
+  end
+  if status.phase == 'login' then
+    local auth = net and net.getAuthResult()
+    if type(auth) == 'table' and (auth.success == true or auth.Auth == 1) then phase('waitGo')
+    elseif t - phaseAt >= 30 then phase('failed', 'authentication timed out')
+    elseif net and req.kind == 'extra' and not triedLogin then
+      triedLogin = true
+      net.login()
+    end
+  end
+  if status.phase ~= 'waitGo' then return end
+  joinRequested = joinRequested or not req.late or box:joinNow()
+  if joinRequested and net and box:goFor(status.attempt) then
+    phase('joining')
+    net.connectToServer('127.0.0.1', req.serverPort, req.serverName, true)
+    if req.once then FS:removeFile(joinPath) end
+  end
+end
+
+local function observe(net)
+  local session = net ~= nil and net.isMPSession()
+  local server = session and net.getCurrentServer()
+  local matches = server and server.ip == '127.0.0.1' and tonumber(server.port) == req.serverPort
+  set('session', session)
+  set('server', matches and '127.0.0.1:' .. req.serverPort or null)
+  if matches then
+    if status.phase == 'joining' then
+      phase('joined')
+      lastFps, frameCount, frameTime = phaseAt, 0, 0
+    end
+    if status.player == '' and MPConfig then set('player', MPConfig.getNickname() or '') end
+  end
+end
+
+local function progress()
+  local p = extensions.arcadePlaytest.progress()
+  set('ready', p.firstDone)
+  if not p.running then set('part', 'done') end
+end
+
+local function stopPart(reason)
+  if status.part == 'running' then
+    extensions.arcadePlaytest.stop(reason)
+    progress()
+  elseif status.part == 'waiting' then
+    box:writeOutcome({invocation=req.invocation, outcome='stopped', reason=reason})
+    set('part', 'done')
+  end
+end
+
+local function updatePart()
+  if status.part == 'waiting' and status.phase ~= 'left' then
+    local start = req.start == 'synced' and status.phase == 'joined' and box:startNow()
+    if start or (req.start ~= 'synced' and extensions.isExtensionLoaded(req.start)) then
+      local started, err = extensions.arcadePlaytest.run(req.suite, {
+        invocation=req.invocation, run=req.run, launch=req.launch, from=req.resumeAt,
+        defaults={step=120, ask=300},
+        context=multi.context(box, {run=req.run, launch=req.launch, role=req.role, own=req.kind == 'own'})
+      })
+      if not started then
+        stopPart(err)
+        phase('failed', err)
+        return
+      end
+      set('part', 'running')
+      extensions.arcadePlaytest.onUpdate(0)
+    end
+  end
+  if status.part == 'running' then progress() end
+end
+
+local function update(dt)
+  local t, net = now(), MPCoreNetwork
+  box:poll()
+  if box:over() and not ended then stopPart('over'); ended = true end
+  if not ended then prepare(t, net) end
+  if status.phase ~= 'joining' and status.phase ~= 'joined' and status.phase ~= 'left' then return end
+  if not ended and not box:leaseOk() then
+    stopPart('lease')
+    phase('lost', 'conductor lost')
+    return
+  end
+  if net and box:leaveNow() and status.phase ~= 'left' then
+    net.leaveServer(false)
+    phase('left')
+  end
+  observe(net)
+  if not ended then updatePart() end
+  if status.phase == 'joined' and dt and dt > 0 then
+    frameCount, frameTime = frameCount + 1, frameTime + dt
+    if t - lastFps >= 5 then
+      set('fps', frameCount / frameTime)
+      dirty = true
+      lastFps, frameCount, frameTime = t, 0, 0
+    end
+  end
+end
+
+function M.onUpdate(dtReal)
+  if not initialized then initialize() end
+  if box and status.phase ~= 'refused' and status.phase ~= 'failed' and status.phase ~= 'lost' then update(dtReal) end
+  publish()
+end
+
+return M
