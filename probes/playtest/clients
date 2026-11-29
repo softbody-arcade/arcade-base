@@ -323,14 +323,9 @@ own_check() {
   jq -e '.enableMcp == true' <<< "$input" >/dev/null 2>&1 || refuse "$file" 'enableMcp must be true'
 }
 
-declare -A own_target_start=() own_target_cmd=()
-own_selected_pid= own_selected_start= own_selected_cmd=
+declare -A own_target_start=()
+own_selected_pid= own_selected_start=
 arg_sep=$'\037'
-
-split_args() {
-  local -n split_target=$1
-  IFS=$arg_sep read -ra split_target <<< "$2"
-}
 
 read_args() {
   local status=0 word
@@ -356,21 +351,69 @@ owned_by_me() {
   [[ $owner == "$my_uid" ]]
 }
 
-launch_args() {
-  local -a words
-  local i
-  split_args words "$1"
-  for (( i = 0; i + 1 < ${#words[@]}; i++ )); do
-    if [[ ${words[i]} == -arcadeLaunch && ${words[i + 1]} == "$2" ]]; then return 0; fi
+main_game() {
+  local first=${read_args_words[0]-} prefix rest word
+  local -a words=("${read_args_words[@]}")
+  if (( ${#words[@]} == 1 )) && [[ $first == *' '* ]]; then
+    [[ $first == *BeamNG.drive.x64* ]] || return 1
+    prefix=${first%%BeamNG.drive.x64*}
+    rest=${first#"$prefix"BeamNG.drive.x64}
+    [[ ( -z $prefix || $prefix == */ ) && $prefix != *' -'* && ( -z $rest || $rest == ' '* ) ]] || return 1
+    read -ra words <<< "$first"
+  else
+    [[ ${first##*/} == BeamNG.drive.x64 ]] || return 1
+  fi
+  for word in "${words[@]}"; do
+    [[ $word != --type=* && ${word,,} != -nosteam ]] || return 1
+  done
+  return 0
+}
+
+own_wrapper() {
+  local want=$1 status=0 word
+  owned_by_me "$want" || status=$?
+  if (( status == 1 )); then return 1; fi
+  if (( status != 0 )); then return 2; fi
+  read_args "$want" || status=$?
+  if (( status == 1 || status == 3 )); then return 1; fi
+  if (( status != 0 )); then
+    printf 'pid %s: cannot read the process arguments\n' "$want" >&2
+    return 2
+  fi
+  for word in "${read_args_words[@]}"; do
+    [[ ${word##*/} != beammp-steam ]] || return 0
+  done
+  return 1
+}
+
+wrapper_of() {
+  local -n wrapper_parents=$2
+  local pid=${wrapper_parents[$1]:-0} steps=0 status
+  wrapper_pid= wrapper_launch=
+  while (( pid > 1 && steps++ < 64 )); do
+    status=0
+    own_wrapper "$pid" || status=$?
+    if (( status == 2 )); then return 2; fi
+    if (( status == 0 )); then
+      wrapper_pid=$pid
+      local i
+      for (( i = 0; i + 1 < ${#read_args_words[@]}; i++ )); do
+        if [[ ${read_args_words[i]} == -arcadeLaunch ]]; then wrapper_launch=${read_args_words[i + 1]}; break; fi
+      done
+      return 0
+    fi
+    pid=${wrapper_parents[$pid]:-0}
   done
   return 1
 }
 
 own_games() {
-  local table pid parent comm start status word skip
+  local table pid parent comm start status child
+  local -A parents=()
   table=$(process_table) || return 1
+  while read -r child parent comm; do [[ -z $child ]] || parents[$child]=$parent; done <<< "$table"
   while read -r pid parent comm; do
-    [[ $comm == BeamNG.drive.x6* ]] || continue
+    [[ -n $pid && $comm == *BeamNG* ]] || continue
     status=0
     owned_by_me "$pid" || status=$?
     if (( status == 1 )); then continue; fi
@@ -384,26 +427,32 @@ own_games() {
     fi
     if (( status != 0 )); then printf 'pid %s: cannot read the process arguments\n' "$pid" >&2; return 1; fi
     [[ ${#read_args_words[@]} -gt 0 ]] || continue
-    skip=false
-    for word in "${read_args_words[@]}"; do
-      if [[ $word == -nosteam ]]; then skip=true; fi
-    done
-    ! $skip || continue
+    main_game || continue
+    local own_launch= i
+    if (( ${#read_args_words[@]} > 1 )); then
+      for (( i = 0; i + 1 < ${#read_args_words[@]}; i++ )); do
+        if [[ ${read_args_words[i]} == -arcadeLaunch ]]; then own_launch=${read_args_words[i + 1]}; break; fi
+      done
+    fi
     status=0
     start=$(proc_start "$pid") || status=$?
     if (( status == 1 )); then continue; fi
     if (( status != 0 )); then printf 'pid %s: cannot read the process start time\n' "$pid" >&2; return 1; fi
-    printf '%s\t%s\t%s\t%s\n' "$pid" "$parent" "$start" "$read_args_joined"
+    status=0
+    wrapper_of "$pid" parents || status=$?
+    (( status != 2 )) || return 1
+    if [[ -n $wrapper_pid ]]; then own_launch=$wrapper_launch; fi
+    printf '%s\t%s\t%s\t%s\n' "$pid" "${wrapper_pid:-0}" "$start" "${own_launch:-.}"
   done <<< "$table"
   return 0
 }
 
 own_launched() {
-  local games pid parent start cmd
+  local games pid wrapper start launched
   games=$(own_games lenient) || exit 2
-  while IFS=$'\t' read -r pid parent start cmd; do
-    [[ -n $pid ]] && launch_args "$cmd" "$1" || continue
-    printf '%s\t%s\t%s\t%s\n' "$pid" "$parent" "$start" "$cmd"
+  while IFS=$'\t' read -r pid wrapper start launched; do
+    [[ -n $pid && $launched == "$1" ]] || continue
+    printf '%s\t%s\t%s\n' "$pid" "$wrapper" "$start"
     return 0
   done <<< "$games"
   return 1
@@ -418,10 +467,10 @@ parent_of() {
 }
 
 own_survivors() {
-  local games pid parent start cmd
+  local games pid wrapper start launched
   games=$(own_games lenient) || return 1
-  while IFS=$'\t' read -r pid parent start cmd; do
-    if [[ -n $pid && ${own_target_start[$pid]-} == "$start" && ${own_target_cmd[$pid]-} == "$cmd" ]]; then
+  while IFS=$'\t' read -r pid wrapper start launched; do
+    if [[ -n $pid && ${own_target_start[$pid]-} == "$start" ]]; then
       printf '%s\n' "$pid"
     fi
   done <<< "$games"
@@ -429,11 +478,11 @@ own_survivors() {
 }
 
 own_signal() {
-  local signal=$1 target=$2 games pid parent start cmd
+  local signal=$1 target=$2 games pid wrapper start launched
   games=$(own_games lenient) || return 1
-  while IFS=$'\t' read -r pid parent start cmd; do
+  while IFS=$'\t' read -r pid wrapper start launched; do
     [[ $pid == "$target" ]] || continue
-    if [[ ${own_target_start[$pid]-} == "$start" && ${own_target_cmd[$pid]-} == "$cmd" ]]; then
+    if [[ ${own_target_start[$pid]-} == "$start" ]]; then
       arcade_signal "$signal" "$pid" || printf 'pid %s: cannot send %s\n' "$pid" "$signal" >&2
     else
       printf 'pid %s: process identity changed, not sending %s\n' "$pid" "$signal" >&2
@@ -484,27 +533,23 @@ own_stop_targets() {
 }
 
 own_stop() {
-  local games pid parent start cmd
+  local games pid wrapper start launched
   own_target_start=()
-  own_target_cmd=()
   games=$(own_games) || return 1
-  while IFS=$'\t' read -r pid parent start cmd; do
+  while IFS=$'\t' read -r pid wrapper start launched; do
     [[ -n $pid ]] || continue
     own_target_start[$pid]=$start
-    own_target_cmd[$pid]=$cmd
   done <<< "$games"
   own_stop_targets
 }
 
 own_stop_launched() {
-  local games pid parent start cmd
+  local games pid wrapper start launched
   own_target_start=()
-  own_target_cmd=()
   games=$(own_games lenient) || return 1
-  while IFS=$'\t' read -r pid parent start cmd; do
-    [[ -n $pid ]] && launch_args "$cmd" "$1" || continue
+  while IFS=$'\t' read -r pid wrapper start launched; do
+    [[ -n $pid && $launched == "$1" ]] || continue
     own_target_start[$pid]=$start
-    own_target_cmd[$pid]=$cmd
     break
   done <<< "$games"
   (( ${#own_target_start[@]} > 0 )) || return 0
@@ -513,31 +558,12 @@ own_stop_launched() {
 
 own_stop_selected() {
   own_target_start=()
-  own_target_cmd=()
   own_target_start[$own_selected_pid]=$own_selected_start
-  own_target_cmd[$own_selected_pid]=$own_selected_cmd
   own_stop_targets
 }
 
-own_wrapper() {
-  local want=$1 status=0 word
-  owned_by_me "$want" || status=$?
-  if (( status == 1 )); then return 1; fi
-  if (( status != 0 )); then return 2; fi
-  read_args "$want" || status=$?
-  if (( status == 1 )); then return 1; fi
-  if (( status != 0 )); then
-    (( status == 3 )) || printf 'pid %s: cannot read the process arguments\n' "$want" >&2
-    return 2
-  fi
-  for word in "${read_args_words[@]}"; do
-    [[ ${word##*/} != beammp-steam ]] || return 0
-  done
-  return 1
-}
-
 own_paired() {
-  local game=$1 parent=$2 listeners owners table pid holder listener_parent conns line local_address peer_address status
+  local game=$1 wrapper=$2 listeners owners table pid holder listener_parent conns line local_address peer_address status
   local -a fields
   local -a game_ends=()
   own_reason='no listener on port 4444'
@@ -553,8 +579,8 @@ own_paired() {
   done <<< "$conns"
   while IFS=$'\t' read -r pid holder; do
     listener_parent=$(parent_of "$pid" "$table") || listener_parent=
-    if (( pid <= 0 )) || [[ $listener_parent != "$parent" ]]; then
-      own_reason="the listener on port 4444 ($holder, pid $pid) does not have the game's parent (${listener_parent:-unknown} instead of $parent)"
+    if (( pid <= 0 )) || [[ $listener_parent != "$wrapper" ]]; then
+      own_reason="the listener on port 4444 ($holder, pid $pid) is not a child of the game's Steam wrapper beammp-steam (parent ${listener_parent:-unknown} instead of $wrapper)"
       continue
     fi
     status=0
@@ -565,10 +591,10 @@ own_paired() {
       continue
     fi
     status=0
-    own_wrapper "$parent" || status=$?
+    own_wrapper "$wrapper" || status=$?
     if (( status == 2 )); then own_reason='cannot list processes'; return 2; fi
     if (( status == 1 )); then
-      own_reason="the parent (pid $parent) shared by the game and the listener on port 4444 is not the Steam wrapper beammp-steam"
+      own_reason="the game's wrapper (pid $wrapper) is no longer the Steam wrapper beammp-steam"
       continue
     fi
     own_reason="the game (pid $game) has no established connection to the listener on port 4444 ($holder, pid $pid)"
@@ -593,7 +619,7 @@ fail_own_start() {
 }
 
 own_start() {
-  local log offset=0 deadline listeners owners port pid holder found game parent running status game_start game_cmd current
+  local log offset=0 deadline listeners owners port pid holder found game wrapper running status game_start current
   load_timing
   own_check
   command -v steam >/dev/null || refuse steam 'command not found'
@@ -620,8 +646,8 @@ own_start() {
     found=$(own_launched "$launch") || status=$?
     (( status < 2 )) || fail_own_start "$launch" 'cannot list processes'
     if (( status == 0 )); then
-      IFS=$'\t' read -r game parent game_start game_cmd <<< "$found"
-      own_selected_pid=$game own_selected_start=$game_start own_selected_cmd=$game_cmd
+      IFS=$'\t' read -r game wrapper game_start <<< "$found"
+      own_selected_pid=$game own_selected_start=$game_start
       break
     fi
     if (( $(now_ms) >= deadline )); then
@@ -634,7 +660,7 @@ own_start() {
   own_listener=
   while :; do
     status=0
-    own_paired "$game" "$parent" || status=$?
+    own_paired "$game" "$wrapper" || status=$?
     if (( status == 0 )); then
       status=0
       current=$(proc_start "$game") || status=$?

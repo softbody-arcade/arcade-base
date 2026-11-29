@@ -568,11 +568,23 @@ if [[ -n ${STEAM_STRANGER:-} ]]; then
   printf '6500 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OTHER\n' >> "$WORLD/cmdlines"
   [[ -z ${STEAM_STRANGER_SEP:-} ]] || printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 "-arcadeLaunch"$'\037'"OTHER" > "$WORLD/args-6500"
 fi
+game_parent=6290
+game_comm=BeamNG.drive.x6
+if [[ -n ${STEAM_CONTAINER:-} ]]; then
+  printf '6293 6290 reaper\n6294 6293 srt-bwrap\n6295 6294 pv-adverb\n' >> "$WORLD/processes"
+  printf '6293 /steam/reaper SteamLaunch AppId=284160\n6294 /steam/srt-bwrap --args 26\n6295 /usr/lib/pv-adverb --prefix=/usr\n' >> "$WORLD/cmdlines"
+  game_parent=6295
+fi
+[[ -z ${STEAM_REWRITE:-} ]] || game_comm='===>>> BeamNGMa'
 {
-  printf '6290 1 beammp-steam\n6999 1 other-wrapper\n6300 6290 BeamNG.drive.x6\n6301 %s BeamMP-Launcher\n' "$launcher_parent"
+  printf '6290 1 beammp-steam\n6999 1 other-wrapper\n6300 %s %s\n6301 %s BeamMP-Launcher\n' "$game_parent" "$game_comm" "$launcher_parent"
 } >> "$WORLD/processes"
+if [[ -n ${STEAM_HELPERS:-} ]]; then
+  printf '6305 6300 BeamNG.drive.x6\n6306 6305 BeamNG.drive.x6\n' >> "$WORLD/processes"
+  printf '6305 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 --type=zygote --no-sandbox\n6306 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 --type=renderer\n' >> "$WORLD/cmdlines"
+fi
 {
-  printf '6290 %s /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$wrapper_command" "$4"
+  printf '6290 %s /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 %s\n' "$wrapper_command" "$game_tail"
   printf '6300 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 %s\n' "$game_tail"
 } >> "$WORLD/cmdlines"
 [[ -z ${STEAM_FOREIGN_WRAPPER:-} ]] || echo 99999 > "$WORLD/uid-6290"
@@ -583,7 +595,9 @@ case ${STEAM_ARG:-} in
   nl) printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" $'-x\ny' > "$WORLD/args-6300" ;;
   sep) printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" $'-x\037y' > "$WORLD/args-6300" ;;
 esac
+[[ -z ${STEAM_REWRITE:-} ]] || printf '%s\0' "/games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -forcecloud -arcadelaunch on ${4,,}" > "$WORLD/args-6300"
 [[ $scenario != embedded-launch ]] || printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -userpath "/x -arcadeLaunch $4" > "$WORLD/args-6300"
+[[ $scenario != embedded-launch ]] || printf '%s\0' bash /fixture/bin/beammp-steam /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -userpath "/x -arcadeLaunch $4" > "$WORLD/args-6290"
 [[ $scenario != spaced-wrapper ]] || printf '%s\0' bash '/fixture/a b/beammp-steam' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" > "$WORLD/args-6290"
 [[ $scenario != dir-wrapper ]] || printf '%s\0' bash '/fixture/beammp-steam/other-script' > "$WORLD/args-6290"
 printf 'LISTEN 0      4096       127.0.0.1:4444       0.0.0.0:*    users:(("BeamMP-Launcher",pid=6301,fd=3))\n' >> "$WORLD/listeners"
@@ -982,6 +996,37 @@ own_start STEAM_SCENARIO=bad-tuple STEAM_TWIN=1
 exit_is "$start_status" 1 'a pairing failure next to a second game with the same launch id'
 [[ $(cat "$world/signals") == 'TERM 6300' ]] || fail "more than the selected game was signalled: $(cat "$world/signals")"
 has 6310 "$world/processes"
+
+reset_world
+own_start STEAM_SCENARIO=ok STEAM_CONTAINER=1 STEAM_REWRITE=1 STEAM_HELPERS=1
+exit_is "$start_status" 0 'a game inside the Steam runtime container with a rewritten name and command line'
+[[ $(cat "$tmp/output") == $'game_pid=6300\nlauncher_pid=6301\nlauncher_log_offset=7' ]] || fail "wrong game or launcher selected: $(cat "$tmp/output")"
+no_signals
+
+reset_world
+own_start STEAM_SCENARIO=bad-tuple STEAM_CONTAINER=1 STEAM_REWRITE=1 STEAM_HELPERS=1
+exit_is "$start_status" 1 'a pairing failure inside the Steam runtime container'
+[[ $(cat "$world/signals") == 'TERM 6300' ]] || fail "cleanup must stop the main game only, not its helpers: $(cat "$world/signals")"
+
+reset_world
+process 6090 1 beammp-steam
+process 6093 6090 reaper
+process 6095 6093 pv-adverb
+process 6100 6095 '===>>> BeamNGMa'
+process 6105 6100 BeamNG.drive.x6
+process 6101 6090 BeamMP-Launcher
+process 6200 1 '===>>> BeamNGMa'
+printf '6090 bash /fixture/bin/beammp-steam /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OLD\n' >> "$world/cmdlines"
+printf '6093 /steam/reaper SteamLaunch\n6095 /usr/lib/pv-adverb --prefix=/usr\n' >> "$world/cmdlines"
+printf '6105 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 --type=gpu-process\n' >> "$world/cmdlines"
+printf '%s\0' '/games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -forcecloud -arcadelaunch on old' > "$world/args-6100"
+printf '%s\0' '/games2/BeamNG.drive/BinLinux/BeamNG.drive.x64 -nosteam -mcpport 4447 -arcadelaunch on x' > "$world/args-6200"
+listen 127.0.0.1 4444 BeamMP-Launcher 6101
+echo 6101 > "$world/pair/6100"
+status=0
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with a rewritten game, its helpers and a rewritten extra client'
+[[ $(cat "$world/signals") == 'TERM 6100' ]] || fail "own-stop must stop only the main own game: $(cat "$world/signals")"
 
 reset_world
 own_start STEAM_SCENARIO=bad-tuple START_FLIP_PID=6300 START_FLIP_CALL=2
