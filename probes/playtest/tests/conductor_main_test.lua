@@ -2060,6 +2060,52 @@ local function round4Tests()
     contains(w:reportText(), 'after the deadline')
   end)
 
+  case('a report read that starts before the deadline and ends after it', function()
+    local w = newWorld()
+    w:at(1, function(self) self:putMeta('you', {you = {'a'}}, 10) end)
+    w:at(609, function(self)
+      self:putLines('you', {{at = 609, kind = 'pass', name = 'a'}})
+      self:putOutcome('you', 'completed')
+      self.ctl.clients.you.prepared = false
+      self.bumpOnRead = true
+    end)
+    local deps = w.deps
+    function w:deps()
+      local d = deps(self)
+      local world = self
+      d.files = setmetatable({readJsonl = function(path, cursor)
+        local a, b = files.readJsonl(path, cursor)
+        if world.bumpOnRead and cursor == 0 then world.time = 700 end
+        return a, b
+      end}, {__index = files})
+      return d
+    end
+    local code = w:go()
+    absent(w:reportText(), 'PASS a', 'a line whose read ended after the deadline is not counted')
+    eq(code, 1, 'a required check read only past the deadline')
+  end)
+
+  case('a clean sample applied after the verification limit', function()
+    local w = newWorld()
+    w:at(2, function(self)
+      self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}})
+      local c = self.ctl.clients.you
+      c.verified, c.badSamples, c.alive = true, 1, true
+      local world = self
+      local tick = self.ctl.tick
+      self.ctl.tick = function(ctl, now)
+        if world.time >= 126 and not world.spanned then
+          world.spanned = true
+          world.time = 130
+          c.badSamples, c.clearedAt = 0, 130
+        end
+        return tick(ctl, now)
+      end
+    end)
+    eq(w:go(), 1, 'a foreign sample still pending at the limit fails even if a later tick clears it')
+    contains(w:output(), 'second port ownership failed on port 4445')
+  end)
+
   case('evidence admitted in time is not late', function()
     local w = newWorld({clients = '{"driver":"own","guest":"extra"}'})
     w:at(2, function(self) self.joined.driver, self.joined.guest = true, true end)

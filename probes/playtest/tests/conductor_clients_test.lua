@@ -891,6 +891,28 @@ local function round4Tests()
     eq(f.ctl.clients.first.badSamples,1)
   end)
 
+  case('expected and foreign peers next to an unowned reverse row are incomplete', function()
+    local f = verified()
+    f.connections = foreign
+    f:tick()
+    eq(f.ctl.clients.first.badSamples,1)
+    f.connections = foreign .. pair(10,11,4445,52110) .. 'ESTAB 0 0 127.0.0.1:52777 127.0.0.1:4445 users:(("game",pid=10,fd=8))\n'
+      .. 'ESTAB 0 0 127.0.0.1:4445 127.0.0.1:52777\n'
+    f:tick()
+    assert(not f.ctl.failed,'an incomplete sample with several owners is not foreign: ' .. tostring(f.ctl.failed))
+    eq(f.ctl.clients.first.badSamples,1)
+  end)
+
+  case('clearing a pending foreign sample records when it was cleared', function()
+    local f = verified()
+    f.connections = foreign
+    f:tick()
+    f.connections = good .. pair(10,11,4445,52110)
+    f:tick(3)
+    eq(f.ctl.clients.first.badSamples,0)
+    assert(type(f.ctl.clients.first.clearedAt) == 'number','clearedAt is recorded when a pending sample clears')
+  end)
+
   case('an unowned listener row leaves the pending foreign sample', function()
     local f = verified()
     f.connections = foreign

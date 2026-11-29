@@ -550,6 +550,7 @@ local function finished(ctx, mono)
       done = false
     elseif item.outcome == 'completed' then
       local foreign, unverified = (c.badSamples or 0) > 0, c.verified ~= true
+      if item.verifyFrom and c.clearedAt and c.clearedAt >= item.verifyFrom + VERIFY_SECONDS then foreign = true end
       if foreign or unverified then
         item.verifyFrom = item.verifyFrom or mono
         local expired = mono - item.verifyFrom >= VERIFY_SECONDS
@@ -566,6 +567,8 @@ local function finished(ctx, mono)
           return false
         end
         if not gone and not expired then done = false end
+      elseif item.verifyFrom then
+        item.verifyFrom = nil
       end
     end
   end
@@ -684,9 +687,9 @@ local function launchResult(ctx, role, launch, directory, current)
     return records, item.meta, item.outcome, nil
   end
   local observed, cursor = item and item.lines or {}, item and item.cursor or 0
-  local late = current and ctx.deadline ~= nil and ctx.sys.mono() >= ctx.deadline
   local lateCount = 0
   local ok, records, meta, outcome, info = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, launch, directory, ctx.suite)
+  local late = current and ctx.deadline ~= nil and ctx.sys.mono() >= ctx.deadline
   if not ok then
     ctx.out('could not read ' .. launch .. ': ' .. tostring(records))
     records, meta, outcome, info = {}, nil, nil, nil

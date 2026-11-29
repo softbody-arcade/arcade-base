@@ -85,7 +85,7 @@ function Ownership:connection(pid, port)
     end
   end
   local owner = sole(pids)
-  if next(pids) and not owner then return nil, 'connection ownership unclear', pids end
+  if next(pids) and not owner then return nil, incomplete or 'connection ownership unclear', pids end
   return owner, incomplete
 end
 
