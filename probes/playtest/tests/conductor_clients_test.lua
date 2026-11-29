@@ -71,11 +71,13 @@ local function fixture(declaration)
   serial = serial + 1
   local dir = tmp .. '/' .. serial
   local own, home = dir .. '/own', dir .. '/clients'
-  local extra, runDir = home .. '/slot1/current', dir .. '/report'
-  fsCommand({'mkdir','-p',own,extra,home .. '/slot1/launcher',runDir})
-  local f = {time=0, epoch=1800000000, listeners=listener(30814, 77) .. listener(4444, 11) .. listener(4446, 21),
-    connections=pair(10,11,4444,52010) .. pair(20,21,4446,52020), active=true, jobs={}, calls={},
-    alive={}, roots={first=own,second=extra}, records={}, firstBoxes={}, prepared={}, report=runDir}
+  local extra, third, runDir = home .. '/slot1/current', home .. '/slot2/current', dir .. '/report'
+  fsCommand({'mkdir','-p',own,extra,third,home .. '/slot1/launcher',home .. '/slot2/launcher',runDir})
+  local f = {time=0, epoch=1800000000, listeners=listener(30814, 77) .. listener(4444, 11) .. listener(4446, 21)
+      .. listener(4448, 31),
+    connections=pair(10,11,4444,52010) .. pair(20,21,4446,52020) .. pair(30,31,4448,52030), active=true, jobs={},
+    calls={}, alive={}, roots={first=own,second=extra,third=third}, records={}, firstBoxes={}, prepared={},
+    report=runDir, ssCalls=0}
   local log = dir .. '/server.log'
   write(log, '[INFO] Ann is now synced\n')
   local function protocol(role, name)
@@ -98,8 +100,10 @@ local function fixture(declaration)
   local sys = {}
   function sys.now() return f.epoch + f.time end
   function sys.mono() return f.time end
-  function sys.run(argv)
+  function sys.run(argv, limit, grace)
     if argv[1] == 'ss' then
+      f.ssCalls = f.ssCalls + 1
+      if f.hangSs then return filesystem.run({'sh','-c','trap "" TERM; sleep 30'}, limit, grace) end
       if f.failSs then return false,'ss: failed' end
       if argv[2] == '-ltnpH' then return true,f.listeners end
       eq(argv[2], '-tnpH')
@@ -153,7 +157,7 @@ local function fixture(declaration)
   function sys.spawn(argv, path)
     eq(argv[1], 'clients')
     local command = argv[2]
-    local role = command:match('^own%-') and 'first' or 'second'
+    local role = command:match('^own%-') and 'first' or (argv[3] == 'slot1' and 'second' or 'third')
     local delay = 3
     if command == 'own-start' or command == 'start' then
       delay = 30
@@ -162,16 +166,16 @@ local function fixture(declaration)
       if command == 'start' then
         local args = {}
         for i = 4,#argv,2 do args[argv[i]] = argv[i+1] end
-        eq(argv[3],'slot1')
-        eq(args['--slot'],'1')
+        local name = argv[3]
+        eq(args['--slot'],name:match('%d+'))
         eq(args['--bind-to'],'arcade-playtest-run1.service')
         eq(args['--launch'],f:join(role).launch)
-        assert(journalled('unit',args['--unit-prefix'] .. '-slot1-game.service'))
-        assert(journalled('unit',args['--unit-prefix'] .. '-slot1-launcher.service'))
+        assert(journalled('unit',args['--unit-prefix'] .. '-' .. name .. '-game.service'))
+        assert(journalled('unit',args['--unit-prefix'] .. '-' .. name .. '-launcher.service'))
       end
     elseif command == 'prepare' then
-      eq(table.concat(argv, ' '), 'clients prepare slot1 run1 demo')
-      f.prepared.second = false
+      eq(table.concat(argv, ' '), 'clients prepare ' .. argv[3] .. ' run1 demo')
+      f.prepared[role] = false
     else
       assert(command == 'stop' or command == 'own-stop')
     end
@@ -185,7 +189,7 @@ local function fixture(declaration)
     local job = assert(f.jobs[pid])
     if f.time < job.at then return false end
     f.jobs[pid] = nil
-    local game = job.role == 'first' and 10 or 20
+    local game = ({first=10,second=20,third=30})[job.role]
     local text = 'diagnostic from stderr\n'
     if job.command == 'prepare' then
       if f.failPrepare then write(job.path, 'prepare refused'); return true,1 end
@@ -197,7 +201,8 @@ local function fixture(declaration)
     else
       f.alive[game] = nil
       write(f.roots[job.role] .. '/beamng.log','final game line\n',true)
-      local launcher = game == 10 and dir .. '/own-launcher.log' or home .. '/slot1/launcher/Launcher.log'
+      local launcher = game == 10 and dir .. '/own-launcher.log'
+        or home .. '/' .. (game == 20 and 'slot1' or 'slot2') .. '/launcher/Launcher.log'
       write(launcher,'final launcher line\n',true)
     end
     write(job.path,text)
@@ -215,7 +220,7 @@ local function fixture(declaration)
   end
   function f:boot(role)
     self.ctl:start(role)
-    if role == 'second' then self:tick(3) end
+    if role ~= 'first' then self:tick(3) end
     self:tick(30)
   end
   function f:joined(role, player)
@@ -821,6 +826,115 @@ local function ownershipTests()
   assert(spent < 6,'a whole tick of hung ownership queries fits the 10 s lease: ' .. spent)
 end
 
+local function round4Tests()
+  local cases = {}
+  local function case(name, fn) cases[#cases + 1] = {name = name, fn = fn} end
+
+  local function verified()
+    local f = fixture()
+    f:boot('first')
+    f:joined('first','Ann')
+    f.listeners = f.listeners .. listener(4445,11)
+    f.connections = f.connections .. pair(10,11,4445,52110)
+    f:tick()
+    eq(f.ctl.clients.first.verified,true)
+    return f
+  end
+  local good = pair(10,11,4444,52010) .. pair(20,21,4446,52020) .. pair(30,31,4448,52030)
+  local foreign = good .. pair(10,99,4445,52601)
+
+  case('a failed query leaves the pending foreign sample', function()
+    local f = verified()
+    f.connections = foreign
+    f:tick()
+    eq(f.ctl.clients.first.badSamples,1)
+    f.failSs = true
+    f:tick(1)
+    assert(not f.ctl.failed,tostring(f.ctl.failed))
+    eq(f.ctl.clients.first.badSamples,1,'a failed query neither clears nor increments')
+    f.failSs = false
+    f.connections = good .. pair(10,11,4445,52110)
+    f:tick()
+    eq(f.ctl.clients.first.badSamples,0,'a clean positive sample clears it')
+  end)
+
+  case('a foreign sample, a failed query and a foreign sample fail', function()
+    local f = verified()
+    f.connections = foreign
+    f:tick()
+    f.failSs = true
+    f:tick(1)
+    f.failSs = false
+    f:tick()
+    assert(f.ctl.failed and f.ctl.failed:find('ownership failed',1,true),'two foreign samples around a failed query count')
+  end)
+
+  case('an incomplete row leaves the pending foreign sample', function()
+    local f = verified()
+    f.connections = foreign
+    f:tick()
+    f.connections = good .. 'ESTAB 0 0 127.0.0.1:52110 127.0.0.1:4445 users:(("game",pid=10,fd=7))\n'
+      .. 'ESTAB 0 0 127.0.0.1:4445 127.0.0.1:52110\n'
+    f:tick()
+    eq(f.ctl.clients.first.badSamples,1)
+  end)
+
+  case('no connection row leaves the pending foreign sample', function()
+    local f = verified()
+    f.connections = foreign
+    f:tick()
+    f.connections = good
+    f:tick()
+    eq(f.ctl.clients.first.badSamples,1)
+  end)
+
+  local function three()
+    local f = fixture('{"first":"own","second":"extra","third":"extra"}')
+    f:boot('first')
+    f:boot('second')
+    f:boot('third')
+    f:joined('first','Ann')
+    f:joined('second','Bob')
+    f:joined('third','Cat')
+    return f
+  end
+
+  case('one port-owner snapshot per tick', function()
+    local f = three()
+    local before = f.ssCalls
+    f:tick(1)
+    local used = f.ssCalls - before
+    assert(used >= 1 and used <= 2,'ss runs at most twice per tick, ran ' .. used)
+    f.listeners = f.listeners .. listener(4445,11)
+    f.connections = f.connections .. pair(10,11,4445,52110)
+    f:tick(1)
+    eq(f.ctl.clients.first.verified,true,'a later tick sees fresh rows')
+  end)
+
+  case('heartbeats are stamped when published', function()
+    local f = three()
+    f.hangSs = true
+    f.ctl.sys.now = filesystem.now
+    local before, started = f.ssCalls, filesystem.now()
+    f.ctl:tick()
+    local finished = filesystem.now()
+    local used = f.ssCalls - before
+    assert(used <= 2,'ss ran ' .. used .. ' times in a tick')
+    assert(finished - started < 8,'a tick of hung queries: ' .. (finished - started))
+    for _, role in ipairs({'first','second','third'}) do
+      local age = finished - f:box(role).heartbeat
+      assert(age < 6,role .. ' heartbeat is ' .. age .. ' s older than its publish time')
+    end
+  end)
+
+  local failures = {}
+  for _, item in ipairs(cases) do
+    local ok, err = pcall(item.fn)
+    if not ok then failures[#failures + 1] = item.name .. ': ' .. tostring(err) end
+  end
+  assert(#failures == 0,table.concat(failures,'\n'))
+end
+
 local function expiryTests()
   local f = fixture('{"first":"own","second":"extra"}')
   f.ctl:start('first')
@@ -850,6 +964,7 @@ local ok, err = xpcall(function()
   gameCaptureTest()
   ownershipTests()
   expiryTests()
+  round4Tests()
 end,debug.traceback)
 fsCommand({'rm','-rf','--',tmp})
 assert(ok,err)

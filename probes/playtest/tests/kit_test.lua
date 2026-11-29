@@ -310,4 +310,12 @@ extraFailed.box.startNow=true; extraFailed:frame(0.5)
 assert(extraFailed:phase()=='failed')
 extraFailed.box.leaveNow=true; extraFailed:frame(0.5)
 assert(extraFailed.leaves==0, 'only the own client leaves while failed')
+local bare=client('own'); bare.req.suite='missing_suite'; bare.req.invocation='inv'; bare.req.start='synced'
+bare.connected=true; bare.auth.success=true
+bare:start(); bare:untilPhase('waitGo'); bare:go(); bare:matched()
+bare.box.startNow=true; bare:frame(0.5)
+assert(bare:phase()=='failed')
+MPCoreNetwork.isMPSession=nil
+bare.box.leaveNow=true; bare:frame(0.5)
+assert(bare:phase()=='failed' and bare.leaves==0, 'a failed own kit without isMPSession neither errors nor leaves')
 print('client kit tests passed')

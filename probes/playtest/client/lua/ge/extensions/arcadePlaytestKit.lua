@@ -235,7 +235,7 @@ local function updateFailed()
   box:poll()
   local net = MPCoreNetwork
   if not net then return end
-  local session = net.isMPSession() == true
+  local session = (net.isMPSession and net.isMPSession()) == true
   local matches = onRequestedServer(net)
   set('session', session)
   set('server', matches and '127.0.0.1:' .. req.serverPort or null)

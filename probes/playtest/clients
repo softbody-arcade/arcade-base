@@ -332,9 +332,28 @@ split_args() {
 }
 
 read_args() {
-  local status=0
-  read_args_joined=$(proc_args "$1" | tr '\0' "$arg_sep") || status=$?
-  return "$status"
+  local status=0 word
+  read_args_words=()
+  read_args_joined=
+  mapfile -d '' -t read_args_words < <(proc_args "$1")
+  wait "$!" || status=$?
+  (( status == 0 )) || return "$status"
+  for word in "${read_args_words[@]}"; do
+    if [[ $word == *$'\t'* || $word == *$'\n'* || $word == *"$arg_sep"* ]]; then
+      printf 'pid %s: control character in the process arguments\n' "$1" >&2
+      return 3
+    fi
+  done
+  read_args_joined=$(IFS=$arg_sep; printf '%s' "${read_args_words[*]}")
+}
+
+owned_by_me() {
+  local status=0 owner
+  [[ -n ${my_uid:-} ]] || my_uid=$(id -u) || refuse id 'cannot read the account id'
+  owner=$(proc_uid "$1") || status=$?
+  if (( status == 1 )); then return 1; fi
+  if (( status != 0 )); then printf 'pid %s: cannot read the process owner\n' "$1" >&2; return 2; fi
+  [[ $owner == "$my_uid" ]]
 }
 
 launch_args() {
@@ -349,22 +368,21 @@ launch_args() {
 
 own_games() {
   local table pid parent comm start status word skip
-  local -a words
   table=$(process_table) || return 1
   while read -r pid parent comm; do
     [[ $comm == BeamNG.drive.x6* ]] || continue
     status=0
+    owned_by_me "$pid" || status=$?
+    if (( status == 1 )); then continue; fi
+    (( status == 0 )) || return 1
+    status=0
     read_args "$pid" || status=$?
     if (( status == 1 )); then continue; fi
+    if (( status == 3 )); then return 1; fi
     if (( status != 0 )); then printf 'pid %s: cannot read the process arguments\n' "$pid" >&2; return 1; fi
-    [[ -n $read_args_joined ]] || continue
-    if [[ $read_args_joined == *$'\t'* || $read_args_joined == *$'\n'* ]]; then
-      printf 'pid %s: control character in the process arguments\n' "$pid" >&2
-      return 1
-    fi
-    split_args words "$read_args_joined"
+    [[ ${#read_args_words[@]} -gt 0 ]] || continue
     skip=false
-    for word in "${words[@]}"; do
+    for word in "${read_args_words[@]}"; do
       if [[ $word == -nosteam ]]; then skip=true; fi
     done
     ! $skip || continue
@@ -500,12 +518,16 @@ own_stop_selected() {
 
 own_wrapper() {
   local want=$1 status=0 word
-  local -a words
+  owned_by_me "$want" || status=$?
+  if (( status == 1 )); then return 1; fi
+  if (( status != 0 )); then return 2; fi
   read_args "$want" || status=$?
   if (( status == 1 )); then return 1; fi
-  if (( status != 0 )); then printf 'pid %s: cannot read the process arguments\n' "$want" >&2; return 2; fi
-  split_args words "$read_args_joined"
-  for word in "${words[@]}"; do
+  if (( status != 0 )); then
+    (( status == 3 )) || printf 'pid %s: cannot read the process arguments\n' "$want" >&2
+    return 2
+  fi
+  for word in "${read_args_words[@]}"; do
     [[ ${word##*/} != beammp-steam ]] || return 0
   done
   return 1
@@ -530,6 +552,13 @@ own_paired() {
     listener_parent=$(parent_of "$pid" "$table") || listener_parent=
     if (( pid <= 0 )) || [[ $listener_parent != "$parent" ]]; then
       own_reason="the listener on port 4444 ($holder, pid $pid) does not have the game's parent (${listener_parent:-unknown} instead of $parent)"
+      continue
+    fi
+    status=0
+    owned_by_me "$pid" || status=$?
+    if (( status == 2 )); then own_reason='cannot read the process owner'; return 2; fi
+    if (( status == 1 )); then
+      own_reason="the listener on port 4444 ($holder, pid $pid) is not owned by this account"
       continue
     fi
     status=0
@@ -561,7 +590,7 @@ fail_own_start() {
 }
 
 own_start() {
-  local log offset=0 deadline listeners owners port pid holder found game parent running status game_start game_cmd
+  local log offset=0 deadline listeners owners port pid holder found game parent running status game_start game_cmd current
   load_timing
   own_check
   command -v steam >/dev/null || refuse steam 'command not found'
@@ -603,7 +632,14 @@ own_start() {
   while :; do
     status=0
     own_paired "$game" "$parent" || status=$?
-    (( status != 0 )) || break
+    if (( status == 0 )); then
+      status=0
+      current=$(proc_start "$game") || status=$?
+      if (( status != 0 )) || [[ $current != "$own_selected_start" ]]; then
+        fail_own_start "$game" 'the game process changed before the pairing was accepted'
+      fi
+      break
+    fi
     if (( status == 2 || $(now_ms) >= deadline )); then fail_own_start "$game" "$own_reason"; fi
     sleep "$poll_interval"
   done

@@ -7,9 +7,22 @@ function M.new(options)
   return setmetatable({sys=options.sys}, Ownership)
 end
 
-local function sockets(sys, option, state)
-  local ok, output = sys.run({'ss', option}, LIMIT, GRACE)
-  if not ok then return nil end
+function Ownership:begin()
+  self.snapshot = {}
+end
+
+function Ownership:finish()
+  self.snapshot = nil
+end
+
+local function sockets(self, option, state)
+  local snapshot = self.snapshot
+  if snapshot and snapshot[option] ~= nil then return snapshot[option] or nil end
+  local ok, output = self.sys.run({'ss', option}, LIMIT, GRACE)
+  if not ok then
+    if snapshot then snapshot[option] = false end
+    return nil
+  end
   local rows = {}
   for line in output:gmatch('[^\n]+') do
     local phase, localEnd, peerEnd, info = line:match('^%s*(%S+)%s+%d+%s+%d+%s+(%S+)%s+(%S+)%s*(.*)$')
@@ -19,6 +32,7 @@ local function sockets(sys, option, state)
       rows[#rows + 1] = {localEnd=localEnd, peerEnd=peerEnd, owners=owners}
     end
   end
+  if snapshot then snapshot[option] = rows end
   return rows
 end
 
@@ -32,7 +46,7 @@ local function sole(set)
 end
 
 function Ownership:listener(port)
-  local rows = sockets(self.sys, '-ltnpH', 'LISTEN')
+  local rows = sockets(self, '-ltnpH', 'LISTEN')
   if not rows then return nil, 'cannot list listeners' end
   local pids, unowned, seen = {}, false, false
   for _, row in ipairs(rows) do
@@ -53,7 +67,7 @@ local function ipv4(endpoint)
 end
 
 function Ownership:connection(pid, port)
-  local rows = sockets(self.sys, '-tnpH', 'ESTAB')
+  local rows = sockets(self, '-tnpH', 'ESTAB')
   if not rows then return nil, 'cannot list connections' end
   local target = '127.0.0.1:' .. port
   local pids, incomplete = {}, nil

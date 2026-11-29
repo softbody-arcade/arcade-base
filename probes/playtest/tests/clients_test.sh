@@ -574,6 +574,14 @@ fi
   printf '6290 %s /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$wrapper_command" "$4"
   printf '6300 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 %s\n' "$game_tail"
 } >> "$WORLD/cmdlines"
+[[ -z ${STEAM_FOREIGN_WRAPPER:-} ]] || echo 99999 > "$WORLD/uid-6290"
+[[ -z ${STEAM_FOREIGN_LAUNCHER:-} ]] || echo 99999 > "$WORLD/uid-6301"
+case ${STEAM_ARG:-} in
+  us) printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 "-arcadeLaunch"$'\037'"$4" > "$WORLD/args-6300" ;;
+  tab) printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" $'-x\ty' > "$WORLD/args-6300" ;;
+  nl) printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" $'-x\ny' > "$WORLD/args-6300" ;;
+  sep) printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" $'-x\037y' > "$WORLD/args-6300" ;;
+esac
 [[ $scenario != embedded-launch ]] || printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -userpath "/x -arcadeLaunch $4" > "$WORLD/args-6300"
 [[ $scenario != spaced-wrapper ]] || printf '%s\0' bash '/fixture/a b/beammp-steam' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" > "$WORLD/args-6290"
 [[ $scenario != dir-wrapper ]] || printf '%s\0' bash '/fixture/beammp-steam/other-script' > "$WORLD/args-6290"
@@ -626,7 +634,13 @@ proc_args() {
   read -ra words <<< "$line"
   printf '%s\0' "${words[@]}"
 }
-export -f world_die arcade_signal proc_start proc_args
+proc_uid() {
+  grep -q "^$1 " "$WORLD/processes" || return 1
+  [[ $1 != "${UID_VANISHED_PID:-}" ]] || return 1
+  [[ $1 != "${UID_UNREADABLE_PID:-}" ]] || return 2
+  if [[ -f $WORLD/uid-$1 ]]; then cat "$WORLD/uid-$1"; else id -u; fi
+}
+export -f world_die arcade_signal proc_start proc_args proc_uid
 own=$ARCADE_OWN_USER
 own_settings=$own/settings/settings.json
 own_fast=(ARCADE_OWN_TIMEOUT=1 ARCADE_CLIENTS_POLL=0.05)
@@ -990,13 +1004,70 @@ ARGS_VANISHED_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2
 exit_is "$status" 0 'own-stop with a process whose arguments vanished'
 no_signals
 
+foreign_game() {
+  process 6700 1 BeamNG.drive.x6
+  printf '6700 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch L9\n' >> "$world/cmdlines"
+  echo 99999 > "$world/uid-6700"
+}
+reset_world
+foreign_game
+own_start STEAM_SCENARIO=ok
+exit_is "$start_status" 0 'own-start next to a game owned by another user'
+lacks 'Closing' "$tmp/error"
+no_signals
+[[ $(cat "$tmp/output") == $'game_pid=6300\nlauncher_pid=6301\nlauncher_log_offset=7' ]]
+has 6700 "$world/processes"
+reset_world
+foreign_game
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error"
+no_signals
+[[ ! -s $tmp/output ]]
+reset_world
+bare_game
+status=0
+UID_UNREADABLE_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop with an unreadable process owner'
+has 'owner' "$tmp/error"
+no_signals
+status=0
+UID_VANISHED_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with a process that vanished before its owner was read'
+no_signals
+
+reset_world
+own_start STEAM_SCENARIO=ok STEAM_FOREIGN_WRAPPER=1
+exit_is "$start_status" 1 'a Steam wrapper owned by another user'
+has beammp-steam "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
+reset_world
+own_start STEAM_SCENARIO=ok STEAM_FOREIGN_LAUNCHER=1
+exit_is "$start_status" 1 'a launcher owned by another user'
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
+
+for variant in us tab nl sep; do
+  reset_world
+  own_start STEAM_SCENARIO=ok STEAM_ARG=$variant
+  exit_is "$start_status" 1 "a game argument with a control character ($variant)"
+  has 'control character' "$tmp/error"
+  lacks '6300' "$world/signals"
+done
+
+reset_world
+own_start STEAM_SCENARIO=ok START_FLIP_PID=6300 START_FLIP_CALL=2
+exit_is "$start_status" 1 'the selected game replaced before pairing is accepted'
+no_signals
+has 'process identity changed' "$tmp/error"
+[[ ! -s $tmp/output ]]
+
 real_probe=$(env -u ARCADE_TEST_MODE bash -c 'source probes/playtest/lib/clients-common.sh
 status=0; proc_start 999999999 >/dev/null || status=$?; printf "start-absent=%s\n" "$status"
 status=0; proc_start $$ >/dev/null || status=$?; printf "start-self=%s\n" "$status"
+status=0; proc_uid 999999999 >/dev/null || status=$?; printf "uid-absent=%s\n" "$status"
+status=0; uid=$(proc_uid $$) || status=$?; printf "uid-self=%s\n" "$status"; [[ $uid == $(id -u) ]] && echo uid-own
 status=0; proc_args 999999999 >/dev/null || status=$?; printf "args-absent=%s\n" "$status"
 status=0; first=$(proc_args $$ | tr "\\0" " ") || status=$?; printf "args-self=%s\n" "$status"
 case $first in bash*) echo args-own;; esac')
-for expectation in start-absent=1 start-self=0 args-absent=1 args-self=0 args-own; do
+for expectation in start-absent=1 start-self=0 uid-absent=1 uid-self=0 uid-own args-absent=1 args-self=0 args-own; do
   grep -Fxq -- "$expectation" <<< "$real_probe" || fail "real process probes: expected $expectation in: $real_probe"
 done
 echo 'client manager tests passed'

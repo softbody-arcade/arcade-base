@@ -1932,6 +1932,117 @@ local function round3Tests()
   contains(w:reportText(), 'never verified')
 end
 
+local function round4Tests()
+  local cases = {}
+  local function case(name, fn) cases[#cases + 1] = {name = name, fn = fn} end
+
+  local function pendingSample(w, setup)
+    w:at(2, function(self)
+      self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}})
+      local c = self.ctl.clients.you
+      c.verified, c.badSamples, c.alive = true, 1, true
+      setup(self, c)
+    end)
+  end
+
+  case('pending foreign sample, game exited', function()
+    local w = newWorld()
+    pendingSample(w, function(self, c)
+      self.alive[c.gamePid] = false
+      c.alive = false
+    end)
+    eq(w:go(), 1, 'a pending foreign sample and a game that exited')
+    assert(w.time < 60, 'no wait for a dead game')
+    contains(w:output(), 'second port ownership failed on port 4445')
+  end)
+
+  case('pending foreign sample, unresolved', function()
+    local w = newWorld()
+    pendingSample(w, function() end)
+    eq(w:go(), 1, 'a foreign sample that stays unresolved')
+    assert(w.time >= 125 and w.time < 400, 'failed at the verification limit, not the deadline: ' .. w.time)
+    contains(w:output(), 'second port ownership failed on port 4445')
+  end)
+
+  case('pending foreign sample, clean sample', function()
+    local w = newWorld()
+    pendingSample(w, function() end)
+    w:at(4, function(self) self.ctl.clients.you.badSamples = 0 end)
+    eq(w:go(), 0, 'a clean sample resolves it')
+    assert(w.time < 60)
+  end)
+
+  case('never verified at the limit', function()
+    local w = newWorld()
+    w:at(2, function(self)
+      self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}})
+      local c = self.ctl.clients.you
+      c.verified, c.alive = false, true
+    end)
+    eq(w:go(), 1, 'live, completed and never verified at the limit')
+    assert(w.time >= 125 and w.time < 400, 'failed at the verification limit: ' .. w.time)
+    contains(w:output(), 'second port connection timed out on port 4445')
+  end)
+
+  local function skewing(after)
+    return function(self)
+      self.reads = 0
+      local world = self
+      self.sys.mono = function()
+        world.reads = world.reads + 1
+        if world.reads > after then return world.time + 5 end
+        return world.time
+      end
+    end
+  end
+
+  case('clock crosses the deadline inside observe', function()
+    local w = newWorld()
+    w:at(1, function(self) self:putMeta('you', {you = {'a'}}, 10) end)
+    w:at(609, function(self)
+      skewing(1)(self)
+      self:putLines('you', {{at = 609, kind = 'pass', name = 'a'}})
+      self:putOutcome('you', 'completed')
+    end)
+    eq(w:go(), 1, 'the clock crosses the deadline while the evidence is read')
+    contains(w:output(), 'deadline exceeded')
+    contains(w:reportText(), 'after the deadline')
+    absent(w:reportText(), 'PASS a', 'a line read after the deadline is not counted')
+  end)
+
+  case('clock crosses the deadline after admission', function()
+    local w = newWorld()
+    w:at(1, function(self) self:putMeta('you', {you = {'a'}}, 10) end)
+    w:at(609, function(self)
+      skewing(3)(self)
+      self:putLines('you', {{at = 609, kind = 'pass', name = 'a'}})
+      self:putOutcome('you', 'completed')
+    end)
+    eq(w:go(), 1, 'the clock crosses the deadline after the evidence was admitted')
+    contains(w:output(), 'deadline exceeded')
+  end)
+
+  case('evidence admitted in time is not late', function()
+    local w = newWorld({clients = '{"driver":"own","guest":"extra"}'})
+    w:at(2, function(self) self.joined.driver, self.joined.guest = true, true end)
+    w:at(5, function(self)
+      self:putMeta('driver', {driver = {'a'}}, 100)
+      self:putLines('driver', {{at = 5, kind = 'pass', name = 'a'}})
+      self:putOutcome('driver', 'completed')
+    end)
+    eq(w:go(), 1, 'the other part never finishes')
+    contains(w:output(), 'deadline exceeded')
+    absent(w:reportText(), 'after the deadline', 'evidence admitted in time is not late')
+  end)
+
+  local failures = {}
+  for _, item in ipairs(cases) do
+    local ok, err = pcall(item.fn)
+    if not ok then failures[#failures + 1] = item.name .. ': ' .. tostring(err) end
+  end
+  assert(#failures == 0, table.concat(failures, '\n'))
+end
+
 local function round3RecoveryTests()
   local w = newWorld()
   local st = state.new(w.stateDir, 'nomarker')
@@ -1992,6 +2103,7 @@ local ok, err = xpcall(function()
   reportedTests()
   linkAndShotMainTests()
   round3Tests()
+  round4Tests()
   round3RecoveryTests()
 end, debug.traceback)
 sh('rm', '-rf', '--', tmp)

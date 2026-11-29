@@ -395,6 +395,11 @@ local function printLine(ctx, role, launch, record)
   ctx.out(('[%s/%s] %s'):format(role, launch, text))
 end
 
+local function afterDeadline(ctx)
+  if ctx.frozen == true then return true end
+  return ctx.deadline ~= nil and ctx.sys.mono() >= ctx.deadline
+end
+
 local function observe(ctx)
   local ctl = ctx.ctl
   recordCreated(ctx)
@@ -411,24 +416,28 @@ local function observe(ctx)
         ctx.out(('[%s] %s'):format(role.role, tostring(item.phase)))
       end
       if ctx.suite then
-        local frozen = ctx.frozen == true
         local meta = readMeta(c.protocol .. '/meta.json')
         if meta and meta.run == ctx.a.run and meta.launch == c.launch and meta.invocation == ctx.invocation then
-          if frozen then item.lateMeta = true else item.meta = meta end
+          local encoded = json.encode(meta)
+          if item.metaEncoded ~= encoded then
+            if afterDeadline(ctx) then item.lateMeta = true else item.meta, item.metaEncoded = meta, encoded end
+          end
         end
         local outcome = readJsonObject(c.protocol .. '/outcome.json')
         if outcome and outcome.run == ctx.a.run and outcome.launch == c.launch and outcome.invocation == ctx.invocation
-          and type(outcome.outcome) == 'string' then
-          if frozen then item.lateOutcome = outcome.outcome else item.outcome = outcome.outcome end
+          and type(outcome.outcome) == 'string' and item.outcome ~= outcome.outcome then
+          if afterDeadline(ctx) then item.lateOutcome = outcome.outcome else item.outcome = outcome.outcome end
         end
         local path = c.protocol .. '/' .. ctx.suite .. '.lines.jsonl'
         if c.prepared == true and exists(path) then
           local records, cursor = ctx.deps.files.readJsonl(path, item.cursor)
           local first = item.cursor
           item.cursor = cursor
+          local late
           for index, record in ipairs(records) do
             if matching(record, ctx.a.run, c.launch, ctx.invocation) then
-              if frozen then
+              if late == nil then late = afterDeadline(ctx) end
+              if late then
                 item.lateLines = (item.lateLines or 0) + 1
               else
                 item.lines[first + index] = record
@@ -537,9 +546,25 @@ local function finished(ctx, mono)
     local c = ctl.clients[role.role]
     local item = c and c.launch and ctx.launches[c.launch]
     if not item or c.pending or not (item.outcome == 'completed' or item.outcome == 'stopped') then return false end
-    if item.outcome == 'completed' and c.alive ~= false and (c.verified ~= true or (c.badSamples or 0) > 0) then
-      item.verifyFrom = item.verifyFrom or mono
-      if mono - item.verifyFrom < VERIFY_SECONDS then return false end
+    if item.outcome == 'completed' then
+      local foreign, unverified = (c.badSamples or 0) > 0, c.verified ~= true
+      if foreign or unverified then
+        item.verifyFrom = item.verifyFrom or mono
+        local expired = mono - item.verifyFrom >= VERIFY_SECONDS
+        local gone = c.alive == false
+        local port = 4445 + 2 * (role.slot or 0)
+        if foreign and (gone or expired) then
+          ctl.failed = ctl.failed or (role.role .. ': second port ownership failed on port ' .. port)
+          ctl.over = true
+          return false
+        end
+        if unverified and expired then
+          ctl.failed = ctl.failed or (role.role .. ': second port connection timed out on port ' .. port)
+          ctl.over = true
+          return false
+        end
+        if not gone and not expired then return false end
+      end
     end
   end
   return true
@@ -579,7 +604,13 @@ local function loop(ctx)
     if ctx.ctl.failed then return false, ctx.ctl.failed end
     local checked, complete = pcall(finished, ctx, mono)
     if not checked then return false, 'conductor error: ' .. tostring(complete) end
-    if complete then return true end
+    if complete then
+      if sys.mono() >= ctx.deadline then
+        ctx.frozen = true
+        return false, 'deadline exceeded'
+      end
+      return true
+    end
     local ticked, tickError = pcall(ctx.ctl.tick, ctx.ctl, sys.now())
     if not ticked then return false, 'conductor error: ' .. tostring(tickError) end
     if ctx.ctl.failed then return false, ctx.ctl.failed end

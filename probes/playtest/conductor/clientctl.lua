@@ -110,7 +110,7 @@ local function client(self, role)
 end
 
 local function publish(self, c, now)
-  local box = {run=self.run,launch=c.launch,heartbeat=now,go=c.go or json.null,joinNow=c.joinNow,
+  local box = {run=self.run,launch=c.launch,heartbeat=self.sys.now(),go=c.go or json.null,joinNow=c.joinNow,
     startNow=c.startNow,leaveNow=c.leaveNow,over=self.over,signals=self.signals,store=self.store,requests=self.requests}
   self.files.writeAtomic(c.protocol .. '/mailbox.json', json.encode(box))
 end
@@ -346,8 +346,8 @@ local function checkOwnership(self, c, now, done)
     if c.badSamples >= 2 then fail(self,c,'second port ownership failed on port ' .. (c.port+1)) end
     return
   end
-  c.badSamples = 0
-  if not peerError and listener == c.launcherPid and peer == c.launcherPid then
+  if not listenError and not peerError and listener == c.launcherPid and peer == c.launcherPid then
+    c.badSamples = 0
     c.verified = true
   elseif not c.verified and mono - c.joinedAt >= 120 then
     fail(self,c,'second port connection timed out on port ' .. (c.port+1))
@@ -443,6 +443,15 @@ local function advance(self, c, now)
 end
 
 function Control:tick(now)
+  local own = self.ownership
+  if own and own.begin then own:begin() end
+  local ok, a, b = pcall(self.step, self, now)
+  if own and own.finish then own:finish() end
+  if not ok then error(a, 0) end
+  return a, b
+end
+
+function Control:step(now)
   now = now or self.sys.now()
   for _,r in ipairs(self.roles) do
     local c = self.clients[r.role]

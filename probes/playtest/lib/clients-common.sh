@@ -59,6 +59,20 @@ else
   }
 fi
 
+if [[ ${ARCADE_TEST_MODE:-} == 1 ]] && declare -F proc_uid >/dev/null; then
+  :
+else
+  proc_uid() {
+    local uid
+    if ! uid=$(stat -c %u -- "/proc/$1" 2>/dev/null); then
+      [[ -e /proc/$1 ]] || return 1
+      return 2
+    fi
+    [[ $uid =~ ^[0-9]+$ ]] || return 2
+    printf '%s\n' "$uid"
+  }
+fi
+
 if [[ ${ARCADE_TEST_MODE:-} == 1 ]] && declare -F proc_args >/dev/null; then
   :
 else
