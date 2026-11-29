@@ -49,7 +49,7 @@ Outcomes that would make this a failure even if the code worked:
 - **Screenshot checks judged by the agent are marked "checked by agent"** with their screenshot, for the maintainer to skim after the run, until the agent's calls have proven reliable.
 - **The conductor runs outside the game.** Running it inside the maintainer's client was rejected: that client may itself have to leave and rejoin.
 - **Suites run inside the games** (revised after the plan review): each client runs its part with today's runner; the conductor directs them. Running steps on the PC was dropped because real checks are game code and existing suites and helpers couldn't be reused. A rejoin can name the step to resume at, and a run-wide store keeps values across restarts, so nothing decided earlier is lost.
-- **Rejoin checks use three clients**, because a round only starts with two players. For "the same player comes back", the maintainer's account leaves and rejoins while the guests keep the round going.
+- **Rejoin checks use three clients**, because a round only starts with two players. For "the same player comes back", the maintainer's account leaves and rejoins while the guests keep the round going. (Clarified 2026-11-29: a rejoin during prep, like #110's cop, works with two clients, because the server keeps a prep round going when a cop leaves. Three are needed when the round must keep running while a client is away.)
 - **The maintainer's client spectates by default.** A suite gives it a role only when the check needs the account or a human.
 - **An open game is restarted:** when `make game` or `make playtest` starts while the maintainer's game is open, the tool closes it and starts it again through Steam, rather than reusing it or asking first.
 
@@ -74,10 +74,17 @@ A run has one **own** client (the maintainer's game, signed in to their BeamMP a
 A suite declares its clients in a small file next to it, `<suite>.clients.json`, so the conductor knows them without loading game code:
 
 ```json
-{ "first": "own", "second": { "kind": "extra", "late": true } }
+{ "first": "own", "second": { "kind": "extra", "start": "copsAndRobbers" } }
 ```
 
-A role is `own` or `extra`, optionally with `"late": true` (its game starts and its suite runs, but it doesn't join until a step asks for it). No file means one role, `you`, on the own client. When the declaration names no own role, the own client still starts and joins with role `you` and runs no suite part, so the maintainer can watch and answer questions. Role names match `^[a-z][a-z0-9_]*$`.
+A role is `own` or `extra`, with two optional settings:
+
+- `"late": true`: its game starts and its part waits, but the client doesn't join until a step asks for it;
+- `"start"`: when its part starts. The default, `"synced"`, starts every part only once **all** non-late clients are synced, so a part can rely on the game's server-side extensions and on the other participants being present, as today's suites do. A game extension name, such as `"copsAndRobbers"`, starts the part as soon as that extension is loaded during the join, before the client is synced; a part that has to catch what happens during its own join (spectator entry, a cleanup call) uses it. On a fresh launch the game's mod only arrives during the join, so the main menu is never a start point.
+
+A part that starts early must install everything it needs in its **first step**, which is one action: the runner enters one step per frame, and the server's first events for a joining client arrive only after the level has loaded. The kit reports the part as ready once that step has run.
+
+A declaration must name exactly one `own` role; the maintainer's client always has a part, even when it only sits out. Without a `.clients.json` file the suite is a single-client suite (see **Single-client suites**). **Questions belong to the own role**: an ask in an extra client's part fails that step with `no person at this client`. **Spectating is the game's job:** the own role's part puts the client in its game's sit-out or spectator state (for Cops and Robbers, `copsAndRobbers.ui({action="sitOut", on=true})`) and signals it before another part starts a round. Role names match `^[a-z][a-z0-9_]*$`.
 
 Each client runs the whole suite file with `ctx.role` set to its role; steps for other roles are skipped (a helper `h.on(role, step)` makes that one line, as `cnr_110_gaps`' `onSide` does today).
 
@@ -97,10 +104,11 @@ Each client runs the whole suite file with `ctx.role` set to its role; steps for
 
 ### Isolation
 
-Before every write into an extra client's folder (settings, launcher config, marker, installer files, join request) and before starting its launcher, the client manager checks each **actual destination path**, not only its top folder:
+Before every write into an extra client's folder (settings, launcher config, marker, installer files, join request) and before every start of its launcher and game, the client manager checks:
 
-- no component of the path is a symbolic link, and its fully resolved form lies outside the maintainer's `~/.local/share/BeamNG/BeamNG.drive/`;
-- its device and inode, and those of its parent, are not those of any directory in the maintainer's `BeamNG.drive` folder, and no mount point exists anywhere under the extra client's folder before the manager's own bind mount.
+- each **actual destination path**: no component is a symbolic link, its fully resolved form lies outside the maintainer's `~/.local/share/BeamNG/BeamNG.drive/`, and its device and inode, and those of its parent, are not those of any directory in that folder;
+- the **whole client tree**, because the launcher and the game write anywhere inside it (the launcher rewrites `mods/db.json` and `mods/multiplayer/` in place): no symbolic link anywhere in it, no regular file with more than one hard link, and no mount point under it before the manager's own bind mount;
+- the **launcher's cache folder**: `Launcher.cfg`'s `CachingDirectory` must be `./Resources`, which resolves inside the client's launcher folder.
 
 Inside the namespace, after the bind mount and before running anything, the manager checks the **production path** the launcher hardcodes (`~/.local/share/BeamNG/BeamNG.drive/current`, resolved from the account's home in `/etc/passwd`, not from overridable settings): it must show the extra client's marker file. A failed mount, or a missing or wrong marker, stops the start before the launcher or game runs. Any failed check names the offending path.
 
@@ -112,22 +120,29 @@ The complete list of what the tooling writes into the maintainer's user folder:
 - in `settings/arcade-playtest/`: the join request, the conductor's mailbox for this client, the client's status and request files, and the results files (as today);
 - screenshots under `screenshots/arcade-playtest/`, which the conductor moves into the run's folder.
 
-The conductor removes the join request and the mailbox at the end of every run, and the client kit refuses them once their run is over (see **Joining**).
+Before writing there, the conductor checks that `settings/arcade-playtest/` and `screenshots/arcade-playtest/` are real directories inside the own folder, with no symbolic link on the way, and creates them itself when missing. The join request and the mailbox are removed at the end of every run, including after a kill (see **The conductor**), and the client kit refuses them once their run is over (see **Joining**).
 
 ### Joining
 
-The client kit is a startup script (`scripts/arcadePlaytest/modScript.lua`, which the game loads from any user folder) plus a small extension, installed by `install.sh`. `make game` and `make playtest` run the installer for the own folder first, so a fresh folder works.
+The client kit is a startup script (`scripts/arcadePlaytest/modScript.lua`, which the game loads from any user folder) plus a small extension, installed by `install.sh`. `make game` and `make playtest` run the installer for the own folder first, so a fresh install of the kit works. The own user folder itself must exist with its `settings/` folder (the game creates both on its first start), and the own game's `enableMcp` setting must be on; otherwise the command stops with a message saying what to do, without changing the maintainer's settings.
+
+**Launcher ownership comes before the game.** BeamMP connects to its launcher as soon as its extension loads, on `launcherPort` and on `launcherPort + 1`, and its launcher may log in by itself. So the launcher is checked before the game can reach it:
+
+- an extra client's game starts only after the manager has confirmed that both launcher ports are held by the launcher process of that client's own launcher service;
+- the own client's launcher and game start together through Steam, so the conductor checks right after the start that both ports are held by the launcher started by the same `beammp-steam` process as the game, and that the game's two connections to those ports lead to that launcher process. If not, the game is closed again before any join.
 
 At game start the kit:
 
 1. **Reads the join request** (`settings/arcade-playtest/join.json`): run ID, role, launch ID, launcher port, server port, suite name and invocation ID (or none), whether the role starts late, an optional step to resume at, and an expiry. The game must have been started with `-arcadeLaunch <launch ID>` naming the same launch ID, read with `Engine.getStartingArgs()`; a normal start from Steam has no such argument. The own client's request expires two minutes after it was written. No request, an expired or malformed one, or a launch ID that doesn't match: the kit stops here and does nothing else, not even loading the pump.
 2. **Checks the setup, failing closed:** no `-mcpremote` among the starting arguments; `launcherIp` unset or exactly `127.0.0.1`; `launcherPort` equal to the request's; the server address exactly `127.0.0.1`. Hostnames are not accepted.
-3. **Starts the client's part of the suite** at the main menu, before any join, when the request names one, so the part's listeners are in place for whatever happens during the join (for example spectator entry).
-4. **Waits for the conductor's go.** The conductor writes it into the client's mailbox only after confirming that the launcher on the request's port belongs to this launch (for the own client: a child of the same Steam launch as the game; for an extra: the launcher of its own service) and that the server listener on the server port belongs to the staged server's service. The mailbox carries the run ID and a heartbeat the conductor refreshes every second; the kit only joins while the heartbeat is less than ten seconds old. A late role waits until a step asks for its join; it then needs a fresh go as well.
-5. **Connects to its launcher**, retrying `MPCoreNetwork.connectToLauncher()` every few seconds for up to three minutes: a freshly restarted launcher can't bind its port for about a minute, and the game itself gives up after about 20 seconds.
-6. **Logs in** when needed: a guest calls `MPCoreNetwork.login()` with no arguments; an account client waits up to 30 seconds for its launcher's saved-key login and is never logged in as a guest.
-7. **Joins:** `MPCoreNetwork.connectToServer('127.0.0.1', <port>, <name>, true)`, loads the MCP pump armed for exactly that address and port, and deletes a one-time request.
-8. **Reports** its phase, launch ID, BeamMP name and suite progress in its status file, and logs each stage with one tag.
+3. **Connects to its launcher**, retrying `MPCoreNetwork.connectToLauncher()` every few seconds for up to three minutes: a freshly restarted launcher can't bind its port for about a minute, and the game itself gives up after about 20 seconds.
+4. **Logs in** when needed: a guest calls `MPCoreNetwork.login()` with no arguments; an account client waits up to 30 seconds for its launcher's saved-key login and is never logged in as a guest.
+5. **Waits for the conductor's go** for this join attempt. A go names the run, the launch ID and the attempt number, and is valid for 15 seconds; the kit only uses a go that matches all three and is still valid, so a go left from an earlier launch or attempt of the same run doesn't count. Right before writing a go, the conductor checks again that the client's two launcher connections lead to its launcher (see above) and that the listener on the server port belongs to the staged server's service. A late role waits until a step asks for its join, then needs a go like any other.
+6. **Joins:** `MPCoreNetwork.connectToServer('127.0.0.1', <port>, <name>, true)` within the go's validity, loads the MCP pump armed for exactly that address and port, and deletes a one-time request.
+7. **Starts the client's part of the suite** at the role's start point (see **Clients and roles**).
+8. **Reports** its phase, launch ID, attempt, BeamMP name and suite progress in its status file, and logs each stage with one tag.
+
+**The lease.** The conductor refreshes a heartbeat in every mailbox each second. While a run is on, a kit that sees a heartbeat older than ten seconds treats the conductor as gone: it stops its part (the runner runs the suite's cleanup, so a suite can end its round and restore host settings), stays off any further join, and logs `conductor lost`.
 
 **Joined** means the server has synced this client's current player for this launch: the conductor sees the server's "is now synced" line for the client's BeamMP name after the join started, and the client's status shows the same launch ID and an MP session with the requested server. BeamMP's session flag alone is not enough; it turns true before the map loads. **Left** means the server has logged the client's disconnect after the leave started and the client reports no session, or its game process has ended.
 
@@ -135,7 +150,7 @@ At game start the kit:
 
 A client's part talks to the conductor through two small JSON files in its `settings/arcade-playtest/` folder: the client appends to its **requests** file, and the conductor rewrites the client's **mailbox** (atomically, write then rename). Both sides poll every half second. Through them:
 
-- `ctx.request(kind, role, opts)` asks the conductor to `leave`, `join` or `rejoin` a role's client (any role, the own client included). The helper `h.request(name, kind, role, opts, timeout)` is a step that waits for the outcome. A `rejoin` stops the client's game and launcher, starts both again with a new launch ID, waits for the kit to start the client's part again (from the top, or from `opts.resumeAt`, a step name), and completes when the client has joined and its part is running. Before the restart, the conductor saves that client's results so far.
+- `ctx.request(kind, role, opts)` asks the conductor to `leave`, `join` or `rejoin` a role's client (any role, the own client included). The helper `h.request(name, kind, role, opts, timeout)` is a step that waits for the outcome; its default timeout is 240 seconds, above the three minutes a rejoin may take. A `rejoin` stops the client's game and launcher, starts both again with a new launch ID, joins, starts the client's part again at its start point (from the top, or from `opts.resumeAt`, a step name), and completes when the client is synced and its part has reported ready. Before the restart, the conductor saves that client's results so far.
 - `ctx.signal(name)` tells every other client; `h.waitFor(name, role, signal, timeout)` is a step that waits until that role has signalled.
 - `ctx.store.set(key, value)` and `ctx.store.get(key)` keep JSON values for the whole run, across restarts. The conductor holds the store and copies it into every mailbox.
 
@@ -144,38 +159,42 @@ A request against a role the suite didn't declare, or a second request while one
 ### Input, questions and screenshot checks
 
 - `h.input(name, action)` triggers a player's input action in that client the way a key press would, through the game's own action definitions, and respects the action filter: an action the game currently blocks stays blocked. Moves made this way count as player-reachable.
-- **Questions** work as today in the client that asks. Only the own client has a person at it: an ask in an extra client's part is skipped with the reason `no person at this client`. In a conducted run, a step without a timeout gets 120 seconds and an ask 300.
+- **Questions** work as today in the own role's part (see **Clients and roles**). In a conducted run, a step without a timeout gets 120 seconds, an ask 300 and a request 240.
+- **Every result line is timestamped** when the runner emits it (wall clock with milliseconds), so lines from different clients merge in the order they were observed.
+- **A part's outcome** is written by the kit for each launch: `completed` only when the runner reached the end of the step list by itself and the suite's cleanup finished; `stopped`, with the reason, when the part was stopped, unloaded, lost its lease or its game ended. The runner tells these apart; today all three end with the same summary line.
 - `h.look(name, question)` takes a screenshot in that client with the game's tracked screenshot call, waits for that capture's completion result, and writes a `LOOK` line with the question and the file name. The conductor moves the file from that client's `screenshots/arcade-playtest/` into the run's folder, accepting only a file whose completion was reported and whose resolved path stays inside that folder, and copying only into the run's `shots/` folder. A `LOOK` counts as neither pass nor fail; the agent that started the run judges it afterwards.
 
 ### The conductor
 
-The conductor is a LuaJIT program run as a transient user service (`systemd-run --user`) for the whole run. The `make` command only starts the service and follows its output; Ctrl-C stops the service, and killing the shell leaves the service in charge of its own cleanup.
+The conductor is a LuaJIT program run as a transient user service (`systemd-run --user`) for the whole run. The `make` command only starts the service and follows its output; Ctrl-C stops the service, and killing the shell leaves the service in charge of its own cleanup. The service has a **recovery action** (`ExecStopPost=`) that systemd runs whenever the service ends, also after a kill: it stops any extra client still running, removes this run's join requests and mailboxes, and writes an `interrupted` report from the results saved so far, unless the conductor already finished normally.
+
+**Inputs are checked before the service starts.** `make playtest` passes `SUITE`, `SHA` and `ARCADE_BASE` to the recipe as literal values (as `start-test` already does with `$(value …)`), and the base's entry script checks the suite name (`^[%w_]+$`), that it is itself the `probes/playtest/run` of the given `ARCADE_BASE` checkout, and every path and unit name, before starting the service. Inside, every value reaches commands as a separate argument, never through a shell.
 
 In order, the service:
 
 1. **Takes the machine-wide lock** before anything else, held by the service itself until it ends. A second run stops here.
-2. **Checks its inputs**: the suite name (`^[%w_]+$`), the run's folder inside the game checkout, and every path and unit name it was given; it passes them to commands as separate arguments, never through a shell.
+2. **Checks its inputs again**, in the same way.
 3. **Stages** through the game's command (for Cops and Robbers, `scripts/server start-test` with `PLAYTEST=1`), which keeps the staged commit's suites and their `.clients.json` files in the run's folder and records the commit. Nothing is read from the working checkout.
 4. **Starts the clients**: installs the kit and the kept suites into each, writes join requests with a new launch ID each, starts the own client and the extra clients (each extra as a user service bound to the conductor's, `BindsTo=`, so systemd stops them whenever the conductor stops), and confirms launcher and server ownership before writing each go.
 5. **Runs**: answers requests, relays signals and the store, refreshes heartbeats, and shows each client's progress in the terminal. It records the own client's frame rate once all clients have joined.
-6. **Ends** when every client's part has written a summary with this run's invocation ID, or at the overall deadline (the sum of the suite's step timeouts plus ten minutes), or on a failure that leaves no way forward (a client that can't start or rejoin).
-7. **Cleans up** in every case: stops the extra clients, removes the join requests and mailboxes it wrote, writes the merged report, and leaves the maintainer's game running.
+6. **Ends** when every role's latest launch has written its outcome for this run's invocation, or at the overall deadline (the sum of the suite's step timeouts plus ten minutes), or on a failure that leaves no way forward (a client that can't start or rejoin). For `make game`, which runs no suite, it ends once the own client is synced and its MCP server, through the pump, answers with this launch's identity.
+7. **Cleans up** in every case: tells every kit the run is over (each stops its part, so cleanup runs), stops the extra clients, removes the join requests and mailboxes it wrote, writes the merged report, and leaves the maintainer's game running.
 
-**Exit status:** non-zero when any client reported a FAIL, a client's part didn't finish, or the run couldn't start. `LOOK` lines don't change it.
+**Exit status:** zero only when every role's latest launch ended `completed` and no line from any launch of any role, before or after a restart, is a FAIL. A `stopped` outcome, a missing outcome, or a run that couldn't start is a failure. `LOOK` lines don't change it.
 
 ### The report
 
 Each run gets a unique folder (`.playtest/<suite>-<date>-<time>-<random>/`, git-ignored) holding:
 
-- the report: every client's lines in time order, each tagged with its role, including the parts saved before a restart; one summary per role and one overall (`PASS`, `FAIL`, `SKIP`, `LOOK` counts); the staged commit; the maintainer's frame rate; and **For the maintainer to skim**, the `LOOK` lines;
+- the report: every client's lines in the order of their timestamps, each tagged with its role and launch, including the lines saved before a restart; each launch's outcome; one summary per role and one overall (`PASS`, `FAIL`, `SKIP`, `LOOK` counts); the staged commit; the maintainer's frame rate; and **For the maintainer to skim**, the `LOOK` lines;
 - the screenshots in `shots/`;
-- each client's `beamng.log` and launcher log from this run only (from the position each log had when the run started).
+- each launch's game and launcher log, collected **per launch**: an extra client's when its game has stopped (before a restart, and at the end), the own client's from the line where the kit logged that launch's ID. The game renames `beamng.log` at its next start, so a log is copied before its client starts again.
 
 After the run, the agent session that started it reviews each `LOOK` and writes **checked by agent: PASS** or **checked by agent: FAIL** next to it with a one-line reason. When a person runs the command without an agent, they stay listed as **not reviewed**.
 
 ### Single-client suites
 
-A suite without a `.clients.json` file is a single-client suite: it runs in the own client with role `you`, exactly as today, and gets the same staging, invocation ID, deadlines and report. Today's suites therefore run through `make playtest` unchanged, and `arcadePlaytest.run(name)` typed in the console keeps working as before.
+A suite without a `.clients.json` file is a single-client suite: it runs in the own client with role `you`, starting once the client is synced, exactly as when the maintainer types the console line today, and gets the same staging, invocation ID, deadlines, outcome and report. Today's suites therefore run through `make playtest` unchanged, and `arcadePlaytest.run(name)` typed in the console keeps working as before.
 
 ### What stays with the maintainer
 
@@ -189,7 +208,13 @@ From the current Cops and Robbers suites, sorted on 2026-11-29:
 ### Cops and Robbers
 
 - `make playtest SUITE=<name> [SHA=…] ARCADE_BASE=…` starts the conductor service with the staging command; `make game` starts and joins the maintainer's game (#137); `make game-stop` ends it; `make clients-stop` stops leftover extra clients.
-- **#110's gap run** moves onto this tooling on #110's branch, owned by the #110 work: `cnr_110_gaps.clients.json` (`first` own, `second` extra), `ctx.role` instead of the `CNR_110_CLIENT` global, `h.request('rejoin', 'second')` at prep instead of the manual restart and console line, `ctx.signal` and `h.waitFor` instead of the "confirm the re-pick" question, and `h.input` for cycling cars. It runs with `make playtest SUITE=cnr_110_gaps SHA=<#110 commit>` once this tooling is on `develop`.
+- **#110's gap run** moves onto this tooling on #110's branch, owned by the #110 work, and runs with `make playtest SUITE=cnr_110_gaps SHA=<#110 commit>` once this tooling is on `develop`. Two clients suffice (see **Decisions**). The sequence this design has to support:
+  1. `cnr_110_gaps.clients.json`: `first` own (start `synced`), `second` extra with `"start": "copsAndRobbers"`. `ctx.role` replaces the `CNR_110_CLIENT` global.
+  2. Both join as participants. `first`'s part starts once both are synced and starts the normal round.
+  3. At prep, `first` runs `h.request('rejoin second', 'rejoin', 'second')`. `second` restarts and rejoins; its part starts again from the top as soon as `copsAndRobbers` is loaded, and its first step installs the `removeOwn` and `removeTraffic` wrappers and the `cnr_spectate`, `cnr_roundCars`, `cnr_runnerGo` and `cnr_roundEnd` listeners at once, before spectator entry.
+  4. `second` cycles into the runner's car with `h.input(…, 'switch_next_vehicle')` and signals `seated-runner-car`; `first` waits for it with `h.waitFor`, then presses New car through the host panel's own action.
+  5. `second` cycles into the new car the same way and signals `seated-new-car`; `first` waits for it and sends GO. These two signals replace the "confirm the re-pick" question and the instruction it carried.
+  6. Checks 2 and 3b in `second`'s part and checks 1, 3a and 4 in `first`'s end in PASS or FAIL lines; a check that can only note an inconclusive reading counts as not done, and #110 decides whether that fails its run.
 - **#83's late joiner** becomes a new suite: two extra clients start a normal round with their roles through the host panel's events, and the own client, declared late, joins during it and must spectate the running round.
 
 ## Launcher facts (proven 2026-11-29)
@@ -209,7 +234,8 @@ BeamMP-Launcher 2.8.1, native Linux build, BeamNG.drive 0.40.6, BeamMP Server 3.
 ## Engine assumptions to check
 
 - **`steam -applaunch` while Steam is running** starts the game with its launch options, and the extra `-arcadeLaunch <id>` reaches `Engine.getStartingArgs()` through the `beammp-steam` wrapper. If it doesn't, the own client's protection rests on the two-minute expiry and the live heartbeat, and the maintainer decides whether that is enough.
-- **A suite started at the main menu** keeps running through the level load of the join.
+- **An early part start** (`"start": "<extension>"`): the extension is loaded, and the part's first step has run, before the server's first events for the joining client arrive (spectator entry comes after the level has loaded).
+- **`ExecStopPost=` on a transient user service** runs after the main process is killed.
 - **`h.input`**: triggering an action through its definition from Lua behaves like the key press, including `switch_next_vehicle` reaching the game's cycle handling.
 - **Tracked screenshots** (`createScreenshotTracked`, `getScreenshotCompletion`) work in a background window limited to 20 fps.
 - **`BindsTo=` between two transient user services** stops the extra clients' processes inside their namespaces when the conductor's service stops.
@@ -218,7 +244,7 @@ BeamMP-Launcher 2.8.1, native Linux build, BeamNG.drive 0.40.6, BeamMP Server 3.
 ## Order of work
 
 1. **Client manager**: folders, ports, isolation, extra clients and the own client started and stopped.
-2. **Client kit**: join requests, the go and heartbeat, joining, status, and starting a suite part at the main menu. With the conductor's own-client path, this delivers `make game` and `make game-stop` (#137).
+2. **Client kit**: join requests, launcher ownership, the go and the lease, joining, status, outcomes, and starting a suite part at its start point. With the conductor's own-client path, this delivers `make game` and `make game-stop` (#137).
 3. **Conductor**: the service, lock, staging, start, ownership checks, heartbeats, end, cleanup and the merged report; single-client suites through it.
 4. **Requests, signals and the store**, including `leave`, `join`, `rejoin` with resume, and late roles.
 5. **Input and screenshot checks**.
@@ -227,12 +253,14 @@ BeamMP-Launcher 2.8.1, native Linux build, BeamNG.drive 0.40.6, BeamMP Server 3.
 
 ## Automated acceptance
 
-- **Isolation**, with a temporary home: every write destination is checked; a linked descendant, a linked file, an alias by bind mount (via a stubbed mount table) and an override of the own-folder path all refuse; a sentinel file's contents in a fake maintainer folder survive every refused create, install and start. A failed-mount test runs in CI without user namespaces, with the mount step stubbed to fail, and shows that the launcher never runs.
-- **Joining**, with stubbed game APIs: no request, an expired or malformed one, a missing or wrong `-arcadeLaunch`, `-mcpremote`, a wrong `launcherIp` or `launcherPort`, or a hostname: nothing happens, not even the pump. No go, a stale heartbeat, or another run's mailbox: no join. A guest logs in before connecting; an account client never calls the guest login. The launcher retry lasts its full window. A late role waits for its join request and needs a fresh go.
-- **Ownership**: a launcher on the right port that belongs to another process, and a server listener that isn't the staged service's, each prevent the go; zero joins are recorded.
+- **Isolation**, with a temporary home: every write destination and the whole client tree are checked; a symbolic link anywhere in the tree, a hard-linked regular file, an alias by bind mount (via a stubbed mount table), a `CachingDirectory` outside the launcher folder, and an override of the own-folder path all refuse; a sentinel file's contents in a fake maintainer folder survive every refused create, install and start. A failed-mount test runs in CI without user namespaces, with the mount step stubbed to fail, and shows that the launcher never runs.
+- **Joining**, with stubbed game APIs: no request, an expired or malformed one, a missing or wrong `-arcadeLaunch`, `-mcpremote`, a wrong `launcherIp` or `launcherPort`, or a hostname: nothing happens, not even the pump. No go, an expired go, a go for another launch or attempt of the same run, or another run's mailbox: no join. A guest logs in before connecting; an account client never calls the guest login. The launcher retry lasts its full window. A late role waits for its join request and needs a go. A stale heartbeat during a part stops it with cleanup run.
+- **Ownership**: a launcher on the right ports that belongs to another process, a game connection that leads to another process, a listener change during login, and a server listener that isn't the staged service's, each prevent the go; zero joins are recorded.
+- **Start points**: a `synced` part starts only when every non-late client is synced; an early part starts once its extension is loaded, and its first step runs before a stubbed first server event.
+- **Outcomes**: a part stopped before its first check, in the current invocation, ends `stopped` and fails the run; a FAIL saved before a restart still fails the run after a passing rerun.
 - **Readiness**: a client with the session flag set but no "synced" line isn't joined; an old launch's "synced" line doesn't count for the new launch.
 - **Requests, signals, store**: a rejoin restarts with a new launch ID, saves the earlier results, resumes at the named step, and completes only after "synced"; a signal reaches the waiting client; a stored value is still there after the storing client restarts; a request for an undeclared role fails the step.
-- **Conductor**: a second run stops at the lock before staging; arguments with spaces and shell characters reach commands unchanged; the run uses the staged suites even when the checkout differs, including a helper the suite loads with `require`; a client whose results file holds an earlier run's PASS, or no summary for this invocation, counts as not finished; one FAIL in any client fails the run; killing the conductor's service stops the extra clients; the report holds only this run's log lines.
+- **Conductor**: a second run stops at the lock before staging; arguments with spaces and shell characters, given to `make playtest` itself, reach commands unchanged or are refused; the run uses the staged suites even when the checkout differs, including a helper the suite loads with `require`; a client whose results file holds an earlier run's PASS, or no outcome for this invocation, counts as not finished; one FAIL in any client fails the run; killing the conductor's main process runs the recovery action, which stops the extra clients, removes requests and mailboxes, and writes an `interrupted` report; `make game` ends only after the own client is synced and its MCP answers; the report holds each launch's own log, also across a restart that renamed the previous log; lines from two clients merge by their timestamps.
 - **Screenshots**: a file whose completion wasn't reported is never moved; a link out of the capture folder and a destination outside `shots/` are refused; two clients' captures with the same name both arrive.
 - `make test` and `make privacy` in arcade-base; `make test` in Cops and Robbers.
 
@@ -243,7 +271,7 @@ Run by the maintainer, watched:
 1. `make game` with the game closed: joined within two minutes. With the game open: the message, then the restart and the join. Then start the game from Steam normally: it does not join.
 2. A conducted run with two extra clients and a question in the maintainer's client: the app shows the question and the answer reaches the report.
 3. A rejoin of an extra client and of the own client during a round: each back within three minutes with its part running; the round survives.
-4. Ctrl-C mid-run, and separately stopping the conductor's service: the extra clients stop, the maintainer's game keeps running, no join happens later.
+4. Ctrl-C mid-run, and separately killing the conductor's main process: the extra clients stop, the maintainer's game keeps running with its part stopped and the suite's cleanup run, no join happens later, and an `interrupted` report is written.
 5. A rejoin while the previous launcher port is still blocked: joined within three minutes.
 6. The #83 suite, and #110's gap suite on its branch, pass or fail with lines naming the role.
 
