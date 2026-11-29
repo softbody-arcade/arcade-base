@@ -45,3 +45,5 @@ A suite may set `steps.cleanup = function(ctx) ... end` on its returned step lis
 The app reads the status the runner sends as `ArcadePlaytestStatus`: `suite`, `step`, `index`, `total`, `description`, `say`, `timeout`, `remaining`, `counts`, `last`, `reason`, `reasonLine`, `question` and `running`. A helper step gets a description by setting the field on the step it returns, for example `local s = h.wait('settle', 2); s.description = 'Let the scene settle'`.
 
 An external caller may answer a question with `arcadePlaytest.answer(result, note, index)`. The optional index must match the current step; omit it to retain the original behavior.
+
+Checks that need more than one player run through the conductor: see [multi-client playtests](../../docs/multi-client-playtests.md).

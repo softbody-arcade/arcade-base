@@ -13,9 +13,20 @@ Needed to contribute today (`make test`, the hooks and the board script):
 
 Needed once game code moves here from Cops and Robbers (not used by any check yet):
 
-- `lua5.3` and `luajit` for tests and Lua checks
+- `lua5.3` for tests and Lua checks
 - Node 22 with npm for UI checks
 - `zip`, `unzip`, `rsync`, `gzip`, `sha256sum` (GNU coreutils) and GNU tar for packaging
+
+Needed for the playtest checks in `make test` (`make playtest-check`):
+
+- `luajit` 2.1 (with `ffi`)
+
+Needed for multi-client playtests ([multi-client playtests](multi-client-playtests.md)):
+
+- `jq`, `curl`, `flock` and `findmnt` (util-linux), `ss` (iproute2)
+- `unshare` with unprivileged user namespaces enabled
+- systemd user services (`systemd-run --user`)
+- Steam with BeamNG.drive, and the BeamMP launcher (`beammp-launcher` on `PATH`)
 
 `make doctor` checks both groups and your contributor setup, so until you install the second group it reports those tools as missing. Everything in the first group must pass.
 
