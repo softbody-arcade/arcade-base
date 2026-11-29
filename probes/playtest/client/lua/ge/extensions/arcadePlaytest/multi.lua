@@ -1,17 +1,5 @@
 local M = {}
 
-local function equal(a, b)
-  if a == b then return true end
-  if type(a) ~= 'table' or type(b) ~= 'table' then return false end
-  for k, v in pairs(a) do
-    if not equal(v, b[k]) then return false end
-  end
-  for k in pairs(b) do
-    if a[k] == nil then return false end
-  end
-  return true
-end
-
 function M.context(mailbox, info)
   return function(ctx, api)
     ctx.run, ctx.launch, ctx.role, ctx.isOwn = info.run, info.launch, info.role, info.own
@@ -35,9 +23,7 @@ function M.context(mailbox, info)
       local value = mailbox:store()[key]
       local write = pending[key]
       if write then
-        if not equal(write.value, value) and not mailbox:requestState(write.id) then
-          return write.value
-        end
+        if not mailbox:requestState(write.id) then return write.value end
         pending[key] = nil
       end
       return value

@@ -36,7 +36,7 @@ function M.copyLog(src, dst, offset, marker)
       text, start = 'log unavailable: launch marker not found\n', 1
     end
   end
-  files.writeAtomic(dst, text:sub(start))
+  files.createNew(dst, text:sub(start))
   return true
 end
 
@@ -61,6 +61,10 @@ end
 function Report:setCommit(commit) self.commit = commit end
 function Report:fps(value) self.frames = value end
 function Report:setFailure(reason) self.failure = self.failure or reason end
+function Report:addNote(text)
+  self.notes = self.notes or {}
+  self.notes[#self.notes + 1] = text
+end
 function Report:addProblem(text)
   self.extraProblems = self.extraProblems or {}
   self.extraProblems[#self.extraProblems + 1] = text
@@ -73,17 +77,18 @@ local function copyDirectoryLogs(self, role, launch, logsDir)
   local ok, out = self.sys.run({'mkdir', '-p', '-m', '700', '--', target})
   assert(ok, out)
   for _, name in ipairs({'beamng.log', 'Launcher.log'}) do
-    M.copyLog(logsDir .. '/' .. name, target .. '/' .. name)
+    local ok, err = pcall(M.copyLog, logsDir .. '/' .. name, target .. '/' .. name)
+    if not ok then self:addNote('could not copy ' .. name .. ' of ' .. launch .. ': ' .. tostring(err)) end
   end
 end
 
-function Report:addLaunch(role, launch, records, outcome, meta, logsDir)
+function Report:addLaunch(role, launch, records, outcome, meta, logsDir, verified)
   local copy = {}
   for i, record in ipairs(records or {}) do
     record.role = role
     copy[i] = record
   end
-  local item = {role = role, launch = launch, records = copy, outcome = outcome, meta = meta}
+  local item = {role = role, launch = launch, records = copy, outcome = outcome, meta = meta, verified = verified}
   local replaced = false
   for i, existing in ipairs(self.launches) do
     if existing.launch == launch and existing.role == role then
@@ -130,6 +135,8 @@ function Report:verdict()
           problems[#problems + 1] = role .. ': latest launch ' .. item.launch .. ' ended ' .. tostring(outcome or 'without an outcome')
         elseif not item.meta then
           problems[#problems + 1] = role .. ': no published metadata for ' .. item.launch
+        elseif item.verified == false then
+          problems[#problems + 1] = role .. ': the second port of ' .. item.launch .. ' was never verified'
         end
       elseif outcome ~= 'completed' and outcome ~= 'restarted' then
         problems[#problems + 1] = role .. ': earlier launch ' .. item.launch .. ' ended ' .. tostring(outcome or 'without an outcome')
@@ -177,8 +184,13 @@ local function resolve(self, path)
   if ok then return (out:match('^([^\n]*)')) end
 end
 
-function Report:collectShots(clientRoot, run, role)
+function Report:collectShots(clientRoot, run, role, identity)
   if not isDirectory(self, self.dir) then return nil, 'the report folder is not a real directory' end
+  if type(identity) ~= 'string' then return nil, 'no recorded capture folder for ' .. tostring(role or run) end
+  local found, why = files.captureId(clientRoot, run)
+  if found ~= identity then
+    return nil, found and 'the capture folder is not the directory created for this run' or tostring(why)
+  end
   local shots = self.dir .. '/shots'
   local present, listing = self.sys.run({'find', shots, '-maxdepth', '0', '-print'})
   if present and listing ~= '' then
@@ -222,6 +234,7 @@ function Report:collectShots(clientRoot, run, role)
       end
     end
   end
+  pcall(files.removeCapture, clientRoot, run, identity)
   return moved
 end
 
@@ -260,6 +273,10 @@ function Report:render()
   if #problems > 0 then
     add('Problems:')
     for _, problem in ipairs(problems) do add('  - ' .. problem) end
+  end
+  if self.notes and #self.notes > 0 then
+    add('Notes:')
+    for _, note in ipairs(self.notes) do add('  - ' .. note) end
   end
   add('')
   add('Launches:')

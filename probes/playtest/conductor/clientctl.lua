@@ -139,7 +139,7 @@ local function prepared(self, c)
   local join = {run=self.run,role=c.role,kind=c.spec.kind,launch=c.launch,launcherPort=c.port,
     serverPort=self.serverPort,serverName='arcade playtest',attempt=1,suite=self.suite or json.null,
     invocation=self.invocation or json.null,late=c.spec.late,start=c.spec.start,resumeAt=c.resumeAt or json.null,
-    expires=own and now + 120 or 0,once=own}
+    expires=own and now + 300 or 0,once=own}
   self.files.writeAtomic(c.protocol .. '/join.json',json.encode(join))
   resetEvidence(self,c)
   if own then
@@ -176,8 +176,15 @@ local function beginLaunch(self, c, resumeAt, joinNow)
   c.left, c.stopped, c.ended, c.verified, c.completed = false, false, false, false, false
   c.go, c.granted, c.status, c.joinedAt = nil, nil, nil, nil
   c.gamePid, c.launcherPid, c.launcherOffset = nil, nil, nil
+  c.badSamples = 0
   self.state:record('client',{role=c.role,name=c.spec.name,launch=c.launch,dir=c.dir,root=c.root})
   for _, name in ipairs({'join.json','mailbox.json'}) do self.state:record('file',c.protocol .. '/' .. name) end
+  local captured, identity = pcall(self.files.captureFolder,c.root,self.run,c.capture)
+  if not captured then fail(self,c,identity); return end
+  if not c.capture then
+    c.capture = identity
+    self.state:record('client',{role=c.role,launch=c.launch,capture=identity})
+  end
   if c.spec.kind == 'own' then
     local preparedOwn, reason = pcall(self.files.prepareOwn,c.root,self.run,self.suite)
     if not preparedOwn then fail(self,c,reason); return end
@@ -209,7 +216,7 @@ local function stop(self, c)
 end
 
 local function record(self, c, outcome)
-  local item = {role=c.role,launch=c.launch,dir=c.dir,outcome=outcome}
+  local item = {role=c.role,launch=c.launch,dir=c.dir,outcome=outcome,verified=c.verified == true}
   self.state:record('client',item)
   self.history[#self.history + 1] = item
 end
@@ -229,33 +236,40 @@ local function ownLog(self)
   return home .. '/.local/share/BeamMP-Launcher/Launcher.log'
 end
 
-local function copyFile(src, dst, offset, marker)
+local function copyFile(self, src, dst, offset, marker)
   local input = openRead(src)
   if not input then return end
-  local output = assert(io.open(dst,'wb'))
-  if offset and offset <= assert(input:seek('end')) then
-    assert(input:seek('set',offset))
-  else
-    assert(input:seek('set',0))
-  end
-  if marker then
-    local scanned = 0
-    for line in input:lines() do
-      local at = line:find(marker,1,true)
-      if at and line:sub(at+#marker):match('^%s*$') then assert(output:write(line,'\n')); break end
-      scanned = scanned + #line + 1
-      if scanned >= 262144 then scanned = 0; coroutine.yield() end
-    end
-  end
-  while true do
-    local chunk, err = input:read(262144)
-    assert(not err,err)
-    if not chunk then break end
-    assert(output:write(chunk))
-    if #chunk == 262144 then coroutine.yield() end
-  end
-  assert(input:close())
-  assert(output:close())
+  local ok, err = pcall(function()
+    local output = self.files.writer(dst)
+    local copied, reason = pcall(function()
+      if offset and offset <= assert(input:seek('end')) then
+        assert(input:seek('set',offset))
+      else
+        assert(input:seek('set',0))
+      end
+      if marker then
+        local scanned = 0
+        for line in input:lines() do
+          local at = line:find(marker,1,true)
+          if at and line:sub(at+#marker):match('^%s*$') then assert(output:write(line,'\n')); break end
+          scanned = scanned + #line + 1
+          if scanned >= 262144 then scanned = 0; coroutine.yield() end
+        end
+      end
+      while true do
+        local chunk, readError = input:read(262144)
+        assert(not readError,readError)
+        if not chunk then break end
+        assert(output:write(chunk))
+        if #chunk == 262144 then coroutine.yield() end
+      end
+    end)
+    local closed, closeError = pcall(output.close, output)
+    if not copied then error(reason,0) end
+    if not closed then error(closeError,0) end
+  end)
+  input:close()
+  if not ok then error(err,0) end
 end
 
 local function archive(self, c)
@@ -264,11 +278,11 @@ local function archive(self, c)
     names[#names+1] = self.suite .. '.lines.jsonl'
     names[#names+1] = self.suite .. '.txt'
   end
-  for _,name in ipairs(names) do copyFile(c.protocol .. '/' .. name,c.dir .. '/' .. name) end
+  for _,name in ipairs(names) do copyFile(self,c.protocol .. '/' .. name,c.dir .. '/' .. name) end
   local own = c.spec.kind == 'own'
-  copyFile(c.root .. '/beamng.log',c.dir .. '/beamng.log',nil,own and 'launch ' .. c.launch)
+  copyFile(self,c.root .. '/beamng.log',c.dir .. '/beamng.log',nil,own and 'launch ' .. c.launch)
   local launcher = own and ownLog(self) or self.clientsHome .. '/' .. c.spec.name .. '/launcher/Launcher.log'
-  copyFile(launcher,c.dir .. '/Launcher.log',c.launcherOffset)
+  copyFile(self,launcher,c.dir .. '/Launcher.log',c.launcherOffset)
 end
 
 local function collect(self, c)
@@ -299,9 +313,9 @@ local function collect(self, c)
   end
 end
 
-local function checkOwnership(self, c, now)
+local function checkOwnership(self, c, now, done)
   local s, own = c.status, self.ownership
-  if s.phase == 'waitGo' and (not c.spec.late or c.joinNow) then
+  if not done and s.phase == 'waitGo' and (not c.spec.late or c.joinNow) then
     local second, err = own:listener(c.port+1)
     local peer, peerError = own:connection(c.gamePid,c.port)
     if not err and (not second or second == c.launcherPid) and own:listener(c.port) == c.launcherPid
@@ -319,10 +333,15 @@ local function checkOwnership(self, c, now)
   c.joinedAt = c.joinedAt or mono
   local listener, listenError = own:listener(c.port+1)
   local peer, peerError = own:connection(c.gamePid,c.port+1)
-  if listenError or (peerError and peerError ~= 'incomplete')
-    or (listener and listener ~= c.launcherPid) or (peer and peer ~= c.launcherPid) then
-    fail(self,c,'second port ownership failed on port ' .. (c.port+1))
-  elseif not peerError and listener == c.launcherPid and peer == c.launcherPid then
+  local bad = listenError or (peerError and peerError ~= 'incomplete')
+    or (listener and listener ~= c.launcherPid) or (peer and peer ~= c.launcherPid)
+  if bad then
+    c.badSamples = (c.badSamples or 0) + 1
+    if c.badSamples >= 2 then fail(self,c,'second port ownership failed on port ' .. (c.port+1)) end
+    return
+  end
+  c.badSamples = 0
+  if not peerError and listener == c.launcherPid and peer == c.launcherPid then
     c.verified = true
   elseif not c.verified and mono - c.joinedAt >= 120 then
     fail(self,c,'second port connection timed out on port ' .. (c.port+1))
@@ -393,23 +412,26 @@ local function advance(self, c, now)
     c.go = nil
     return
   end
-  if completed(self,c) then
+  local done = completed(self,c)
+  if done then
     c.go = nil
   elseif not alive then
     c.ended = true
     record(self,c,'ended')
     fail(self,c,'game process ended')
-  elseif s then
-    if s.phase == 'failed' or s.phase == 'lost' or s.phase == 'refused' then
-      fail(self,c,'kit phase ' .. s.phase)
-    else
-      checkOwnership(self,c,now)
-      if not self.failed and p and self:joined(c.role) and (not p.waitReady or s.ready == true) then
-        reply(self,c)
-      end
-    end
-  else
+    return
+  end
+  if not s then
     c.go = nil
+    return
+  end
+  if not done and (s.phase == 'failed' or s.phase == 'lost' or s.phase == 'refused') then
+    fail(self,c,'kit phase ' .. s.phase)
+    return
+  end
+  if alive then checkOwnership(self,c,now,done) end
+  if not self.failed and p and self:joined(c.role) and (not p.waitReady or s.ready == true) then
+    reply(self,c)
   end
 end
 
@@ -421,7 +443,7 @@ function Control:tick(now)
     if c.prepared then
       c.status = statusOf(c,self.run)
       if c.status and c.status.attempt ~= c.attempt then
-        c.attempt, c.go, c.granted, c.joinedAt, c.verified = c.status.attempt, nil, nil, nil, false
+        c.attempt, c.go, c.granted, c.joinedAt, c.verified, c.badSamples = c.status.attempt, nil, nil, nil, false, 0
         resetEvidence(self,c)
       end
       serverEvents(self,c)
@@ -441,14 +463,17 @@ function Control:tick(now)
       advance(self,self.clients[r.role],now)
     end
   end
-  local allJoined = not self.over
-  for _,r in ipairs(self.roles) do
-    if not r.late and not self:joined(r) then allJoined = false end
+  if not self.over and not self.barrier then
+    local all = true
+    for _,r in ipairs(self.roles) do
+      if not r.late and not self:joined(r) then all = false end
+    end
+    self.barrier = all
   end
   for _,r in ipairs(self.roles) do
     local c = self.clients[r.role]
     if c.prepared then
-      c.startNow = allJoined and (not r.late or self:joined(r))
+      c.startNow = not self.over and self.barrier == true and self:joined(r)
       if self.over then
         c.go = nil
         if self.failed and r.kind == 'own' then c.leaveNow = true end

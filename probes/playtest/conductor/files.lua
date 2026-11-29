@@ -16,7 +16,10 @@ struct arcade_statx {
   uint64_t attributes;
   uint32_t nlink, uid, gid;
   uint16_t mode, spare;
-  uint64_t rest[28];
+  uint64_t ino, size, blocks, attributesMask;
+  uint64_t times[8];
+  uint32_t rdevMajor, rdevMinor, devMajor, devMinor;
+  uint64_t rest[14];
 };
 int statx(int dir, const char *path, int flags, unsigned int mask, struct arcade_statx *buf);
 ]]
@@ -26,9 +29,11 @@ local CWD, NOFOLLOW_STAT = -100, 0x100
 local DIRECTORY, NOFOLLOW, CLOEXEC = 0x10000, 0x20000, 0x80000
 local WRONLY, CREAT, EXCL = 1, 0x40, 0x80
 local ENOENT, EINTR, EEXIST = 2, 4, 17
-local TYPE, NLINK = 1, 4
+local TYPE, NLINK, INO = 1, 4, 0x100
+local EMPTY_PATH, REMOVEDIR, ENOTEMPTY = 0x1000, 0x200, 39
 local dirFlags = bit.bor(DIRECTORY, NOFOLLOW, CLOEXEC)
 local tempFlags = bit.bor(WRONLY, CREAT, EXCL, NOFOLLOW, CLOEXEC)
+local newFlags = tempFlags
 local privateFile = ffi.new('unsigned int', 384)
 
 local function check(result, path)
@@ -78,22 +83,29 @@ local function checkFile(dir, name)
     and info[0].nlink == 1, name .. ': expected a regular single-link file')
 end
 
+local function writeAll(fd, text, label)
+  local buffer = ffi.cast('const char *', text)
+  local offset = 0
+  while offset < #text do
+    local count = tonumber(C.write(fd, buffer + offset, #text - offset))
+    if count < 0 and ffi.errno() ~= EINTR then check(count, label) end
+    assert(count ~= 0, label .. ': short write')
+    if count > 0 then offset = offset + count end
+  end
+end
+
+local function closeChecked(fd, label)
+  if C.close(fd) < 0 then return false, label .. ': ' .. ffi.string(C.strerror(ffi.errno())) end
+  return true
+end
+
 local function replace(dir, name, text)
   assert(type(text) == 'string', 'expected file contents')
   local temp = name .. '.tmp.' .. C.getpid() .. '.' .. math.random(0, 0x7fffffff)
   local fd = check(C.openat(dir, temp, tempFlags, privateFile), temp)
-  local buffer = ffi.cast('const char *', text)
-  local offset = 0
-  local ok, err = pcall(function()
-    while offset < #text do
-      local count = tonumber(C.write(fd, buffer + offset, #text - offset))
-      if count < 0 and ffi.errno() ~= EINTR then check(count, temp) end
-      assert(count ~= 0, temp .. ': short write')
-      if count > 0 then offset = offset + count end
-    end
-  end)
-  local closed = C.close(fd)
-  if closed < 0 and ok then ok, err = false, temp .. ': ' .. ffi.string(C.strerror(ffi.errno())) end
+  local ok, err = pcall(writeAll, fd, text, temp)
+  local closed, closeError = closeChecked(fd, temp)
+  if not closed and ok then ok, err = false, closeError end
   if ok and C.renameat(dir, temp, dir, name) < 0 then
     ok, err = false, name .. ': ' .. ffi.string(C.strerror(ffi.errno()))
   end
@@ -113,6 +125,97 @@ function M.writeAtomic(path, text)
   end)
 end
 
+local function splitPath(path)
+  local parent, name = path:match('^(.*)/([^/]*)$')
+  if not parent then parent, name = '.', path elseif parent == '' then parent = '/' end
+  return parent, component(name)
+end
+
+function M.openNew(path)
+  local parent, name = splitPath(path)
+  return withDirs(function(openDir)
+    return check(C.openat(walk(openDir, parent), name, newFlags, privateFile), path)
+  end)
+end
+
+function M.createNew(path, text)
+  assert(type(text) == 'string', 'expected file contents')
+  local fd = M.openNew(path)
+  local ok, err = pcall(writeAll, fd, text, path)
+  local closed, closeError = closeChecked(fd, path)
+  if not ok then error(err, 2) end
+  if not closed then error(closeError, 2) end
+  return true
+end
+
+function M.writer(path)
+  local fd = M.openNew(path)
+  local self = {}
+  function self:write(...)
+    for i = 1, select('#', ...) do writeAll(fd, tostring((select(i, ...))), path) end
+    return true
+  end
+  function self:close()
+    local closed, err = closeChecked(fd, path)
+    if not closed then error(err, 2) end
+    return true
+  end
+  return self
+end
+
+local function idOf(fd)
+  local info = ffi.new('struct arcade_statx[1]')
+  check(C.statx(fd, '', EMPTY_PATH, bit.bor(TYPE, INO), info), 'capture folder')
+  local ino = tostring(info[0].ino):gsub('U?LL$', '')
+  return ('%d:%d:%s'):format(tonumber(info[0].devMajor), tonumber(info[0].devMinor), ino)
+end
+
+local function captureParent(openDir, root, create)
+  local fd = walk(openDir, root)
+  return openDir(openDir(fd, 'screenshots', create), 'arcade-playtest', create)
+end
+
+function M.captureFolder(root, run, identity)
+  component(run)
+  return withDirs(function(openDir)
+    local parent = captureParent(openDir, root, identity == nil)
+    if identity == nil and C.mkdirat(parent, run, 448) < 0 then check(-1, 'capture folder ' .. run) end
+    local id = idOf(openDir(parent, run))
+    if identity ~= nil and id ~= identity then
+      error('capture folder ' .. run .. ' is not the directory created for this run', 0)
+    end
+    return id
+  end)
+end
+
+function M.captureId(root, run)
+  component(run)
+  local ok, result = pcall(withDirs, function(openDir)
+    return idOf(openDir(captureParent(openDir, root, false), run))
+  end)
+  if ok then return result end
+  return nil, tostring(result)
+end
+
+function M.removeCapture(root, run, identity)
+  component(run)
+  assert(type(identity) == 'string', 'expected a capture folder identity')
+  local ok, result = pcall(withDirs, function(openDir)
+    local parent = captureParent(openDir, root, false)
+    if idOf(openDir(parent, run)) ~= identity then
+      error('capture folder ' .. run .. ' is not the directory created for this run', 0)
+    end
+    if C.unlinkat(parent, run, REMOVEDIR) < 0 then
+      if ffi.errno() == ENOTEMPTY or ffi.errno() == EEXIST then return false end
+      check(-1, run)
+    end
+    return true
+  end)
+  if ok then return result end
+  if tostring(result):find('No such file or directory', 1, true) then return true end
+  error(result, 0)
+end
+
 function M.prepareOwn(ownRoot, run, suite)
   component(run)
   local names = {'join.json', 'mailbox.json', 'status.json', 'meta.json', 'requests.jsonl', 'outcome.json'}
@@ -126,9 +229,6 @@ function M.prepareOwn(ownRoot, run, suite)
     local settings = openDir(root, 'settings', true)
     local protocol = openDir(settings, 'arcade-playtest', true)
     for _, name in ipairs(names) do checkFile(protocol, name) end
-    local screenshots = openDir(root, 'screenshots', true)
-    local captures = openDir(screenshots, 'arcade-playtest', true)
-    openDir(captures, run, true)
     for _, name in ipairs(names) do replace(protocol, name, '') end
     return true
   end)

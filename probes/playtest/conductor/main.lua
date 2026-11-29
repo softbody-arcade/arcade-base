@@ -167,16 +167,15 @@ local function defaults()
     out = function(text) io.stdout:write(text, '\n') end}
 end
 
-local function filteredRecords(list, run, launch, invocation)
-  local result = {}
-  for _, record in ipairs(list) do
-    if type(record) == 'table' and record.run == run and record.launch == launch
-      and (invocation == nil or record.invocation == invocation) then
-      result[#result + 1] = record
-    end
-  end
-  return result
+local function matching(record, run, launch, invocation)
+  return type(record) == 'table' and record.run == run and record.launch == launch
+    and (invocation == nil or record.invocation == invocation)
 end
+
+local function timeoutSeconds(value)
+  if type(value) == 'number' and value == value and value >= 0 and value < math.huge then return value end
+end
+M.timeoutSeconds = timeoutSeconds
 
 local function readJsonObject(path)
   local text = readAll(path)
@@ -191,13 +190,19 @@ local function readLaunchFiles(deps, run, invocation, launch, directory, suite)
   local outcome = readJsonObject(directory .. '/outcome.json')
   if outcome and not (outcome.run == run and outcome.launch == launch and outcome.invocation == invocation
     and type(outcome.outcome) == 'string') then outcome = nil end
-  local records = {}
+  local records, info = {}, {lines = {}, count = 0, present = false}
   local path = directory .. '/' .. suite .. '.lines.jsonl'
   if exists(path) then
     local all = deps.files.readJsonl(path, 0)
-    records = filteredRecords(all, run, launch, invocation)
+    info.present, info.count = true, #all
+    for index, record in ipairs(all) do
+      if matching(record, run, launch, invocation) then
+        records[#records + 1] = record
+        info.lines[index] = record
+      end
+    end
   end
-  return records, meta, outcome and outcome.outcome
+  return records, meta, outcome and outcome.outcome, info
 end
 
 local function removeCreated(sys, path, run, launches)
@@ -268,11 +273,13 @@ local function recoverOne(deps, run, out)
       if kind == 'failed' then problems[#problems + 1] = 'could not remove ' .. path .. ': ' .. tostring(why) end
     end
   end
-  if type(info.report) == 'string' and info.report:sub(1, 1) == '/' then
+  if info.reported == true then
+    out('recovery: the report of ' .. run .. ' was written; leaving it as it is')
+  elseif type(info.report) == 'string' and info.report:sub(1, 1) == '/' then
     local written, err = pcall(function()
       local rep = deps.report.new{dir = info.report, suite = info.suite, commit = info.commit, mode = info.mode}
       rep:setInterrupted()
-      local roots = {}
+      local roots, captures = {}, {}
       for _, item in ipairs(order) do
         if item.role and item.root then
           local records, meta, outcome = {}, nil, nil
@@ -289,9 +296,10 @@ local function recoverOne(deps, run, out)
           if final == 'ended' and outcome then final = outcome end
           rep:addLaunch(item.role, item.launch, records, final or outcome, meta, nil)
           roots[item.role] = item.root
+          captures[item.role] = captures[item.role] or item.capture
         end
       end
-      for role, root in pairs(roots) do pcall(rep.collectShots, rep, root, run, role) end
+      for role, root in pairs(roots) do pcall(rep.collectShots, rep, root, run, role, captures[role]) end
       rep:write()
     end)
     if not written then problems[#problems + 1] = 'could not write the interrupted report: ' .. tostring(err) end
@@ -334,7 +342,12 @@ local function finishEarly(ctx, reason)
   if ctx.rep then
     ctx.rep:setFailure(reason)
     local ok, err = pcall(ctx.rep.write, ctx.rep)
-    if ok then ctx.out('Report: ' .. ctx.reportDir .. '/report.txt') else ctx.out('could not write the report: ' .. tostring(err)) end
+    if ok then
+      pcall(ctx.journal.record, ctx.journal, 'run', {reported = true})
+      ctx.out('Report: ' .. ctx.reportDir .. '/report.txt')
+    else
+      ctx.out('could not write the report: ' .. tostring(err))
+    end
   end
   pcall(ctx.journal.finish, ctx.journal)
   return 1
@@ -373,7 +386,7 @@ local function observe(ctx)
     if c and c.launch then
       local item = ctx.launches[c.launch]
       if not item then
-        item = {role = role.role, launch = c.launch, cursor = 0}
+        item = {role = role.role, launch = c.launch, cursor = 0, lines = {}}
         ctx.launches[c.launch] = item
       end
       if c.status and c.status.phase ~= item.phase then
@@ -393,9 +406,13 @@ local function observe(ctx)
         local path = c.protocol .. '/' .. ctx.suite .. '.lines.jsonl'
         if exists(path) then
           local records, cursor = ctx.deps.files.readJsonl(path, item.cursor)
+          local first = item.cursor
           item.cursor = cursor
-          for _, record in ipairs(filteredRecords(records, ctx.a.run, c.launch, ctx.invocation)) do
-            printLine(ctx, role.role, c.launch, record)
+          for index, record in ipairs(records) do
+            if matching(record, ctx.a.run, c.launch, ctx.invocation) then
+              item.lines[first + index] = record
+              printLine(ctx, role.role, c.launch, record)
+            end
           end
         end
       end
@@ -437,20 +454,31 @@ end
 
 local function updateDeadline(ctx, mono)
   if ctx.budgetSet then return end
-  local sum = 0
+  local largest, published = 0, false
   for _, role in ipairs(ctx.roles) do
     local c = ctx.ctl.clients[role.role]
     local item = c and c.launch and ctx.launches[c.launch]
-    if not (item and item.meta) then return end
-    sum = sum + (tonumber(item.meta.timeoutSum) or 0)
+    local part = c and c.status and c.status.part
+    local started = (item and item.meta) or part == 'running' or part == 'done'
+    if started then
+      if not (item and item.meta) then return end
+      published = true
+      local sum = timeoutSeconds(item.meta.timeoutSum)
+      if sum == nil and not item.sumNoted then
+        item.sumNoted = true
+        ctx.rep:addNote(role.role .. ': the published timeout sum of ' .. item.launch .. ' is not a finite number of seconds; ignored')
+      end
+      if sum and sum > largest then largest = sum end
+    end
   end
+  if not published then return end
   ctx.budgetSet = true
-  ctx.deadline = mono + sum + TAIL_SECONDS
+  ctx.deadline = mono + largest + TAIL_SECONDS
 end
 
 local function recordFrames(ctx)
   for _, role in ipairs(ctx.roles) do
-    if not role.late and not ctx.ctl:joined(role.role) then return end
+    if not ctx.ctl:joined(role.role) then return end
   end
   for _, role in ipairs(ctx.roles) do
     local c = ctx.ctl.clients[role.role]
@@ -511,6 +539,7 @@ local function loop(ctx)
   local sys = ctx.sys
   while true do
     local mono = sys.mono()
+    if mono >= ctx.deadline then return false, 'deadline exceeded' end
     local ok, err = pcall(function()
       observe(ctx)
       guard(ctx, mono)
@@ -522,7 +551,6 @@ local function loop(ctx)
     local checked, complete = pcall(finished, ctx, mono)
     if not checked then return false, 'conductor error: ' .. tostring(complete) end
     if complete then return true end
-    if mono >= ctx.deadline then return false, 'deadline exceeded' end
     local ticked, tickError = pcall(ctx.ctl.tick, ctx.ctl, sys.now())
     if not ticked then return false, 'conductor error: ' .. tostring(tickError) end
     if ctx.ctl.failed then return false, ctx.ctl.failed end
@@ -571,36 +599,80 @@ local function collectLogs(ctx, c)
   if not ok then ctx.out('could not collect logs for ' .. c.launch .. ': ' .. tostring(err)) end
 end
 
+local function launchResult(ctx, role, launch, directory)
+  local item = ctx.launches[launch]
+  local observed, cursor = item and item.lines or {}, item and item.cursor or 0
+  local ok, records, meta, outcome, info = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, launch, directory, ctx.suite)
+  if not ok then
+    ctx.out('could not read ' .. launch .. ': ' .. tostring(records))
+    records, meta, outcome, info = {}, nil, nil, nil
+  end
+  local lines = {}
+  for index, record in pairs(observed) do lines[#lines + 1] = {index = index, record = record} end
+  table.sort(lines, function(a, b) return a.index < b.index end)
+  local merged, known = {}, {}
+  for _, entry in ipairs(lines) do
+    merged[#merged + 1] = entry.record
+    known[json.encode(entry.record)] = true
+  end
+  local archive = info and info.lines or {}
+  local extra = {}
+  for index in pairs(archive) do extra[#extra + 1] = index end
+  table.sort(extra)
+  for _, index in ipairs(extra) do
+    local text = json.encode(archive[index])
+    if not observed[index] and not known[text] then
+      merged[#merged + 1] = archive[index]
+      known[text] = true
+    end
+  end
+  if next(observed) then
+    if not (info and info.present) then
+      ctx.rep:addProblem('result integrity: ' .. role .. ': the lines of ' .. launch .. ' were observed but their file is missing or unreadable')
+    elseif info.count < cursor then
+      for index = info.count + 1, cursor do
+        if not observed[index] then
+          ctx.rep:addProblem('result integrity: ' .. role .. ': the file of ' .. launch .. ' has ' .. info.count
+            .. ' of the ' .. cursor .. ' lines that were read, and line ' .. index .. ' cannot be supplied')
+          break
+        end
+      end
+    end
+  end
+  return merged, meta or (item and item.meta), outcome, info
+end
+
 local function buildReport(ctx)
   local rep, ctl = ctx.rep, ctx.ctl
   for _, role in ipairs(ctx.roles) do
     local c = ctl.clients[role.role]
     for _, item in ipairs(ctl.history) do
       if item.role == role.role and item.outcome == 'restarted' then
-        local ok, records, meta = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, item.launch, item.dir, ctx.suite)
-        if not ok then ctx.out('could not read ' .. item.launch .. ': ' .. tostring(records)); records, meta = {}, nil end
-        rep:addLaunch(role.role, item.launch, records, 'restarted', meta, item.dir)
+        local records, meta = {}, nil
+        if ctx.suite then records, meta = launchResult(ctx, role.role, item.launch, item.dir) end
+        rep:addLaunch(role.role, item.launch, records, 'restarted', meta, item.dir, item.verified)
       end
     end
     if c and c.launch then
       collectLogs(ctx, c)
       local records, meta, outcome = {}, nil, nil
       if ctx.suite then
-        local ok, a, b, d = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, c.launch, c.protocol, ctx.suite)
-        if ok then records, meta, outcome = a, b, d else ctx.out('could not read ' .. c.launch .. ': ' .. tostring(a)) end
+        records, meta, outcome = launchResult(ctx, role.role, c.launch, c.protocol)
+        local item = ctx.launches[c.launch]
+        outcome = outcome or (item and item.outcome)
       end
       if not outcome then
         for _, item in ipairs(ctl.history) do
           if item.launch == c.launch and item.outcome == 'ended' then outcome = 'ended' end
         end
       end
-      rep:addLaunch(role.role, c.launch, records, outcome, meta, c.dir)
+      rep:addLaunch(role.role, c.launch, records, outcome, meta, c.dir, c.verified == true)
     end
   end
   for _, role in ipairs(ctx.roles) do
     local c = ctl.clients[role.role]
     if c and c.launch and ctx.suite then
-      local ok, moved, reason = pcall(rep.collectShots, rep, c.root, ctx.a.run, role.role)
+      local ok, moved, reason = pcall(rep.collectShots, rep, c.root, ctx.a.run, role.role, c.capture)
       if not ok then ctx.out('could not collect screenshots: ' .. tostring(moved))
       elseif not moved then ctx.out('screenshots for ' .. role.role .. ' refused: ' .. tostring(reason)) end
     end
@@ -805,6 +877,8 @@ local function runLocked(a, deps, out)
   if not written then
     ctx.incomplete = true
     addProblem(ctx, 'could not write the report: ' .. tostring(err))
+  else
+    pcall(journal.record, journal, 'run', {reported = true})
   end
   if not ctx.incomplete then
     local finished, why = pcall(journal.finish, journal)

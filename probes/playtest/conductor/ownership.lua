@@ -1,4 +1,5 @@
 local M = {}
+local LIMIT = 2
 local Ownership = {}
 Ownership.__index = Ownership
 
@@ -7,7 +8,7 @@ function M.new(options)
 end
 
 local function sockets(sys, option, state)
-  local ok, output = sys.run({'ss', option})
+  local ok, output = sys.run({'ss', option}, LIMIT)
   if not ok then return nil end
   local rows = {}
   for line in output:gmatch('[^\n]+') do
@@ -55,8 +56,12 @@ function Ownership:connection(pid, port)
       for _, peer in ipairs(rows) do
         if ipv4(peer.localEnd) == ipv4(game.peerEnd) and ipv4(peer.peerEnd) == ipv4(game.localEnd) then
           found = true
-          owner = soleOwner(owner, peer.owners)
-          if not owner then return nil, 'connection ownership unclear' end
+          if next(peer.owners) == nil then
+            incomplete = 'incomplete'
+          else
+            owner = soleOwner(owner, peer.owners)
+            if not owner then return nil, 'connection ownership unclear' end
+          end
         end
       end
       if not found then incomplete = 'incomplete' end
@@ -68,7 +73,7 @@ end
 function Ownership:serverOk(unit, port)
   local pid = self:listener(port)
   if not pid then return false end
-  local ok, result = self.sys.run({'systemctl','--user','show','-p','ActiveState','-p','MainPID','-p','ControlGroup','--',unit})
+  local ok, result = self.sys.run({'systemctl','--user','show','-p','ActiveState','-p','MainPID','-p','ControlGroup','--',unit}, LIMIT)
   if not ok then return false end
   local properties = {}
   for line in result:gmatch('[^\r\n]+') do
@@ -79,7 +84,7 @@ function Ownership:serverOk(unit, port)
   if tonumber(properties.MainPID) == pid then return true end
   local group = properties.ControlGroup
   if not group or group == '' or group == '/' then return false end
-  ok, result = self.sys.run({'cat', '/proc/' .. pid .. '/cgroup'})
+  ok, result = self.sys.run({'cat', '/proc/' .. pid .. '/cgroup'}, LIMIT)
   if not ok then return false end
   for line in result:gmatch('[^\r\n]+') do
     local hierarchy, controllers, path = line:match('^(%d+):([^:]*):(/.*)$')

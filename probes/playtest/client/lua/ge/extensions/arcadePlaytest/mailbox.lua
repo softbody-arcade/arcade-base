@@ -43,7 +43,11 @@ function M.new(fs, ident)
   end
   function self:append(entry)
     local filename = path .. 'requests.jsonl'
-    local existing = fs.read(filename) or ''
+    local existing = fs.read(filename)
+    if existing == nil then
+      if fs.exists and fs.exists(filename) then error('cannot read ' .. filename, 0) end
+      existing = ''
+    end
     if counter == 0 then
       for line in existing:gmatch('([^\n]+)\n') do
         local ok, value = pcall(fs.decode, line)

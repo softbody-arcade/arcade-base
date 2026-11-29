@@ -48,10 +48,13 @@ else
   proc_start() {
     local stat rest
     local -a fields
-    stat=$(cat -- "/proc/$1/stat" 2>/dev/null) || return 1
+    if ! stat=$(cat -- "/proc/$1/stat" 2>/dev/null); then
+      [[ -e /proc/$1 ]] || return 1
+      return 2
+    fi
     rest=${stat##*) }
     read -ra fields <<< "$rest"
-    [[ ${fields[19]-} =~ ^[0-9]+$ ]] || return 1
+    [[ ${fields[19]-} =~ ^[0-9]+$ ]] || return 2
     printf '%s\n' "${fields[19]}"
   }
 fi

@@ -337,7 +337,10 @@ own_games() {
     [[ $comm == BeamNG.drive.x6* ]] || continue
     cmd=${cmds[$pid]-}
     [[ -n $cmd && " $cmd " != *" -nosteam "* ]] || continue
-    start=$(proc_start "$pid") || continue
+    status=0
+    start=$(proc_start "$pid") || status=$?
+    if (( status == 1 )); then continue; fi
+    if (( status != 0 )); then printf 'pid %s: cannot read the process start time\n' "$pid" >&2; return 1; fi
     printf '%s\t%s\t%s\t%s\n' "$pid" "$parent" "$start" "$cmd"
   done <<< "$table"
   return 0
@@ -388,16 +391,8 @@ own_signal() {
   return 0
 }
 
-own_stop() {
-  local games pid parent start cmd deadline survivors listeners owners holder killed=false
-  own_target_start=()
-  own_target_cmd=()
-  games=$(own_games) || return 1
-  while IFS=$'\t' read -r pid parent start cmd; do
-    [[ -n $pid ]] || continue
-    own_target_start[$pid]=$start
-    own_target_cmd[$pid]=$cmd
-  done <<< "$games"
+own_stop_targets() {
+  local deadline survivors listeners owners holder pid killed=false
   for pid in "${!own_target_start[@]}"; do own_signal TERM "$pid" || return 1; done
   deadline=$(( $(now_ms) + $(wait_ms "$own_term_wait") ))
   while :; do
@@ -436,13 +431,44 @@ own_stop() {
   done
 }
 
+own_stop() {
+  local games pid parent start cmd
+  own_target_start=()
+  own_target_cmd=()
+  games=$(own_games) || return 1
+  while IFS=$'\t' read -r pid parent start cmd; do
+    [[ -n $pid ]] || continue
+    own_target_start[$pid]=$start
+    own_target_cmd[$pid]=$cmd
+  done <<< "$games"
+  own_stop_targets
+}
+
+own_stop_launched() {
+  local games pid parent start cmd
+  own_target_start=()
+  own_target_cmd=()
+  games=$(own_games) || return 1
+  while IFS=$'\t' read -r pid parent start cmd; do
+    [[ -n $pid && " $cmd " == *" -arcadeLaunch $1 "* ]] || continue
+    own_target_start[$pid]=$start
+    own_target_cmd[$pid]=$cmd
+  done <<< "$games"
+  (( ${#own_target_start[@]} > 0 )) || return 0
+  own_stop_targets
+}
+
 own_wrapper() {
-  local want=$1 output line status=0
+  local want=$1 output line word status=0
+  local -a words
   output=$(pgrep -u "$(id -u)" -af 'beammp-steam') || status=$?
   if (( status > 1 )); then printf 'pgrep: cannot list processes\n' >&2; return 2; fi
   while IFS= read -r line; do
-    if [[ $line =~ ^([0-9]+)[[:space:]]+(.*)$ && ${BASH_REMATCH[1]} == "$want" && ${BASH_REMATCH[2]} == *beammp-steam* ]]; then
-      return 0
+    if [[ $line =~ ^([0-9]+)[[:space:]]+(.*)$ && ${BASH_REMATCH[1]} == "$want" ]]; then
+      read -ra words <<< "${BASH_REMATCH[2]}"
+      for word in "${words[@]}"; do
+        [[ ${word##*/} != beammp-steam ]] || return 0
+      done
     fi
   done <<< "$output"
   return 1
@@ -493,7 +519,7 @@ own_paired() {
 }
 
 fail_own_start() {
-  own_stop || true
+  own_stop_launched "$launch" || true
   refuse "$1" "$2"
 }
 
@@ -502,6 +528,7 @@ own_start() {
   load_timing
   own_check
   command -v steam >/dev/null || refuse steam 'command not found'
+  command -v systemd-run >/dev/null || refuse systemd-run 'command not found'
   running=$(own_games) || exit 1
   if [[ -n $running ]]; then
     printf 'Closing the running game to restart it for the playtest.\n' >&2
@@ -516,13 +543,13 @@ own_start() {
   done
   log=$(own_launcher_log) || exit 1
   if [[ -f $log ]]; then offset=$(stat -c %s -- "$log") || refuse "$log" 'cannot read the log size'; fi
-  steam -applaunch 284160 -arcadeLaunch "$launch" </dev/null >/dev/null 2>&1 &
+  systemd-run --user --scope --collect --unit="arcade-own-steam-$launch" -- steam -applaunch 284160 -arcadeLaunch "$launch" </dev/null >/dev/null 2>&1 &
   disown
   deadline=$(( $(now_ms) + $(wait_ms "$own_steam_wait") ))
   while :; do
     status=0
     found=$(own_launched "$launch") || status=$?
-    (( status < 2 )) || exit 1
+    (( status < 2 )) || fail_own_start "$launch" 'cannot list processes'
     if (( status == 0 )); then IFS=$'\t' read -r game parent <<< "$found"; break; fi
     if (( $(now_ms) >= deadline )); then
       printf 'The game did not start through Steam within 60 seconds.\n' >&2

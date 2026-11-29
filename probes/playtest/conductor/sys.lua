@@ -51,7 +51,7 @@ function M.sleep(s)
   end
 end
 
-local function start(argv, output)
+local function start(argv, fd)
   assert(type(argv) == 'table' and #argv > 0, 'expected command arguments')
   local args = ffi.new('char *[?]', #argv + 1)
   for i = 1, #argv do
@@ -59,7 +59,6 @@ local function start(argv, output)
     assert(type(word) == 'string' and not word:find('\0', 1, true), 'invalid command argument')
     args[i - 1] = ffi.cast('char *', word)
   end
-  local fd = check(C.fileno(output), 'fileno')
   local pid = check(C.fork(), 'fork')
   if pid == 0 then
     if C.setpgid(0, 0) < 0 then C._exit(126) end
@@ -79,9 +78,9 @@ local function start(argv, output)
 end
 
 function M.spawn(argv, outPath)
-  local output = assert(io.open(outPath, 'wb'))
-  local ok, pid = pcall(start, argv, output)
-  assert(output:close())
+  local fd = require('files').openNew(outPath)
+  local ok, pid = pcall(start, argv, fd)
+  ffi.C.close(fd)
   if not ok then error(pid, 2) end
   return pid
 end
@@ -116,15 +115,15 @@ end
 
 local function runTo(argv, limit, output)
   if limit ~= nil then assert(limit >= 0 and limit < math.huge, 'invalid time limit') end
-  local pid = start(argv, output)
+  local pid = start(argv, check(C.fileno(output), 'fileno'))
   local code
   if limit then
     code = waitUntil(pid, M.mono() + limit)
     if code == nil then
       signalGroup(pid, 15)
-      M.sleep(5)
+      local exited = waitUntil(pid, M.mono() + 5)
       signalGroup(pid, 9)
-      M.wait(pid, true)
+      if exited == nil then M.wait(pid, true) end
       code = 'timeout'
     end
   else

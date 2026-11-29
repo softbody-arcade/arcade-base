@@ -58,7 +58,22 @@ assert(ctx.store.get('data').n == false)
 store.data = {n=false}
 assert(ctx.store.get('data').n == false)
 store.data = 'updated'
+assert(ctx.store.get('data').n == false, 'a pending write stays pending until its own request is acknowledged')
+states[5] = {state='done'}
 assert(ctx.store.get('data') == 'updated')
+start('you', h.waitFor('race', 'second', 'never', 12))
+ctx.store.set('turn', 'A')
+local first = #entries
+store.turn = 'B'
+assert(ctx.store.get('turn') == 'A', 'the mailbox shows another writer while the own write is unacknowledged')
+store.turn = 'A'
+states[first] = nil
+assert(ctx.store.get('turn') == 'A')
+store.turn = 'B'
+assert(ctx.store.get('turn') == 'A', 'A, B, A: the stale equal value does not release the pending write')
+states[first] = {state='done'}
+assert(ctx.store.get('turn') == 'B', 'once acknowledged the mailbox value wins')
+start('you', h.waitFor('waiting', 'second', 'ready', 12))
 signals.second = 'ready'
 r:update(1)
 assert(r.counts.pass == 1)

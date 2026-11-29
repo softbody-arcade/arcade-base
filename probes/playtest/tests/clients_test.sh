@@ -28,14 +28,34 @@ cat > "$tmp/world-bin/ps" <<'STUB'
 #!/usr/bin/env bash
 [[ $* == '-eo pid=,ppid=,comm=' ]] || { echo "unexpected ps $*" >&2; exit 2; }
 [[ -z ${PS_FAILS:-} ]] || { echo 'ps: process listing failed' >&2; exit 1; }
+if [[ -n ${PS_FAILS_ONCE_AFTER_STEAM:-} && -e $WORLD/steam-ran && ! -e $WORLD/ps-failed-once ]]; then
+  : > "$WORLD/ps-failed-once"
+  echo 'ps: process listing failed after steam' >&2
+  exit 1
+fi
 cat -- "$WORLD/processes"
 STUB
 cat > "$tmp/world-bin/systemd-run" <<'STUB'
 #!/usr/bin/env bash
 (IFS=$'\t'; printf 'systemd-run\t%s\n' "$*") >> "$WORLD/calls"
 unit=
-for argument in "$@"; do [[ $argument != --unit=* ]] || unit=${argument#--unit=}; done
+scope=false
+command_args=()
+after=false
+for argument in "$@"; do
+  if $after; then command_args+=("$argument")
+  elif [[ $argument == -- ]]; then after=true
+  fi
+  [[ $argument != --unit=* ]] || unit=${argument#--unit=}
+  [[ $argument != --scope ]] || scope=true
+done
 [[ -n $unit ]] || exit 2
+if $scope; then
+  [[ ! -e $WORLD/scopes/$unit ]] || { echo "Unit $unit.scope was already loaded" >&2; exit 1; }
+  mkdir -p -- "$WORLD/scopes"
+  : > "$WORLD/scopes/$unit"
+  WORLD_SCOPE=$unit exec "${command_args[@]}"
+fi
 [[ ! -e $WORLD/units/$unit ]] || { echo "Unit $unit.service was already loaded" >&2; exit 1; }
 pid=$(<"$WORLD/nextpid")
 echo $((pid + 1000)) > "$WORLD/nextpid"
@@ -270,7 +290,8 @@ reset_world() {
   : > "$world/cmdlines"
   : > "$world/signals"
   rm -rf -- "$world/pair"
-  rm -f -- "$world"/start-* "$world"/startcalls-*
+  rm -f -- "$world"/start-* "$world"/startcalls-* "$world/direct-steam" "$world/steam-ran" "$world/ps-failed-once"
+  rm -rf -- "$world/scopes"
   mkdir -p "$world/pair"
   echo 5000 > "$world/nextpid"
 }
@@ -533,7 +554,9 @@ STUB
 cat > "$tmp/world-bin/steam" <<'STUB'
 #!/usr/bin/env bash
 (IFS=$'\t'; printf 'steam\t%s\n' "$*") >> "$WORLD/calls"
+[[ -n ${WORLD_SCOPE:-} ]] || { echo "$*" >> "$WORLD/direct-steam"; exit 2; }
 [[ $1 == -applaunch && $2 == 284160 && $3 == -arcadeLaunch && $# == 4 ]] || exit 2
+touch "$WORLD/steam-ran"
 scenario=${STEAM_SCENARIO:-ok}
 [[ $scenario != none ]] || exit 0
 launcher_parent=6290
@@ -541,7 +564,12 @@ launcher_parent=6290
 peer=50000
 wrapper_command='bash /fixture/bin/beammp-steam'
 [[ $scenario != bad-wrapper ]] || wrapper_command='bash /fixture/bin/other-script'
+[[ $scenario != substring-wrapper ]] || wrapper_command='bash /fixture/bin/not-beammp-steam-at-all'
 [[ $scenario != bad-tuple ]] || peer=50001
+if [[ -n ${STEAM_STRANGER:-} ]]; then
+  printf '6500 1 BeamNG.drive.x6\n' >> "$WORLD/processes"
+  printf '6500 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OTHER\n' >> "$WORLD/cmdlines"
+fi
 {
   printf '6290 1 beammp-steam\n6999 1 other-wrapper\n6300 6290 BeamNG.drive.x6\n6301 %s BeamMP-Launcher\n' "$launcher_parent"
 } >> "$WORLD/processes"
@@ -575,6 +603,8 @@ arcade_signal() {
 proc_start() {
   local count
   grep -q "^$1 " "$WORLD/processes" || return 1
+  [[ $1 != "${START_VANISHED_PID:-}" ]] || return 1
+  [[ $1 != "${START_UNREADABLE_PID:-}" ]] || return 2
   count=$(( $(cat "$WORLD/startcalls-$1" 2>/dev/null || echo 0) + 1 ))
   echo "$count" > "$WORLD/startcalls-$1"
   if [[ $1 == "${START_FLIP_PID:-}" ]] && (( count >= ${START_FLIP_CALL:-1000000} )); then echo 2000; return 0; fi
@@ -834,4 +864,54 @@ has 6290 "$tmp/error"
 [[ $(cat "$world/signals") == 'TERM 6300' ]]
 [[ ! -s $tmp/output ]]
 cmp "$tmp/expected" "$sentinel"
+reset_world
+own_start STEAM_SCENARIO=ok
+exit_is "$start_status" 0 'own-start outside the service'
+grep -Fxq $'systemd-run\t--user\t--scope\t--collect\t--unit=arcade-own-steam-L9\t--\tsteam\t-applaunch\t284160\t-arcadeLaunch\tL9' "$world/calls"
+[[ ! -e $world/direct-steam ]] || fail "steam was started directly: $(cat "$world/direct-steam")"
+[[ -e $world/scopes/arcade-own-steam-L9 ]]
+[[ $(grep -c '^steam' "$world/calls") == 1 ]]
+[[ $(cat "$tmp/output") == $'game_pid=6300\nlauncher_pid=6301\nlauncher_log_offset=7' ]]
+
+reset_world
+bare_game
+status=0
+START_UNREADABLE_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop with an unreadable start time'
+has 6100 "$tmp/error"
+has 'start time' "$tmp/error"
+no_signals
+own_start STEAM_SCENARIO=ok START_UNREADABLE_PID=6100
+exit_is "$start_status" 1 'own-start with an unreadable start time'
+has 'start time' "$tmp/error"
+lacks steam "$world/calls"
+no_signals
+status=0
+START_VANISHED_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with a process that vanished'
+no_signals
+
+reset_world
+own_start STEAM_SCENARIO=substring-wrapper
+exit_is "$start_status" 1 'a parent whose script only contains the name'
+has beammp-steam "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
+
+reset_world
+own_start STEAM_SCENARIO=ok PS_FAILS_ONCE_AFTER_STEAM=1
+exit_is "$start_status" 1 'the process list failing right after Steam started'
+has 'process listing failed' "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6300' ]] || fail "cleanup did not stop the launched game: $(cat "$world/signals")"
+[[ ! -s $tmp/output ]]
+
+reset_world
+own_start STEAM_SCENARIO=bad-tuple STEAM_STRANGER=1
+exit_is "$start_status" 1 'a pairing failure next to another game'
+[[ $(cat "$world/signals") == 'TERM 6300' ]] || fail "more than the launched game was signalled: $(cat "$world/signals")"
+has 6500 "$world/cmdlines"
+has 6500 "$world/processes"
+reset_world
+own_start STEAM_SCENARIO=bad-tuple TERM_REUSES=1
+exit_is "$start_status" 1 'the launched game PID reused after TERM'
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
 echo 'client manager tests passed'

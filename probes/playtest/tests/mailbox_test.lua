@@ -45,4 +45,18 @@ box.heartbeat=t+100; files[path .. 'mailbox.json']=encode(box); t=t+1; mb:poll()
 box.heartbeat=t+2; files[path .. 'mailbox.json']=encode(box); t=t+1; mb:poll(); assert(mb:leaseOk(), 'small clock skew accepted')
 local second = require('arcadePlaytest/mailbox').new(fs, {run='r1', launch='L1'})
 assert(second:append({kind='signal'})=='L1-3', 'counter resumes from existing requests')
+local unreadable = {}
+local guarded = require('arcadePlaytest/mailbox').new({read=function(p)
+  if unreadable[p] then return nil end
+  return files[p]
+end, write=function(p, s) files[p]=s end, now=fs.now, encode=encode, decode=fs.decode,
+  exists=function(p) return files[p] ~= nil or unreadable[p] == true end}, {run='r1', launch='L9'})
+files[path .. 'requests.jsonl']=nil
+assert(guarded:append({kind='signal',name='a'})=='L9-1', 'a missing requests file starts a new one')
+local kept=files[path .. 'requests.jsonl']
+unreadable[path .. 'requests.jsonl']=true
+assert(not pcall(guarded.append, guarded, {kind='signal',name='b'}), 'an unreadable requests file fails the append')
+assert(files[path .. 'requests.jsonl']==kept, 'the unreadable file is never overwritten with one line')
+unreadable[path .. 'requests.jsonl']=nil
+assert(guarded:append({kind='signal',name='c'})=='L9-2' and select(2, files[path .. 'requests.jsonl']:gsub('\n','\n'))==2)
 print('mailbox tests passed')

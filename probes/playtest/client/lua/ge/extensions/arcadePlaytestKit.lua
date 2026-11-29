@@ -10,6 +10,7 @@ local initialized, dirty, ended = false, false, false
 local phaseAt, nextRetry, lastFps, frameCount, frameTime
 local triedLogin, joinRequested = false, false
 local handoff, handoffPoll, handoffRevoked = false, nil, false
+local sessionMatched, pumpRevoked, leftWhileFailed = false, false, false
 
 local function now()
   if type(socket) == 'table' and type(socket.gettime) == 'function' then return socket.gettime() end
@@ -40,9 +41,16 @@ local function phase(name, detail)
   log((name == 'refused' or name == 'failed') and 'E' or 'I', 'arcade-kit', detail and name .. ': ' .. detail or name)
 end
 
+local function onRequestedServer(net)
+  if not (net and net.isMPSession and net.isMPSession()) then return false end
+  local server = net.getCurrentServer and net.getCurrentServer()
+  return type(server) == 'table' and server.ip == '127.0.0.1' and tonumber(server.port) == req.serverPort
+end
+
 function M.pumpAllowed()
   return box ~= nil and not ended and (status.phase == 'joining' or status.phase == 'joined')
-    and not handoffRevoked and (handoff or box:leaseOk()) and not box:over()
+    and not handoffRevoked and not pumpRevoked and (handoff or box:leaseOk()) and not box:over()
+    and onRequestedServer(MPCoreNetwork)
 end
 
 function M.identity()
@@ -60,7 +68,8 @@ local function initialize()
     if req[field] == null then req[field] = nil end
   end
   status.server, status.fps = null, null
-  box = mailbox.new({read=readFile, write=writeFile, encode=jsonEncode, decode=jsonDecode, now=now}, req)
+  box = mailbox.new({read=readFile, write=writeFile, encode=jsonEncode, decode=jsonDecode, now=now,
+    exists=function(path) return FS ~= nil and type(FS.fileExists) == 'function' and FS:fileExists(path) == true end}, req)
   box:poll()
   local port = settings.getValue('launcherPort')
   local ok, why = joinkit.validate(req, {
@@ -109,7 +118,12 @@ local function observe(net)
   local matches = server and server.ip == '127.0.0.1' and tonumber(server.port) == req.serverPort
   set('session', session)
   set('server', matches and '127.0.0.1:' .. req.serverPort or null)
+  if sessionMatched and not matches and not pumpRevoked then
+    pumpRevoked = true
+    pump('disarm')
+  end
   if matches then
+    sessionMatched = true
     if status.phase == 'joining' then
       phase('joined')
       lastFps, frameCount, frameTime = phaseAt, 0, 0
@@ -217,9 +231,22 @@ local function update(dt)
   end
 end
 
+local function updateFailed()
+  box:poll()
+  local net = MPCoreNetwork
+  if req.kind == 'own' and not leftWhileFailed and net and box:leaveNow() and net.isMPSession() then
+    leftWhileFailed = true
+    pump('disarm')
+    net.leaveServer(false)
+    set('session', false)
+    set('server', null)
+  end
+end
+
 function M.onUpdate(dtReal)
   if not initialized then initialize() end
-  if box and status.phase ~= 'refused' and status.phase ~= 'failed' and status.phase ~= 'lost' then update(dtReal) end
+  if box and status.phase == 'failed' then updateFailed()
+  elseif box and status.phase ~= 'refused' and status.phase ~= 'lost' then update(dtReal) end
   publish()
 end
 

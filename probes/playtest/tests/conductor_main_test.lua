@@ -234,6 +234,9 @@ local function newWorld(o)
       return
     end
     sh('mkdir', '-p', c.dir, c.protocol)
+    local captured, identity = pcall(files.captureFolder, c.root, w.run, c.capture)
+    assert(captured, identity)
+    c.capture = c.capture or identity
     for _, name in ipairs({'join.json', 'mailbox.json', 'status.json', 'meta.json', 'requests.jsonl', 'outcome.json',
       'demo.lines.jsonl'}) do write(c.protocol .. '/' .. name, '') end
     for _, name in ipairs({'mailbox.json', 'join.json'}) do w.ctlOpts.state:record('created', c.protocol .. '/' .. name) end
@@ -634,7 +637,7 @@ local function runTests()
   eq(w:go(), 1, 'old records from another invocation do not count')
   absent(w:reportText(), 'stale check')
   absent(w:reportText(), 'foreign launch')
-  assert(w.time >= 900, 'waited for the current outcome')
+  assert(w.time >= 700, 'waited for the current outcome until the budget of the started part ran out')
 end
 
 local function progressTests()
@@ -1077,23 +1080,24 @@ local function shotTests()
     local root = tmp .. '/shot-' .. name .. '/client'
     local capture = root .. '/screenshots/arcade-playtest/r1'
     local outside = tmp .. '/shot-' .. name .. '/outside'
-    sh('mkdir', '-p', capture, outside)
+    sh('mkdir', '-p', root, outside)
+    local id = files.captureFolder(root, 'r1')
     write(outside .. '/secret.png', 'SECRET')
     local rep, dir = nil, tmp .. '/shot-' .. name .. '/report'
     rep = report.new{dir = dir, suite = 'demo', roles = {{role = 'a'}}}
-    return rep, root, capture, outside, dir
+    return rep, root, capture, outside, dir, id
   end
   local function look(name, shot, at)
     return {kind = 'look', name = name, detail = 'q', shot = shot, at = 1800000000 + (at or 1), run = 'r1', invocation = 'i'}
   end
   local rel = 'screenshots/arcade-playtest/r1/'
 
-  local rep, root, capture, outside, dir = setup('plain')
+  local rep, root, capture, outside, dir, id = setup('plain')
   write(capture .. '/L-1.png', 'ONE')
   write(capture .. '/L-2.png', 'TWO')
   write(capture .. '/other.png', 'NOT LISTED')
   rep:addLaunch('a', 'L', {look('same', rel .. 'L-1.png', 1), look('same', rel .. 'L-2.png', 2)}, 'completed', {required = {}})
-  local moved = rep:collectShots(root, 'r1', 'a')
+  local moved = rep:collectShots(root, 'r1', 'a', id)
   eq(moved, 2)
   eq(read(dir .. '/shots/a-L-1.png'), 'ONE')
   eq(read(dir .. '/shots/a-L-2.png'), 'TWO')
@@ -1102,66 +1106,90 @@ local function shotTests()
   rep:write()
   contains(read(dir .. '/report.txt'), 'shots/a-L-1.png')
 
-  rep, root, capture, outside, dir = setup('missing')
+  rep, root, capture, outside, dir, id = setup('missing')
   rep:addLaunch('a', 'L', {look('pending', rel .. 'L-1.png')}, 'completed', {required = {}})
-  eq(rep:collectShots(root, 'r1', 'a'), 0, 'a capture whose file is not there is never moved')
+  eq(rep:collectShots(root, 'r1', 'a', id), 0, 'a capture whose file is not there is never moved')
   rep:write()
   contains(read(dir .. '/report.txt'), 'no screenshot')
 
-  rep, root, capture, outside, dir = setup('link')
+  rep, root, capture, outside, dir, id = setup('link')
   sh('ln', '-s', outside .. '/secret.png', capture .. '/L-1.png')
   rep:addLaunch('a', 'L', {look('linked', rel .. 'L-1.png')}, 'completed', {required = {}})
-  eq(rep:collectShots(root, 'r1', 'a'), 0)
+  eq(rep:collectShots(root, 'r1', 'a', id), 0)
   eq(read(outside .. '/secret.png'), 'SECRET')
   assert(not exists(dir .. '/shots/a-L-1.png'))
 
-  rep, root, capture, outside, dir = setup('escape')
+  rep, root, capture, outside, dir, id = setup('escape')
   write(capture .. '/L-1.png', 'ONE')
   rep:addLaunch('a', 'L', {look('dots', rel .. '../../../../outside/secret.png'), look('abs', outside .. '/secret.png'),
     look('wrong run', 'screenshots/arcade-playtest/other/L-1.png')}, 'completed', {required = {}})
-  eq(rep:collectShots(root, 'r1', 'a'), 0)
+  eq(rep:collectShots(root, 'r1', 'a', id), 0)
   eq(read(outside .. '/secret.png'), 'SECRET')
   eq(read(capture .. '/L-1.png'), 'ONE')
 
-  rep, root, capture, outside, dir = setup('shotslink')
+  rep, root, capture, outside, dir, id = setup('shotslink')
   write(capture .. '/L-1.png', 'ONE')
   sh('mkdir', '-p', dir)
   sh('ln', '-s', outside, dir .. '/shots')
   rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
-  local result, reason = rep:collectShots(root, 'r1', 'a')
+  local result, reason = rep:collectShots(root, 'r1', 'a', id)
   assert(not result and reason, 'a symlinked shots folder is refused')
   eq(read(capture .. '/L-1.png'), 'ONE')
   local ok, listing = realSys.run({'find', outside, '-type', 'f'})
   eq(listing, outside .. '/secret.png\n')
 
-  rep, root, capture, outside, dir = setup('reportlink')
+  rep, root, capture, outside, dir, id = setup('reportlink')
   write(capture .. '/L-1.png', 'ONE')
   local linkedDir = tmp .. '/shot-reportlink/linked-report'
   sh('ln', '-s', outside, linkedDir)
   rep = report.new{dir = linkedDir, suite = 'demo', roles = {{role = 'a'}}}
   rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
-  result, reason = rep:collectShots(root, 'r1', 'a')
+  result, reason = rep:collectShots(root, 'r1', 'a', id)
   assert(not result and reason, 'a symlinked report folder is refused')
   eq(read(capture .. '/L-1.png'), 'ONE')
   assert(not exists(outside .. '/shots/a-L-1.png'))
 
-  rep, root, capture, outside, dir = setup('capturelink')
+  rep, root, capture, outside, dir, id = setup('capturelink')
   sh('rm', '-rf', '--', capture)
   write(outside .. '/L-1.png', 'OUTSIDE')
   sh('ln', '-s', outside, capture)
   rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
-  result, reason = rep:collectShots(root, 'r1', 'a')
+  result, reason = rep:collectShots(root, 'r1', 'a', id)
   assert(not result and reason, 'a capture folder resolving outside the client root is refused')
   eq(read(outside .. '/L-1.png'), 'OUTSIDE')
   assert(not exists(dir .. '/shots/a-L-1.png'))
 
-  rep, root, capture, outside, dir = setup('roles')
+  rep, root, capture, outside, dir, id = setup('roles')
   write(capture .. '/Lb-1.png', 'FOR B')
   rep:addLaunch('a', 'La', {look('x', rel .. 'Lb-1.png')}, 'completed', {required = {}})
   rep:addLaunch('b', 'Lb', {look('x', rel .. 'Lb-1.png')}, 'completed', {required = {}})
-  eq(rep:collectShots(root, 'r1', 'b'), 1)
+  eq(rep:collectShots(root, 'r1', 'b', id), 1)
   eq(read(dir .. '/shots/b-Lb-1.png'), 'FOR B')
   assert(not exists(dir .. '/shots/a-La-1.png'))
+  rep, root, capture, outside, dir, id = setup('swapped')
+  write(capture .. '/L-1.png', 'ONE')
+  rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
+  sh('mv', capture, capture .. '.moved')
+  sh('mkdir', capture)
+  write(capture .. '/L-1.png', 'IMPOSTOR')
+  result, reason = rep:collectShots(root, 'r1', 'a', id)
+  assert(not result and reason:find('not the directory', 1, true), 'a swapped capture folder is refused: ' .. tostring(reason))
+  eq(read(capture .. '/L-1.png'), 'IMPOSTOR')
+  assert(not exists(dir .. '/shots/a-L-1.png'))
+
+  rep, root, capture, outside, dir, id = setup('unrecorded')
+  write(capture .. '/L-1.png', 'ONE')
+  rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
+  result, reason = rep:collectShots(root, 'r1', 'a')
+  assert(not result and reason, 'without a recorded capture folder nothing is collected')
+  eq(read(capture .. '/L-1.png'), 'ONE')
+
+  rep, root, capture, outside, dir, id = setup('emptied')
+  write(capture .. '/L-1.png', 'ONE')
+  rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
+  eq(rep:collectShots(root, 'r1', 'a', id), 1)
+  assert(not exists(capture), 'an empty capture folder is removed after collecting')
+  eq(read(dir .. '/shots/a-L-1.png'), 'ONE')
 end
 
 local function ownFileTests()
@@ -1583,6 +1611,9 @@ local function round2Tests()
     write(job.path, out)
     return true, 0
   end
+  w:at(2, function(self, ctl)
+    ctl.clients.a.verified, ctl.clients.b.verified = true, true
+  end)
   w:at(45, function(self)
     self:finish('a', {{at = 45, kind = 'pass', name = 'x'}}, {a = {'x'}, b = {'y'}})
     self.alive[10] = false
@@ -1593,6 +1624,212 @@ local function round2Tests()
   contains(w:reportText(), 'PASS y')
   assert(w.time >= 70)
   eq(#w.ctl.history, 0)
+end
+
+local function integrityTests()
+  local w = newWorld()
+  w:at(3, function(self) self:putMeta('you', {you = {'a'}}, 100); self:putLines('you', {{at = 3, kind = 'fail', name = 'a', detail = 'seen'}}) end)
+  w:at(5, function(self)
+    self:restart('you')
+    write(self.ctl.history[#self.ctl.history].dir .. '/demo.lines.jsonl', '')
+  end)
+  w:at(8, function(self) self:finish('you', {{at = 8, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 1, 'a FAIL the archive lost')
+  contains(w:reportText(), 'FAIL a: seen')
+
+  for _, damage in ipairs({'missing', 'garbage'}) do
+    w = newWorld()
+    w:at(3, function(self) self:putMeta('you', {you = {'a'}}, 100); self:putLines('you', {{at = 3, kind = 'pass', name = 'a'}}) end)
+    w:at(5, function(self)
+      self:restart('you')
+      local archive = self.ctl.history[#self.ctl.history].dir .. '/demo.lines.jsonl'
+      if damage == 'missing' then sh('rm', '-f', archive) else write(archive, 'not json\n') end
+    end)
+    w:at(8, function(self) self:finish('you', {{at = 8, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+    eq(w:go(), 1, 'an archive that is ' .. damage)
+    contains(w:reportText(), 'result integrity')
+    contains(w:reportText(), 'PASS a')
+  end
+
+  w = newWorld()
+  w:at(3, function(self)
+    self:putMeta('you', {you = {'a'}}, 100)
+    self:putLines('you', {{at = 3, kind = 'pass', name = 'a'}})
+    self:putLines('you', {{at = 3.1, kind = 'pass', name = 'foreign'}}, {launch = 'another-launch'})
+  end)
+  w:at(5, function(self)
+    self:restart('you')
+    local archive = self.ctl.history[#self.ctl.history].dir .. '/demo.lines.jsonl'
+    write(archive, read(archive):match('^[^\n]*\n'))
+  end)
+  w:at(8, function(self) self:finish('you', {{at = 8, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 1, 'a shorter archive whose missing line the copy cannot supply')
+  contains(w:reportText(), 'result integrity')
+  contains(w:reportText(), 'cannot be supplied')
+
+  w = newWorld()
+  w:at(3, function(self) self:putMeta('you', {you = {'a'}}, 100); self:putLines('you', {{at = 3, kind = 'pass', name = 'a'}}) end)
+  w:at(5, function(self)
+    self:restart('you')
+    local dir = self.ctl.history[#self.ctl.history].dir
+    write(dir .. '/demo.lines.jsonl', read(dir .. '/demo.lines.jsonl') .. json.encode({run = self.run, launch = self.run .. '-you-1',
+      invocation = self.run, at = self.epoch + 4, kind = 'note', name = 'only in the archive'}) .. '\n')
+  end)
+  w:at(8, function(self) self:finish('you', {{at = 8, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 0, 'a longer archive adds its lines and passes')
+  contains(w:reportText(), 'only in the archive')
+  local _, count = w:reportText():gsub('PASS a', '')
+  eq(count, 2, 'lines seen by both are listed once per launch')
+end
+
+local function deadlineTests()
+  local function failureTime(w)
+    for i, line in ipairs(w.out) do
+      if line:find('deadline exceeded', 1, true) then return w.outTimes[i] end
+    end
+  end
+  local w = newWorld()
+  w:at(899.5, function(self) self:finish('you', {{at = 899.5, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 1, 'a part that completes only after the startup deadline does not count')
+  contains(w:output(), 'deadline exceeded')
+
+  w = newWorld()
+  w:at(1, function(self) self:putMeta('you', {you = {'a'}}, 10) end)
+  w:at(611, function(self) self:finish('you', {{at = 611, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 1, 'an outcome first seen after the budget does not count')
+  contains(w:output(), 'deadline exceeded')
+
+  assert(main.timeoutSeconds(0 / 0) == nil and main.timeoutSeconds(math.huge) == nil and main.timeoutSeconds(-1) == nil)
+  assert(main.timeoutSeconds('10') == nil and main.timeoutSeconds(0) == 0 and main.timeoutSeconds(7.5) == 7.5)
+  for _, bad in ipairs({'-5', '"7"'}) do
+    w = newWorld()
+    w:at(1, function(self)
+      local text = json.encode({run = self.run, launch = self:launch('you'), invocation = self.run, required = {you = {'a'}}, timeoutSum = 12345})
+      write(self:protocol('you') .. '/meta.json', (text:gsub('12345', bad)))
+    end)
+    eq(w:go(), 1)
+    local at = failureTime(w)
+    assert(at and at >= 600 and at <= 603, 'an unusable timeout sum adds nothing: ' .. bad .. ' ' .. tostring(at))
+    contains(w:reportText(), 'not a finite number')
+  end
+
+  w = newWorld()
+  w:at(1, function(self)
+    local text = json.encode({run = self.run, launch = self:launch('you'), invocation = self.run, required = {you = {'a'}}, timeoutSum = 12345})
+    write(self:protocol('you') .. '/meta.json', (text:gsub('12345', '1e999')))
+  end)
+  eq(w:go(), 1, 'a metadata file with an out-of-range number is never read')
+  assert(failureTime(w) >= 900)
+
+  w = newWorld({clients = '{"driver":"own","guest":"extra"}'})
+  w:at(0, function(self) self:status('guest', {part = 'running'}) end)
+  w:at(1, function(self) self:putMeta('driver', {driver = {'a'}}, 10) end)
+  w:at(4, function(self) self:putMeta('guest', {driver = {'a'}}, 20) end)
+  eq(w:go(), 1)
+  local at = failureTime(w)
+  assert(at and at >= 623 and at <= 626, 'the budget is the largest sum plus 600 from when every started part published: ' .. tostring(at))
+
+  w = newWorld({clients = '{"driver":"own","guest":{"kind":"extra","late":true}}'})
+  w:at(0, function(self) self:status('guest', {part = 'waiting'}) end)
+  w:at(1, function(self) self:putMeta('driver', {driver = {'a'}}, 10) end)
+  eq(w:go(), 1)
+  at = failureTime(w)
+  assert(at and at >= 610 and at <= 613, 'a late role that has not started does not hold the startup budget: ' .. tostring(at))
+end
+
+local function verifiedAndFramesTests()
+  local w = newWorld()
+  w.unverified = true
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 1, 'a launch whose second port was never verified does not pass')
+  contains(w:reportText(), 'second port')
+  contains(w:reportText(), 'never verified')
+
+  w = newWorld({clients = '{"driver":"own","guest":{"kind":"extra","late":true}}'})
+  w:at(2, function(self)
+    self.joined.driver = true
+    self:status('driver', {phase = 'joined', session = true, fps = 55})
+    self:finish('driver', {{at = 2, kind = 'pass', name = 'a'}}, {driver = {'a'}})
+    self:finish('guest', {{at = 2, kind = 'pass', name = 'b'}}, {guest = {'b'}})
+  end)
+  eq(w:go(), 0)
+  contains(w:reportText(), 'not measured')
+  absent(w:reportText(), '55.0')
+end
+
+local function reportedTests()
+  local w = newWorld()
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 0)
+  local reported = false
+  for _, record in ipairs(assert(state.open(w.stateDir, w.run)):records()) do
+    if record.kind == 'run' and record.value.reported == true then reported = true end
+  end
+  assert(reported, 'the journal records that the report was written')
+
+  w = newWorld()
+  local st = state.new(w.stateDir, 'written')
+  local rdir = w.dir .. '/written-report'
+  sh('mkdir', '-p', rdir)
+  write(rdir .. '/report.txt', 'THE REPORT AS WRITTEN\n')
+  st:record('run', {mode = 'suite', suite = 'demo', report = rdir})
+  st:record('run', {reported = true})
+  st:record('unit', 'arcade-playtest-written-slot1-game.service')
+  st:record('client', {role = 'you', name = 'own', launch = 'written-you-1', dir = w.dir .. '/d', root = w.ownRoot})
+  local proto = w.ownRoot .. '/settings/arcade-playtest'
+  sh('mkdir', '-p', proto)
+  write(proto .. '/join.json', json.encode({run = 'written', launch = 'written-you-1'}))
+  st:record('created', proto .. '/join.json')
+  eq(w:go({'--recover', 'written'}), 0)
+  eq(read(rdir .. '/report.txt'), 'THE REPORT AS WRITTEN\n', 'recovery keeps a report that was written')
+  assert(w:index('systemctl-stop:arcade-playtest-written-slot1-game.service'), 'units are still stopped')
+  assert(not exists(proto .. '/join.json'), 'created files are still removed')
+  assert(assert(state.open(w.stateDir, 'written')):isFinished())
+end
+
+local function linkAndShotMainTests()
+  local w = newWorld()
+  local outside = w.dir .. '/outside-log'
+  write(outside, 'untouched')
+  w.onStart = function(self, ctl, c)
+    write(self.ownRoot .. '/beamng.log', 'I|arcade-kit|launch ' .. c.launch .. '\n')
+    write(self.ownLauncherLog, 'launcher\n')
+  end
+  w:at(2, function(self)
+    local target = self.report .. '/logs/you-' .. self:launch('you')
+    sh('mkdir', '-p', target)
+    sh('ln', '-s', outside, target .. '/Launcher.log')
+    self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}})
+  end)
+  eq(w:go(), 0)
+  eq(read(outside), 'untouched', 'a log copy is never written through a link')
+  contains(w:reportText(), 'could not copy Launcher.log')
+
+  w = newWorld()
+  w:at(2, function(self)
+    local c = self.ctl.clients.you
+    local capture = c.root .. '/screenshots/arcade-playtest/' .. self.run
+    write(capture .. '/' .. c.launch .. '-1.png', 'ONLY')
+    local rel = 'screenshots/arcade-playtest/' .. self.run .. '/' .. c.launch
+    self:finish('you', {{at = 2, kind = 'look', name = 'hud', detail = 'q', shot = rel .. '-1.png'}}, {})
+  end)
+  eq(w:go(), 0)
+  assert(not exists(w.ownRoot .. '/screenshots/arcade-playtest/' .. w.run), 'an emptied capture folder is removed')
+  eq(read(w.report .. '/shots/you-' .. w.run .. '-you-1-1.png'), 'ONLY')
+
+  w = newWorld()
+  w:at(2, function(self)
+    local c = self.ctl.clients.you
+    local capture = c.root .. '/screenshots/arcade-playtest/' .. self.run
+    sh('mv', capture, capture .. '.moved')
+    sh('mkdir', capture)
+    write(capture .. '/' .. c.launch .. '-1.png', 'IMPOSTOR')
+    local rel = 'screenshots/arcade-playtest/' .. self.run .. '/' .. c.launch
+    self:finish('you', {{at = 2, kind = 'look', name = 'hud', detail = 'q', shot = rel .. '-1.png'}}, {})
+  end)
+  eq(w:go(), 0)
+  assert(not exists(w.report .. '/shots/you-' .. w.run .. '-you-1-1.png'), 'a swapped capture folder is not collected')
+  contains(w:output(), 'refused')
 end
 
 lockTests()
@@ -1618,6 +1855,11 @@ local ok, err = xpcall(function()
   markerTests()
   createTests()
   round2Tests()
+  integrityTests()
+  deadlineTests()
+  verifiedAndFramesTests()
+  reportedTests()
+  linkAndShotMainTests()
 end, debug.traceback)
 sh('rm', '-rf', '--', tmp)
 assert(ok, err)

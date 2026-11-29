@@ -15,6 +15,7 @@ Single-client suites work as before: see [probes/playtest/README.md](../probes/p
 
 - The tools in [DEVELOPMENT.md](DEVELOPMENT.md#prerequisites): the first group (including LuaJIT) and "Needed only to run multi-client playtests".
 - Steam's launch options for BeamNG.drive are `~/.local/bin/beammp-steam %command%`: a wrapper script named `beammp-steam` that starts `beammp-launcher --no-launch` on port 4444, waits for it, runs the game and stops the launcher when the game exits. The client manager requires this: it accepts the game's launcher only when both share a parent whose command line runs `beammp-steam`.
+- Steam may be closed or open: the client manager starts the game through a separate transient `systemd-run --user --scope` unit named `arcade-own-steam-<launch>`, so Steam and the game stay up when the run's service ends. The own client's join request is valid for 300 seconds after it was written, which covers closing an open game, the launcher's one-minute port wait, the wrapper's 30-second wait and the game's boot.
 - The game's MCP setting is on, and the game has been started once (its user folder and `settings/` exist).
 - Extra client folders are created on their first run; to create one ahead of time, run `probes/playtest/clients create slot1 1` (and `slot2 2`). A new folder copies the other extra client's settings when one exists; otherwise its first start shows the game's first-drive intro once.
 
@@ -47,7 +48,7 @@ Every client runs the whole suite with its own `ctx.role`. Helpers, besides toda
 |---|---|
 | `h.on(role, step)` | runs the step only in that role's client |
 | `h.request(name, kind, role, opts, timeout)` | asks the conductor to `leave`, `join` or `rejoin` a role's client (any role, the own one included); `opts.resumeAt` names the step a restarted part resumes at; default timeout 240 s |
-| `ctx.signal(name)` / `h.waitFor(name, role, signal, timeout)` | one client signals, another waits for it |
+| `ctx.signal(name)` / `h.waitFor(name, role, signal, timeout)` | one client signals, another waits for it; a signal stays set for its role for the whole run, so after a restart the part signals under a new name, or a waiter sees the old one |
 | `ctx.store.set(key, value)` / `ctx.store.get(key)` | JSON values kept for the whole run, across restarts |
 | `h.input(name, action)` | triggers a player input action (for example `switch_next_vehicle`) through the game's own dispatch; an action the game blocks stays blocked |
 | `h.look(name, question)` | takes a screenshot for a check the agent judges after the run |
@@ -76,4 +77,5 @@ Each run gets a folder (in Cops and Robbers: `.playtest/<suite>-<date>-<time>-<r
 
 - Every client logs its join stages under the tag `arcade-kit` in its `beamng.log`; the run folder keeps a copy per launch.
 - An extra client folder is refused when it contains a symbolic link (other than the game's own browser lock links), a hard-linked file or a mount: `clients check <name>` names the path.
+- A run that keeps failing to recover (`Playtest run refused: recovering the interrupted run <run> failed`) leaves its state in `~/.local/state/arcade-playtest/runs/<run>.state`. After checking that no `arcade-*` units run (`systemctl --user list-units 'arcade-*'`) and that no game or launcher of that run is left, move that file out of the folder; the next run then starts normally.
 - A refused `own-check` names the setting to change (`launcherPort`, `launcherIp` or `enableMcp`); the tool never changes the maintainer's settings.

@@ -131,7 +131,8 @@ local function fixture(declaration)
     files.prepareOwn(f.roots[role], 'run1', 'demo')
     f.prepared[role] = true
   end
-  local wrappedFiles = {readJsonl=files.readJsonl, prepareOwn=function() prepare('first') end}
+  local wrappedFiles = {readJsonl=files.readJsonl, prepareOwn=function() prepare('first') end,
+    captureFolder=files.captureFolder, writer=files.writer}
   function wrappedFiles.writeAtomic(path, text)
     for role in pairs(f.roots) do
       if path == protocol(role, 'mailbox.json') or path == protocol(role, 'join.json') then
@@ -307,6 +308,10 @@ local function failureTests()
         assert(not f.ctl.failed)
       end
       f:tick(fault == 'timeout' and 0.1 or 0)
+      if fault ~= 'timeout' then
+        assert(not f.ctl.failed, role .. ' ' .. fault .. ': one foreign sample is not enough')
+        f:tick(0)
+      end
       assert(f.ctl.failed, role .. ' ' .. fault)
       if own then eq(f:box(role).leaveNow,true) else eq(f.calls.stop,1) end
       f:tick(4)
@@ -485,6 +490,7 @@ local function failOutstandingRequests()
   f:tick()
   f.listeners = f.listeners .. listener(4445,99)
   f:tick()
+  f:tick()
   assert(f.ctl.failed)
   eq(assert(f:box('first').requests[id]).state,'failed')
 end
@@ -569,12 +575,200 @@ local function completedRoleTests()
   assert(f.ctl.failed, 'an outcome of another launch does not count')
 
   f = twoRoles()
+  f.listeners = f.listeners .. listener(4445,11)
+  f.connections = f.connections .. pair(10,11,4445,52110)
+  f:tick()
+  eq(f.ctl.clients.first.verified,true)
   outcome(f,'first','completed')
   f:tick(130)
+  assert(not f.ctl.failed,f.ctl.failed)
   f.connections = f.connections .. pair(10,99,4445,52601)
   f.listeners = f.listeners .. listener(4445,99)
   f:tick()
-  assert(not f.ctl.failed, 'no second-port checks for a completed role')
+  f:tick()
+  assert(f.ctl.failed and f.ctl.failed:find('second port ownership failed',1,true), 'a foreign second-port peer fails a completed role too')
+end
+
+local function completedRejoinTest()
+  local f = fixture('{"first":"own","second":"extra"}')
+  f:boot('first')
+  f:boot('second')
+  f:joined('first','Ann')
+  f:joined('second','Guest')
+  local restart = f:kit('first'):append{kind='rejoin',role='second'}
+  f:tick()
+  for _ = 1,40 do f:tick(1) end
+  local fresh = f:join('second')
+  write(f.protocol('second','outcome.json'),json.encode({run='run1',launch=fresh.launch,invocation='i1',outcome='completed'}))
+  f:joined('second','Guest.2')
+  eq(f:box('first').requests[restart].state,'done')
+  assert(not f.ctl.failed,f.ctl.failed)
+end
+
+local function barrierTests()
+  local f = fixture('{"first":"own","second":"extra"}')
+  f:boot('first')
+  f:boot('second')
+  f:joined('first','Ann')
+  eq(f:box('first').startNow,false)
+  f:joined('second','Guest')
+  eq(f:box('first').startNow,true)
+  eq(f:box('second').startNow,true)
+  local leave = f:kit('second'):append{kind='leave',role='first'}
+  f:tick()
+  f.alive[10] = false
+  f:tick()
+  eq(f:box('second').requests[leave].state,'done')
+  eq(f:box('second').startNow,true,'a role that left does not take the barrier back')
+  local rejoin = f:kit('second'):append{kind='rejoin',role='second'}
+  f:tick()
+  for _ = 1,40 do f:tick(1) end
+  eq(f:box('second').startNow,false)
+  f:joined('second','Guest.2')
+  eq(f:box('second').startNow,true,'a rejoined role starts when its own launch is joined')
+  assert(not f.ctl.failed,f.ctl.failed)
+
+  f = fixture('{"first":"own","second":{"kind":"extra","late":true}}')
+  f:boot('first')
+  f:boot('second')
+  f:joined('first','Ann')
+  f:status('second','waitGo')
+  local join = f:kit('first'):append{kind='join',role='second'}
+  f:kit('second'):append{kind='leave',role='first'}
+  f:tick()
+  f.alive[10] = false
+  f:tick()
+  f:joined('second','Guest.1')
+  eq(f:box('second').startNow,true,'a late role starts when joined, whatever the others do')
+  eq(f:box('first').requests[join].state,'done')
+end
+
+local function captureTests()
+  local f = fixture()
+  fsCommand({'mkdir','-p',f.roots.first .. '/screenshots/arcade-playtest/run1'})
+  f.ctl:start('first')
+  assert(f.ctl.failed and f.ctl.failed:find('capture folder',1,true),'a run folder that exists on the first launch is refused')
+  assert(not next(f.firstBoxes),'nothing is published for a refused launch')
+
+  f = fixture()
+  f:boot('first')
+  local capture = f.roots.first .. '/screenshots/arcade-playtest/run1'
+  assert(f.ctl.clients.first.capture,'the identity of the run folder is recorded')
+  local journalled = false
+  for _, record in ipairs(f.records) do
+    if record.kind == 'client' and record.value.capture == f.ctl.clients.first.capture then journalled = true end
+  end
+  assert(journalled,'and journalled')
+  fsCommand({'mv',capture,capture .. '.moved'})
+  fsCommand({'mkdir',capture})
+  f:kit('first'):append{kind='rejoin',role='first'}
+  f:tick()
+  for _ = 1,6 do f:tick(1) end
+  assert(f.ctl.failed and f.ctl.failed:find('not the directory created for this run',1,true),f.ctl.failed)
+
+  f = fixture()
+  f:boot('first')
+  f:kit('first'):append{kind='rejoin',role='first'}
+  f:tick()
+  for _ = 1,6 do f:tick(1) end
+  assert(not f.ctl.failed,'the same folder is accepted on a later launch: ' .. tostring(f.ctl.failed))
+end
+
+local function linkTests()
+  local f = fixture()
+  f:boot('first')
+  local outside = tmp .. '/outside-' .. serial
+  fsCommand({'mkdir','-p',outside})
+  write(outside .. '/keep','untouched')
+  fsCommand({'ln','-s',outside .. '/keep',f.ctl.clients.first.dir .. '/beamng.log'})
+  f:kit('first'):append{kind='rejoin',role='first'}
+  f:tick()
+  for _ = 1,6 do f:tick(1) end
+  eq(read(outside .. '/keep'),'untouched')
+  assert(f.ctl.failed,'an archive that cannot be written exclusively fails the run')
+end
+
+local function ownerSampleTests()
+  local function ready()
+    local f = fixture()
+    f:boot('first')
+    f:joined('first','Ann')
+    f.listeners = f.listeners .. listener(4445,11)
+    return f
+  end
+  local f = ready()
+  local game = 'ESTAB 0 0 127.0.0.1:52110 127.0.0.1:4445 users:(("game",pid=10,fd=7))\n'
+  local queued = 'ESTAB 0 0 127.0.0.1:4445 127.0.0.1:52110\n'
+  local good = f.connections
+  f.connections = good .. game .. queued
+  for _ = 1,100 do f:tick(1) end
+  assert(not f.ctl.failed,'a peer row without an owner is not foreign: ' .. tostring(f.ctl.failed))
+  eq(f.ctl.clients.first.verified,false)
+  f.connections = good .. pair(10,11,4445,52110)
+  f:tick()
+  eq(f.ctl.clients.first.verified,true)
+  f:tick(200)
+  assert(not f.ctl.failed)
+
+  f = ready()
+  f.connections = f.connections .. game .. queued
+  f:tick(119)
+  assert(not f.ctl.failed)
+  f:tick(2)
+  assert(f.ctl.failed and f.ctl.failed:find('timed out',1,true),'the 120 s window still ends it')
+
+  f = ready()
+  good = f.connections
+  f.connections = good .. pair(10,99,4445,52601)
+  f:tick()
+  assert(not f.ctl.failed)
+  f.connections = good .. pair(10,11,4445,52110)
+  f:tick()
+  f.connections = good .. pair(10,99,4445,52601)
+  f:tick()
+  assert(not f.ctl.failed,'foreign samples must be consecutive')
+  f:tick()
+  assert(f.ctl.failed and f.ctl.failed:find('ownership failed',1,true),'two foreign samples in a row fail')
+end
+
+local function ownershipTests()
+  local limits = {}
+  local rows = {listen=listener(4444,11), conn=pair(10,11,4444,52010)}
+  local spy = {}
+  function spy.run(argv, limit)
+    limits[#limits + 1] = {argv[1], limit}
+    if argv[1] == 'ss' then return true, argv[2] == '-ltnpH' and rows.listen or rows.conn end
+    if argv[1] == 'systemctl' then return true, 'ActiveState=active\nMainPID=11\nControlGroup=/unit/x\n' end
+    error('unexpected ' .. argv[1])
+  end
+  local own = ownership.new{sys=spy}
+  eq(own:listener(4444),11)
+  eq(own:connection(10,4444),11)
+  eq(own:serverOk('unit',4444),true)
+  for _, call in ipairs(limits) do eq(call[2],2,call[1] .. ' is bounded') end
+  assert(#limits >= 4)
+  rows.conn = ('ESTAB 0 0 127.0.0.1:52010 127.0.0.1:4445 users:(("game",pid=10,fd=7))\n'
+    .. 'ESTAB 0 0 127.0.0.1:4445 127.0.0.1:52010\n')
+  local peer, reason = own:connection(10,4445)
+  assert(peer == nil and reason == 'incomplete','a peer row without an owner is incomplete, got ' .. tostring(reason))
+  local hung = ownership.new{sys={run=function(argv, limit)
+    if argv[1] == 'ss' or argv[1] == 'systemctl' then argv = {'sleep','30'} end
+    return filesystem.run(argv, limit)
+  end}}
+  local started = filesystem.mono()
+  local pid, err = hung:listener(4444)
+  assert(pid == nil and err == 'cannot list listeners')
+  assert(not hung:serverOk('unit',4444))
+  assert(filesystem.mono() - started < 5,'hung commands are cut at their limit')
+end
+
+local function expiryTests()
+  local f = fixture('{"first":"own","second":"extra"}')
+  f.ctl:start('first')
+  eq(f:join('first').expires,f.epoch + 300)
+  f.ctl:start('second')
+  f:tick(3)
+  eq(f:join('second').expires,0)
 end
 
 roleTests()
@@ -588,6 +782,13 @@ local ok, err = xpcall(function()
   failOutstandingRequests()
   testAccountLauncherLog()
   completedRoleTests()
+  completedRejoinTest()
+  barrierTests()
+  captureTests()
+  linkTests()
+  ownerSampleTests()
+  ownershipTests()
+  expiryTests()
 end,debug.traceback)
 fsCommand({'rm','-rf','--',tmp})
 assert(ok,err)
