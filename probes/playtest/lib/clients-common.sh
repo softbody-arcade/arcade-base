@@ -24,6 +24,24 @@ protected_root() {
   printf '%s/.local/share/BeamNG/BeamNG.drive\n' "$home"
 }
 
+own_user() {
+  local production
+  production=$(protected_root) || exit 1
+  printf '%s\n' "${ARCADE_OWN_USER:-$production/current}"
+}
+
+own_launcher_log() {
+  local home
+  home=$(account_home) || exit 1
+  printf '%s/.local/share/BeamMP-Launcher/Launcher.log\n' "$home"
+}
+
+if [[ ${ARCADE_TEST_MODE:-} == 1 ]] && declare -F arcade_signal >/dev/null; then
+  :
+else
+  arcade_signal() { kill -s "$1" -- "$2" 2>/dev/null || true; }
+fi
+
 declare -a protected_dirs=()
 declare -A protected_ids=()
 protection_loaded=false

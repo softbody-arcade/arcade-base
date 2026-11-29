@@ -5,7 +5,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$here/lib/clients-common.sh"
 
 usage() {
-  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all'
+  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all | own-check | own-start --launch <id> | own-stop'
 }
 
 slot_ports() {
@@ -114,6 +114,10 @@ unit_arg() { printf '%s' "${1//\$/\$\$}"; }
 poll_interval=0.5
 launcher_wait=90
 game_wait=60
+own_term_wait=20
+own_port_wait=10
+own_steam_wait=60
+own_join_wait=90
 
 load_timing() {
   local value
@@ -124,6 +128,11 @@ load_timing() {
   for value in "$poll_interval" "$launcher_wait" "$game_wait"; do
     [[ $value =~ ^[0-9]+(\.[0-9]+)?$ ]] || refuse "$value" 'invalid wait setting'
   done
+  if [[ -n ${ARCADE_OWN_TIMEOUT:-} ]]; then
+    [[ $ARCADE_OWN_TIMEOUT =~ ^[0-9]+(\.[0-9]+)?$ ]] || refuse "$ARCADE_OWN_TIMEOUT" 'invalid wait setting'
+    own_term_wait=$ARCADE_OWN_TIMEOUT own_port_wait=$ARCADE_OWN_TIMEOUT
+    own_steam_wait=$ARCADE_OWN_TIMEOUT own_join_wait=$ARCADE_OWN_TIMEOUT
+  fi
 }
 
 now_ms() {
@@ -296,6 +305,185 @@ stop_all() {
   (( failed == 0 )) || exit 1
 }
 
+own_check() {
+  local own file input check
+  own=$(own_user) || exit 1
+  own=${own%/}
+  [[ -d $own ]] || refuse "$own" 'missing own game folder'
+  [[ -d $own/settings ]] || refuse "$own/settings" 'missing own settings folder'
+  file=$own/settings/settings.json
+  input='{}'
+  if [[ -f $file ]]; then input=$(cat -- "$file") || refuse "$file" 'cannot read settings.json'; fi
+  jq -es 'length == 1 and (.[0] | type) == "object"' <<< "$input" >/dev/null 2>&1 || refuse "$file" 'invalid settings.json'
+  jq -e '(has("launcherPort") | not) or .launcherPort == 4444' <<< "$input" >/dev/null 2>&1 ||
+    refuse "$file" 'launcherPort must be absent or 4444'
+  jq -e '(has("launcherIp") | not) or .launcherIp == "127.0.0.1"' <<< "$input" >/dev/null 2>&1 ||
+    refuse "$file" 'launcherIp must be absent or 127.0.0.1'
+  jq -e '.enableMcp == true' <<< "$input" >/dev/null 2>&1 || refuse "$file" 'enableMcp must be true'
+}
+
+own_games() {
+  local table output line pid parent comm cmd status=0
+  local -A cmds=()
+  table=$(process_table)
+  output=$(pgrep -u "$(id -u)" -af 'BeamNG.drive.x64') || status=$?
+  (( status <= 1 )) || refuse pgrep 'cannot list processes'
+  while IFS= read -r line; do
+    if [[ $line =~ ^([0-9]+)[[:space:]]+(.*)$ ]]; then cmds[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}; fi
+  done <<< "$output"
+  while read -r pid parent comm; do
+    [[ $comm == BeamNG.drive.x6* ]] || continue
+    cmd=${cmds[$pid]-}
+    [[ -n $cmd && " $cmd " != *" -nosteam "* ]] || continue
+    printf '%s\t%s\t%s\n' "$pid" "$parent" "$cmd"
+  done <<< "$table"
+}
+
+own_pids() {
+  local games pid parent cmd
+  games=$(own_games) || exit 2
+  while IFS=$'\t' read -r pid parent cmd; do
+    [[ -z $pid ]] || printf '%s\n' "$pid"
+  done <<< "$games"
+}
+
+own_launched() {
+  local games pid parent cmd
+  games=$(own_games) || exit 2
+  while IFS=$'\t' read -r pid parent cmd; do
+    [[ -n $pid && " $cmd " == *" -arcadeLaunch $1 "* ]] || continue
+    printf '%s\t%s\n' "$pid" "$parent"
+    return 0
+  done <<< "$games"
+  return 1
+}
+
+parent_of() {
+  local want=$1 pid parent rest
+  while read -r pid parent rest; do
+    if [[ $pid == "$want" ]]; then printf '%s\n' "$parent"; return 0; fi
+  done <<< "$2"
+  return 1
+}
+
+own_stop() {
+  local pids pid signaled deadline listeners owners holder remaining current
+  pids=$(own_pids) || return 1
+  signaled=" ${pids//$'\n'/ } "
+  for pid in $pids; do arcade_signal TERM "$pid"; done
+  deadline=$(( $(now_ms) + $(wait_ms "$own_term_wait") ))
+  while :; do
+    remaining=
+    current=$(own_pids) || return 1
+    for pid in $current; do
+      [[ $signaled == *" $pid "* ]] && remaining+=" $pid"
+    done
+    [[ -n $remaining ]] || break
+    if (( $(now_ms) >= deadline )); then
+      for pid in $remaining; do arcade_signal KILL "$pid"; done
+      break
+    fi
+    sleep "$poll_interval"
+  done
+  deadline=$(( $(now_ms) + $(wait_ms "$own_port_wait") ))
+  while :; do
+    listeners=$(ss -ltnpH) || { printf 'ss: cannot list listeners\n' >&2; return 1; }
+    owners=$(listener_owners 4444 "$listeners")
+    [[ -n $owners ]] || return 0
+    if (( $(now_ms) >= deadline )); then
+      IFS=$'\t' read -r pid holder <<< "${owners%%$'\n'*}"
+      printf 'port 4444: still held by %s (pid %s) after the game stopped\n' "$holder" "$pid" >&2
+      return 1
+    fi
+    sleep "$poll_interval"
+  done
+}
+
+own_paired() {
+  local game=$1 parent=$2 listeners owners table pid holder listener_parent conns line state local_address peer_address
+  local -a fields
+  local -a game_ends=()
+  own_reason='no listener on port 4444'
+  listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
+  owners=$(listener_owners 4444 "$listeners")
+  [[ -n $owners ]] || return 1
+  table=$(process_table)
+  conns=$(ss -tnpH) || refuse ss 'cannot list connections'
+  while IFS= read -r line; do
+    read -ra fields <<< "$line"
+    (( ${#fields[@]} >= 5 )) && [[ ${fields[0]} == ESTAB && ${fields[4]##*:} == 4444 && $line =~ pid=$game[,\)] ]] || continue
+    game_ends+=("${fields[3]} ${fields[4]}")
+  done <<< "$conns"
+  while IFS=$'\t' read -r pid holder; do
+    listener_parent=$(parent_of "$pid" "$table") || listener_parent=
+    if (( pid <= 0 )) || [[ $listener_parent != "$parent" ]]; then
+      own_reason="the listener on port 4444 ($holder, pid $pid) does not have the game's parent (${listener_parent:-unknown} instead of $parent)"
+      continue
+    fi
+    own_reason="the game (pid $game) has no established connection to the listener on port 4444 ($holder, pid $pid)"
+    while IFS= read -r line; do
+      read -ra fields <<< "$line"
+      (( ${#fields[@]} >= 5 )) && [[ ${fields[0]} == ESTAB && $line =~ pid=$pid[,\)] ]] || continue
+      for peer_address in "${game_ends[@]}"; do
+        read -r local_address peer_address <<< "$peer_address"
+        if [[ ${fields[3]} == "$peer_address" && ${fields[4]} == "$local_address" ]]; then
+          own_listener=$pid
+          return 0
+        fi
+      done
+    done <<< "$conns"
+  done <<< "$owners"
+  return 1
+}
+
+fail_own_start() {
+  own_stop || true
+  refuse "$1" "$2"
+}
+
+own_start() {
+  local log offset=0 deadline listeners owners port pid holder found game parent running status
+  load_timing
+  own_check
+  command -v steam >/dev/null || refuse steam 'command not found'
+  running=$(own_pids) || exit 1
+  if [[ -n $running ]]; then
+    printf 'Closing the running game to restart it for the playtest.\n' >&2
+    own_stop || exit 1
+  fi
+  listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
+  for port in 4444 4445; do
+    owners=$(listener_owners "$port" "$listeners")
+    [[ -z $owners ]] && continue
+    IFS=$'\t' read -r pid holder <<< "${owners%%$'\n'*}"
+    refuse "port $port" "already in use by $holder (pid $pid)"
+  done
+  log=$(own_launcher_log) || exit 1
+  if [[ -f $log ]]; then offset=$(stat -c %s -- "$log") || refuse "$log" 'cannot read the log size'; fi
+  steam -applaunch 284160 -arcadeLaunch "$launch" </dev/null >/dev/null 2>&1 &
+  disown
+  deadline=$(( $(now_ms) + $(wait_ms "$own_steam_wait") ))
+  while :; do
+    status=0
+    found=$(own_launched "$launch") || status=$?
+    (( status < 2 )) || exit 1
+    if (( status == 0 )); then IFS=$'\t' read -r game parent <<< "$found"; break; fi
+    if (( $(now_ms) >= deadline )); then
+      printf 'The game did not start through Steam within 60 seconds.\n' >&2
+      exit 1
+    fi
+    sleep "$poll_interval"
+  done
+  deadline=$(( $(now_ms) + $(wait_ms "$own_join_wait") ))
+  own_listener=
+  while :; do
+    if own_paired "$game" "$parent"; then break; fi
+    if (( $(now_ms) >= deadline )); then fail_own_start "$game" "$own_reason"; fi
+    sleep "$poll_interval"
+  done
+  printf 'game_pid=%s\nlauncher_pid=%s\nlauncher_log_offset=%s\n' "$game" "$own_listener" "$offset"
+}
+
 command=${1:-}
 case $command in
   ports)
@@ -307,6 +495,17 @@ case $command in
   check) (( $# == 2 )) || usage "$command" ;;
   prepare) (( $# == 3 || $# == 4 )) || usage "$command" ;;
   start|stop|stop-all) ;;
+  own-check|own-stop)
+    (( $# == 1 )) || usage "$command"
+    load_timing
+    if [[ $command == own-check ]]; then own_check; printf 'ok\n'; else own_stop || exit 1; fi
+    exit 0 ;;
+  own-start)
+    (( $# == 3 )) && [[ $2 == --launch ]] || usage "$command"
+    launch=$3
+    [[ $launch =~ ^[A-Za-z0-9_.-]+$ && $launch != . && $launch != .. ]] || refuse "$launch" 'invalid launch id'
+    own_start
+    exit 0 ;;
   *) usage "$command" ;;
 esac
 if [[ $command == stop-all ]]; then

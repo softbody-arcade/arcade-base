@@ -264,6 +264,10 @@ reset_world() {
   : > "$world/connections"
   : > "$world/processes"
   : > "$world/calls"
+  : > "$world/cmdlines"
+  : > "$world/signals"
+  rm -rf -- "$world/pair"
+  mkdir -p "$world/pair"
   echo 5000 > "$world/nextpid"
 }
 listen() {
@@ -515,4 +519,234 @@ reset_world
 refused '.service' start slot1 --slot 1 --launch L1 --unit-prefix arcade-t --bind-to arcade-conductor
 refused '.service' start slot1 --slot 1 --launch L1 --unit-prefix arcade-t --bind-to 'bad unit.service'
 no_calls
+
+cat > "$tmp/world-bin/pgrep" <<'STUB'
+#!/usr/bin/env bash
+[[ $1 == -u && $3 == -af ]] || { echo "unexpected pgrep $*" >&2; exit 2; }
+grep -E -- "$4" "$WORLD/cmdlines"
+STUB
+cat > "$tmp/world-bin/steam" <<'STUB'
+#!/usr/bin/env bash
+(IFS=$'\t'; printf 'steam\t%s\n' "$*") >> "$WORLD/calls"
+[[ $1 == -applaunch && $2 == 284160 && $3 == -arcadeLaunch && $# == 4 ]] || exit 2
+scenario=${STEAM_SCENARIO:-ok}
+[[ $scenario != none ]] || exit 0
+launcher_parent=6290
+[[ $scenario != other-parent ]] || launcher_parent=6999
+peer=50000
+[[ $scenario != bad-tuple ]] || peer=50001
+{
+  printf '6290 1 beammp-steam\n6999 1 other-wrapper\n6300 6290 BeamNG.drive.x6\n6301 %s BeamMP-Launcher\n' "$launcher_parent"
+} >> "$WORLD/processes"
+{
+  printf '6290 bash /fixture/bin/beammp-steam /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$4"
+  printf '6300 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$4"
+} >> "$WORLD/cmdlines"
+printf 'LISTEN 0      4096       127.0.0.1:4444       0.0.0.0:*    users:(("BeamMP-Launcher",pid=6301,fd=3))\n' >> "$WORLD/listeners"
+printf 'ESTAB 0      0        127.0.0.1:50000    127.0.0.1:4444 users:(("BeamNG.drive.x6",pid=6300,fd=40))\n' >> "$WORLD/connections"
+printf 'ESTAB 0      0        127.0.0.1:4444     127.0.0.1:%s users:(("BeamMP-Launcher",pid=6301,fd=9))\n' "$peer" >> "$WORLD/connections"
+echo 6301 > "$WORLD/pair/6300"
+STUB
+chmod +x "$tmp/world-bin/pgrep" "$tmp/world-bin/steam"
+world_die() {
+  local pid=$1 partner
+  sed -i "/^$pid /d" "$WORLD/processes" "$WORLD/cmdlines"
+  sed -i "/pid=$pid,/d" "$WORLD/listeners" "$WORLD/connections"
+  if [[ -f $WORLD/pair/$pid ]]; then
+    partner=$(<"$WORLD/pair/$pid")
+    rm -f -- "$WORLD/pair/$pid"
+    world_die "$partner"
+  fi
+}
+arcade_signal() {
+  printf '%s %s\n' "$1" "$2" >> "$WORLD/signals"
+  if [[ $1 == KILL || -z ${STUBBORN:-} ]]; then world_die "$2"; fi
+}
+export -f world_die arcade_signal
+own=$ARCADE_OWN_USER
+own_settings=$own/settings/settings.json
+own_fast=(ARCADE_OWN_TIMEOUT=1 ARCADE_CLIENTS_POLL=0.05)
+mkdir -p "$own/settings"
+write_own() { printf '%s\n' "$1" > "$own_settings"; }
+no_signals() { [[ ! -s $world/signals ]]; }
+own_game() {
+  process 6099 1 beammp-steam
+  process 6100 6099 BeamNG.drive.x6
+  process 6101 6099 BeamMP-Launcher
+  printf '6099 bash /fixture/bin/beammp-steam /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OLD\n' >> "$world/cmdlines"
+  printf '6100 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OLD\n' >> "$world/cmdlines"
+  listen 127.0.0.1 4444 BeamMP-Launcher 6101
+  echo 6101 > "$world/pair/6100"
+}
+extra_game() {
+  process 6200 1 BeamNG.drive.x6
+  printf '6200 /games2/BeamNG.drive/BinLinux/BeamNG.drive.x64 -nosteam -userpath /somewhere\n' >> "$world/cmdlines"
+}
+own_refused() {
+  local text=$1 command=$2 status=0 before after
+  before=$(cksum -- "$own_settings" 2>&1) || true
+  if [[ $command == own-start ]]; then
+    env "${own_fast[@]}" "$clients" own-start --launch L9 >"$tmp/output" 2>"$tmp/error" || status=$?
+  else
+    env "${own_fast[@]}" "$clients" own-check >"$tmp/output" 2>"$tmp/error" || status=$?
+  fi
+  after=$(cksum -- "$own_settings" 2>&1) || true
+  cmp "$tmp/expected" "$sentinel"
+  if [[ $status != 1 ]] || ! grep -Fq -- "$text" "$tmp/error"; then
+    printf 'expected own refusal for %s from %s (exit %s): ' "$text" "$command" "$status" >&2
+    cat "$tmp/error" >&2
+    exit 1
+  fi
+  [[ $before == "$after" ]] || fail "$command changed the own settings"
+  [[ ! -s $tmp/output ]] || fail "$command printed on a refusal: $(cat "$tmp/output")"
+  no_calls
+  no_signals
+}
+own_check_refusals() {
+  reset_world
+  own_game
+  extra_game
+  write_own '{"enableMcp":true,"launcherPort":4445}'
+  own_refused launcherPort "$1"
+  write_own '{"enableMcp":true,"launcherPort":"4444x"}'
+  own_refused launcherPort "$1"
+  write_own '{"enableMcp":true,"launcherIp":"localhost"}'
+  own_refused launcherIp "$1"
+  write_own '{"launcherPort":4444,"launcherIp":"127.0.0.1"}'
+  own_refused enableMcp "$1"
+  write_own '{"enableMcp":false}'
+  own_refused enableMcp "$1"
+  write_own '{"enableMcp":"true"}'
+  own_refused enableMcp "$1"
+  write_own 'broken json'
+  own_refused settings.json "$1"
+  write_own '[1]'
+  own_refused settings.json "$1"
+  rm -- "$own_settings"
+  own_refused enableMcp "$1"
+  rmdir "$own/settings"
+  own_refused "$own/settings" "$1"
+  local real=$ARCADE_OWN_USER
+  ARCADE_OWN_USER=$tmp/nowhere/current own_refused "$tmp/nowhere/current" "$1"
+  ARCADE_OWN_USER=$real
+  mkdir -p "$own/settings"
+}
+own_check_refusals own-check
+own_check_refusals own-start
+write_own '{"enableMcp":true}'
+[[ $("$clients" own-check) == ok ]]
+write_own '{"enableMcp":true,"launcherPort":4444,"launcherIp":"127.0.0.1","other":1}'
+[[ $("$clients" own-check) == ok ]]
+refused usage own-check extra
+refused usage own-stop extra
+refused usage own-start
+refused usage own-start --launch
+refused usage own-start --other L9
+refused usage own-start --launch L9 extra
+refused launch own-start --launch '../x'
+refused launch own-start --launch 'a b'
+no_calls
+
+reset_world
+write_own '{"enableMcp":true}'
+own_game
+extra_game
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6100' ]]
+[[ ! -s $tmp/output ]]
+lacks 6200 "$world/signals"
+has 6200 "$world/cmdlines"
+lacks 6101 "$world/listeners"
+reset_world
+own_game
+extra_game
+STUBBORN=1 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error"
+[[ $(cat "$world/signals") == $'TERM 6100\nKILL 6100' ]]
+lacks 6200 "$world/signals"
+reset_world
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error"
+no_signals
+reset_world
+extra_game
+listen 127.0.0.1 4444 BeamMP-Launcher 6400
+status=0
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop with a listener that stays'
+has 4444 "$tmp/error"
+has 6400 "$tmp/error"
+no_signals
+
+own_start() {
+  start_status=0
+  env "${own_fast[@]}" "$@" "$clients" own-start --launch L9 >"$tmp/output" 2>"$tmp/error" || start_status=$?
+}
+launcher_log=$ARCADE_PASSWD_HOME/.local/share/BeamMP-Launcher/Launcher.log
+mkdir -p "${launcher_log%/*}"
+head -c 123 /dev/zero > "$launcher_log"
+reset_world
+own_game
+extra_game
+own_start STEAM_SCENARIO=ok
+exit_is "$start_status" 0 'own-start with a running game'
+[[ $(cat "$tmp/output") == $'game_pid=6300\nlauncher_pid=6301\nlauncher_log_offset=123' ]]
+has 'Closing the running game to restart it for the playtest.' "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6100' ]]
+grep -Fxq $'steam\t-applaunch\t284160\t-arcadeLaunch\tL9' "$world/calls"
+[[ $(grep -c '^steam' "$world/calls") == 1 ]]
+has 6200 "$world/cmdlines"
+cmp "$tmp/expected" "$sentinel"
+reset_world
+rm -- "$launcher_log"
+own_start STEAM_SCENARIO=ok
+exit_is "$start_status" 0 'own-start without a launcher log'
+[[ $(cat "$tmp/output") == $'game_pid=6300\nlauncher_pid=6301\nlauncher_log_offset=0' ]]
+lacks Closing "$tmp/error"
+no_signals
+head -c 7 /dev/zero > "$launcher_log"
+
+for port in 4445 4444; do
+  reset_world
+  listen 127.0.0.1 "$port" stale-holder 7001
+  own_start STEAM_SCENARIO=ok
+  exit_is "$start_status" 1 "listener on $port before start"
+  has "$port" "$tmp/error"
+  has stale-holder "$tmp/error"
+  has 7001 "$tmp/error"
+  lacks steam "$world/calls"
+  no_signals
+  [[ ! -s $tmp/output ]]
+done
+reset_world
+own_game
+listen 127.0.0.1 4445 second-holder 7002
+own_start STEAM_SCENARIO=ok
+exit_is "$start_status" 1 'own-start with a running game and a held second port'
+has 4445 "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6100' ]]
+lacks steam "$world/calls"
+
+reset_world
+own_start STEAM_SCENARIO=none
+exit_is "$start_status" 1 'steam starting nothing'
+grep -Fxq 'The game did not start through Steam within 60 seconds.' "$tmp/error"
+grep -Fxq $'steam\t-applaunch\t284160\t-arcadeLaunch\tL9' "$world/calls"
+[[ ! -s $tmp/output ]]
+no_signals
+
+reset_world
+own_start STEAM_SCENARIO=other-parent
+exit_is "$start_status" 1 'launcher with another parent'
+has 4444 "$tmp/error"
+has 6301 "$tmp/error"
+has 6999 "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
+[[ ! -s $tmp/output ]]
+
+reset_world
+own_start STEAM_SCENARIO=bad-tuple
+exit_is "$start_status" 1 'connection tuple that does not match'
+has connection "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
+[[ ! -s $tmp/output ]]
+cmp "$tmp/expected" "$sentinel"
 echo 'client manager tests passed'
