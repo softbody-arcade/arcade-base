@@ -3,7 +3,7 @@ local json = require('json')
 local sys = require('sys')
 local M = {}
 
-local kinds = {unit = true, file = true, client = true, run = true}
+local kinds = {unit = true, file = true, client = true, run = true, created = true}
 
 local function checkRun(run)
   assert(type(run) == 'string' and run ~= '' and run ~= '.' and run ~= '..'

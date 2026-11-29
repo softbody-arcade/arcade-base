@@ -200,6 +200,27 @@ local function readLaunchFiles(deps, run, invocation, launch, directory, suite)
   return records, meta, outcome and outcome.outcome
 end
 
+local function removeCreated(sys, path)
+  local directory, name = path:match('^(/.*)/([^/]+)$')
+  if not directory or (name ~= 'join.json' and name ~= 'mailbox.json') then return nil, 'refused', 'unexpected path ' .. path end
+  local ok, real = sys.run({'realpath', '-e', '--', directory})
+  if not ok then return true end
+  if (real:match('^([^\n]*)')) ~= directory then return nil, 'refused', directory .. ' goes through a symbolic link' end
+  local plain, found = sys.run({'find', path, '-maxdepth', '0', '-type', 'f', '-links', '1', '-print'})
+  if plain and found ~= '' then
+    local removed, err = os.remove(path)
+    if removed then return true end
+    return nil, 'failed', tostring(err)
+  end
+  local any, present = sys.run({'find', path, '-maxdepth', '0', '-print'})
+  if any and present == '' then return true end
+  return nil, 'refused', path .. ' is not a plain single-link file'
+end
+
+local function unitAbsent(ok, text, code)
+  return not ok and (code == 5 or tostring(text):find('not loaded', 1, true) ~= nil)
+end
+
 local function recoverOne(deps, run, out)
   local st = deps.state.open(deps.stateDir, run)
   if not st or st:isFinished() then return false end
@@ -211,7 +232,7 @@ local function recoverOne(deps, run, out)
       for k, v in pairs(value) do info[k] = v end
     elseif record.kind == 'unit' and type(value) == 'string' then
       units[#units + 1] = value
-    elseif record.kind == 'file' and type(value) == 'string' then
+    elseif record.kind == 'created' and type(value) == 'string' then
       paths[#paths + 1] = value
     elseif record.kind == 'client' and type(value) == 'table' and type(value.launch) == 'string' then
       local item = launches[value.launch]
@@ -223,13 +244,19 @@ local function recoverOne(deps, run, out)
       for k, v in pairs(value) do item[k] = v end
     end
   end
+  local problems = {}
   for i = #units, 1, -1 do
-    local ok, text = sys.run({'systemctl', '--user', 'stop', '--', units[i]}, 60)
-    if not ok then out('recovery: could not stop ' .. units[i] .. ': ' .. tail(tostring(text), 300)) end
+    local ok, text, code = sys.run({'systemctl', '--user', 'stop', '--', units[i]}, 60)
+    if not ok and not unitAbsent(ok, text, code) then
+      problems[#problems + 1] = 'could not stop ' .. units[i] .. ': ' .. tail(tostring(text), 300)
+    end
   end
   for _, path in ipairs(paths) do
-    local name = path:match('([^/]*)$')
-    if path:sub(1, 1) == '/' and (name == 'join.json' or name == 'mailbox.json') then os.remove(path) end
+    local removed, kind, why = removeCreated(sys, path)
+    if not removed then
+      out('recovery: left ' .. path .. ' in place: ' .. tostring(why))
+      if kind == 'failed' then problems[#problems + 1] = 'could not remove ' .. path .. ': ' .. tostring(why) end
+    end
   end
   if type(info.report) == 'string' and info.report:sub(1, 1) == '/' then
     local written, err = pcall(function()
@@ -248,14 +275,20 @@ local function recoverOne(deps, run, out)
               if ok and (#a > 0 or c) then records, meta, outcome = a, b, c; break end
             end
           end
-          rep:addLaunch(item.role, item.launch, records, item.outcome or outcome, meta, nil)
+          local final = item.outcome
+          if final == 'ended' and outcome then final = outcome end
+          rep:addLaunch(item.role, item.launch, records, final or outcome, meta, nil)
           roots[item.role] = item.root
         end
       end
       for role, root in pairs(roots) do pcall(rep.collectShots, rep, root, run, role) end
       rep:write()
     end)
-    if not written then out('recovery: could not write the report: ' .. tostring(err)) end
+    if not written then problems[#problems + 1] = 'could not write the interrupted report: ' .. tostring(err) end
+  end
+  if #problems > 0 then
+    for _, problem in ipairs(problems) do out('recovery of ' .. run .. ': ' .. problem) end
+    return nil, table.concat(problems, '; ')
   end
   st:finish()
   out('recovered interrupted run ' .. run)
@@ -270,16 +303,17 @@ local function recover(runName, deps, out)
     out('Another playtest run holds the lock; it recovers interrupted runs when it starts.')
     return 0
   end
-  local ok, err = pcall(recoverOne, deps, runName, out)
+  local ok, done, why = pcall(recoverOne, deps, runName, out)
   M.unlock(handle)
-  if not ok then out('recovery failed: ' .. tostring(err)); return 1 end
+  if not ok then out('recovery failed: ' .. tostring(done)); return 1 end
+  if done == nil then out('recovery incomplete: ' .. tostring(why)); return 1 end
   return 0
 end
 
 local function newContext(a, deps, journal, out)
   local reportDir = a.mode == 'suite' and a.report or a.checkout .. '/.playtest/' .. a.run
   return {a = a, deps = deps, sys = deps.sys, journal = journal, out = out, mode = a.mode, suite = a.suite,
-    invocation = a.mode == 'suite' and a.run or nil, reportDir = reportDir, launches = {}, order = {},
+    invocation = a.mode == 'suite' and a.run or nil, reportDir = reportDir, launches = {}, order = {}, created = {}, problems = {},
     jobSeen = setmetatable({}, {__mode = 'k'}), jobKilled = setmetatable({}, {__mode = 'k'}),
     pendingSeen = setmetatable({}, {__mode = 'k'}), clientsBin = deps.base .. '/probes/playtest/clients',
     installer = deps.base .. '/probes/playtest/install.sh', startMono = deps.sys.mono(), nextProbe = 0}
@@ -296,6 +330,27 @@ local function finishEarly(ctx, reason)
   return 1
 end
 
+local function addProblem(ctx, text)
+  ctx.problems[#ctx.problems + 1] = text
+  if ctx.rep then ctx.rep:addProblem(text) end
+  ctx.out(text)
+end
+
+local function recordCreated(ctx)
+  for _, role in ipairs(ctx.roles) do
+    local c = ctx.ctl.clients[role.role]
+    if c and c.launch and c.prepared == true then
+      for _, name in ipairs({'join.json', 'mailbox.json'}) do
+        local path = c.protocol .. '/' .. name
+        if not ctx.created[path] then
+          ctx.journal:record('created', path)
+          ctx.created[path] = true
+        end
+      end
+    end
+  end
+end
+
 local function printLine(ctx, role, launch, record)
   if record.kind == 'summary' then return end
   local text = tostring(record.kind):upper() .. ' ' .. tostring(record.name or '')
@@ -305,6 +360,7 @@ end
 
 local function observe(ctx)
   local ctl = ctx.ctl
+  recordCreated(ctx)
   for _, role in ipairs(ctx.roles) do
     local c = ctl.clients[role.role]
     if c and c.launch then
@@ -373,19 +429,16 @@ local function guard(ctx, mono)
 end
 
 local function updateDeadline(ctx, mono)
-  local sum, key = 0, {}
+  if ctx.budgetSet then return end
+  local sum = 0
   for _, role in ipairs(ctx.roles) do
     local c = ctx.ctl.clients[role.role]
     local item = c and c.launch and ctx.launches[c.launch]
     if not (item and item.meta) then return end
     sum = sum + (tonumber(item.meta.timeoutSum) or 0)
-    key[#key + 1] = item.launch
   end
-  local joined = table.concat(key, ',')
-  if joined ~= ctx.metaKey then
-    ctx.metaKey = joined
-    ctx.deadline = math.max(ctx.deadline, mono + sum + TAIL_SECONDS)
-  end
+  ctx.budgetSet = true
+  ctx.deadline = mono + sum + TAIL_SECONDS
 end
 
 local function recordFrames(ctx)
@@ -416,7 +469,7 @@ local function finished(ctx, mono)
   local ctl = ctx.ctl
   if ctx.mode == 'game' then
     local c = ctl.clients[ctx.roles[1].role]
-    if not (c and c.launch and ctl:joined(ctx.roles[1].role)) then return false end
+    if not (c and c.launch and c.verified == true and ctl:joined(ctx.roles[1].role)) then return false end
     if mono >= ctx.nextProbe then
       ctx.nextProbe = mono + 2
       ctx.matched = probeIdentity(ctx, c.launch)
@@ -543,31 +596,50 @@ local function buildReport(ctx)
   end
 end
 
-local function cleanup(ctx, failure)
+local function writeHandoff(ctx)
+  local c = ctx.ctl.clients[ctx.ownRole.role]
+  local box = {run = ctx.a.run, launch = c.launch, heartbeat = ctx.sys.now(), go = json.null, joinNow = false,
+    startNow = false, leaveNow = false, over = false, handoff = true, signals = {}, store = {}, requests = {}}
+  ctx.deps.files.writeAtomic(c.protocol .. '/mailbox.json', json.encode(box))
+end
+
+local function cleanup(ctx, failure, handoff)
   local ctl, sys = ctx.ctl, ctx.sys
-  ctl.over = true
-  safeTick(ctx)
-  if ctx.suite and not ctx.tickBroken then
-    settle(ctx, 30, function() return not allOutcomes(ctx) end)
+  if handoff then
+    local ok, err = pcall(writeHandoff, ctx)
+    if not ok then
+      failure = failure or ('cannot hand over to MCP: ' .. tostring(err))
+      handoff = false
+    end
   end
-  local own = ctx.ownRole and ctl.clients[ctx.ownRole.role]
-  if own and not ctx.tickBroken then
-    settle(ctx, 30, function()
-      local s = own.status
-      return (own.leaveNow == true and s ~= nil and s.session == true) or (s ~= nil and s.phase == 'joining')
-    end)
+  if not handoff then
+    ctl.over = true
+    safeTick(ctx)
+    if ctx.suite and not ctx.tickBroken then
+      settle(ctx, 30, function() return not allOutcomes(ctx) end)
+    end
+    local own = ctx.ownRole and ctl.clients[ctx.ownRole.role]
+    if own and not ctx.tickBroken then
+      settle(ctx, 30, function()
+        local s = own.status
+        return (own.leaveNow == true and s ~= nil and s.session == true) or (s ~= nil and s.phase == 'joining')
+      end)
+    end
+    if not ctx.tickBroken then settle(ctx, 120, function() return anyJob(ctx) end) end
   end
-  if not ctx.tickBroken then settle(ctx, 120, function() return anyJob(ctx) end) end
   for _, role in ipairs(ctx.roles) do
     if role.kind == 'extra' then
       local ok, text = sys.run({ctx.clientsBin, 'stop', role.name, '--unit-prefix', 'arcade-playtest-' .. ctx.a.run}, 120)
-      if not ok then ctx.out('could not stop ' .. role.name .. ': ' .. tail(tostring(text), 300)) end
+      if not ok then
+        ctx.incomplete = true
+        addProblem(ctx, 'could not stop ' .. role.name .. ': ' .. tail(tostring(text), 300))
+      end
     end
   end
-  local ok, err = pcall(function()
+  if ctx.tickError then addProblem(ctx, ctx.tickError) end
+  local built, err = pcall(function()
     pcall(observe, ctx)
-    local reason = failure
-    local ended = reason and reason:match('^(%S+): game process ended$')
+    local ended = failure and failure:match('^(%S+): game process ended$')
     if ended and ctx.suite then
       local c = ctl.clients[ended]
       local item = c and c.launch and ctx.launches[c.launch]
@@ -576,22 +648,63 @@ local function cleanup(ctx, failure)
     if failure then ctx.rep:setFailure(failure) end
     buildReport(ctx)
   end)
-  if not ok then ctx.out('could not build the report: ' .. tostring(err)) end
-  for _, role in ipairs(ctx.roles) do
-    local c = ctl.clients[role.role]
-    if c and c.launch then
-      os.remove(c.protocol .. '/join.json')
-      os.remove(c.protocol .. '/mailbox.json')
+  if not built then addProblem(ctx, 'could not build the report: ' .. tostring(err)) end
+  local paths = {}
+  for path in pairs(ctx.created) do paths[#paths + 1] = path end
+  table.sort(paths)
+  for _, path in ipairs(paths) do
+    if not (handoff and path:match('/mailbox%.json$')) then
+      local removed, kind, why = removeCreated(sys, path)
+      if not removed then
+        if kind == 'failed' then ctx.incomplete = true end
+        addProblem(ctx, 'could not remove ' .. path .. ': ' .. tostring(why))
+      end
     end
   end
   return failure
 end
 
+local function sysFor(ctx)
+  local base = ctx.sys
+  local wrapper = setmetatable({}, {__index = base})
+  function wrapper.run(argv, limit)
+    local alive, text, code = base.run(argv, limit)
+    if not alive and argv[1] == 'kill' and argv[2] == '-0' and argv[3] == '--' and ctx.suite and ctx.ctl then
+      local pid = tonumber(argv[4])
+      for _, role in ipairs(ctx.roles) do
+        local c = ctx.ctl.clients[role.role]
+        if c and c.gamePid == pid and c.launch then
+          local outcome = readJsonObject(c.protocol .. '/outcome.json')
+          if outcome and outcome.run == ctx.a.run and outcome.launch == c.launch
+            and outcome.invocation == ctx.invocation and outcome.outcome == 'completed' then
+            return true, text, code
+          end
+        end
+      end
+    end
+    return alive, text, code
+  end
+  return wrapper
+end
+
+local function startupExpired(ctx, step)
+  if ctx.sys.mono() >= ctx.deadline then
+    return finishEarly(ctx, 'startup deadline exceeded (' .. STARTUP_SECONDS .. ' s) before ' .. step)
+  end
+end
+
+local function limited(ctx, seconds)
+  return math.max(1, math.min(seconds, ctx.deadline - ctx.sys.mono()))
+end
+
 local function runLocked(a, deps, out)
   local sys = deps.sys
   for _, run in ipairs(deps.state.unfinished(deps.stateDir)) do
-    local ok, err = pcall(recoverOne, deps, run, out)
-    if not ok then out('recovery of ' .. run .. ' failed: ' .. tostring(err)) end
+    local ok, done, why = pcall(recoverOne, deps, run, out)
+    if not ok or done == nil then
+      out('Playtest run refused: recovering the interrupted run ' .. run .. ' failed: ' .. tostring(ok and why or done))
+      return 1
+    end
   end
   local journal = deps.state.new(deps.stateDir, a.run)
   local ctx = newContext(a, deps, journal, out)
@@ -604,11 +717,13 @@ local function runLocked(a, deps, out)
   if a.mode == 'suite' then
     local argv = {'env', 'PLAYTEST_KEEP=' .. a.keep, a.stage}
     for _, value in ipairs(a.stageArgs) do argv[#argv + 1] = value end
-    local ok, text, code = sys.run(argv, STAGE_SECONDS)
+    local ok, text, code = sys.run(argv, limited(ctx, STAGE_SECONDS))
     if not ok then
       return finishEarly(ctx, code == 'timeout' and 'stage timed out after ' .. STAGE_SECONDS .. ' s'
         or 'stage failed (' .. tostring(code) .. '): ' .. tail(tostring(text), 2000))
     end
+    local late = startupExpired(ctx, 'checking the snapshot')
+    if late then return late end
     if not exists(a.keep .. '/' .. a.suite .. '.lua') then
       return finishEarly(ctx, 'the staged snapshot has no ' .. a.suite .. '.lua in ' .. a.keep)
     end
@@ -631,11 +746,15 @@ local function runLocked(a, deps, out)
     return finishEarly(ctx, 'the test server unit ' .. a.serverUnit .. ' is not active, or the listener on port '
       .. a.serverPort .. ' is not that unit\'s')
   end
-  local ok, text = sys.run({ctx.clientsBin, 'own-check'}, 120)
+  local ok, text = sys.run({ctx.clientsBin, 'own-check'}, limited(ctx, 120))
   if not ok then return finishEarly(ctx, 'own client check failed: ' .. tail(tostring(text), 1000)) end
+  local late = startupExpired(ctx, 'the extra client checks')
+  if late then return late end
   for _, role in ipairs(ctx.roles) do
     if role.kind == 'extra' then
-      ok, text = sys.run({ctx.clientsBin, 'check', role.name}, 60)
+      ok, text = sys.run({ctx.clientsBin, 'create', role.name, tostring(role.slot)}, limited(ctx, 120))
+      if not ok then return finishEarly(ctx, role.name .. ' could not be created: ' .. tail(tostring(text), 1000)) end
+      ok, text = sys.run({ctx.clientsBin, 'check', role.name}, limited(ctx, 60))
       if not ok then return finishEarly(ctx, role.name .. ' check failed: ' .. tail(tostring(text), 1000)) end
     end
   end
@@ -644,11 +763,13 @@ local function runLocked(a, deps, out)
     local argv = {'bash', ctx.installer}
     if a.mode == 'suite' then argv[#argv + 1], argv[#argv + 2] = '--suites', a.keep end
     argv[#argv + 1] = root
-    ok, text = sys.run(argv, 120)
+    ok, text = sys.run(argv, limited(ctx, 120))
     if not ok then return finishEarly(ctx, 'install into ' .. root .. ' failed: ' .. tail(tostring(text), 1000)) end
   end
+  late = startupExpired(ctx, 'starting the clients')
+  if late then return late end
 
-  ctx.ctl = deps.clientctl.new{sys = sys, files = deps.files, ownership = deps.ownership, state = journal,
+  ctx.ctl = deps.clientctl.new{sys = sysFor(ctx), files = deps.files, ownership = deps.ownership, state = journal,
     dir = ctx.reportDir, run = a.run, invocation = ctx.invocation, suite = a.suite,
     serverPort = tonumber(a.serverPort), serverUnit = a.serverUnit, serverLog = a.serverLog,
     clientsBin = ctx.clientsBin, roles = ctx.roles, ownRoot = deps.ownRoot, clientsHome = deps.clientsHome,
@@ -659,12 +780,13 @@ local function runLocked(a, deps, out)
     if not started then failure = 'cannot start ' .. role.role .. ': ' .. tostring(startOk); break end
     if startOk == false then failure = reason or ctx.ctl.failed or ('cannot start ' .. role.role); break end
   end
+  local succeeded = false
   if not failure then
     local done, reason = loop(ctx)
-    if not done then failure = reason end
+    if done then succeeded = true else failure = reason end
   end
   if failure then ctx.out('Playtest run failed: ' .. failure) end
-  failure = cleanup(ctx, failure) or ctx.tickError and ctx.tickError
+  failure = cleanup(ctx, failure, succeeded and a.mode == 'game')
 
   if a.mode == 'game' then
     local c = ctx.ctl.clients[ctx.ownRole.role]
@@ -675,8 +797,14 @@ local function runLocked(a, deps, out)
   end
   if ctx.fps then ctx.rep:fps(ctx.fps) end
   local written, err = pcall(ctx.rep.write, ctx.rep)
-  if not written then ctx.out('could not write the report: ' .. tostring(err)) end
-  pcall(journal.finish, journal)
+  if not written then
+    ctx.incomplete = true
+    addProblem(ctx, 'could not write the report: ' .. tostring(err))
+  end
+  if not ctx.incomplete then
+    local finished, why = pcall(journal.finish, journal)
+    if not finished then addProblem(ctx, 'could not finish the journal: ' .. tostring(why)) end
+  end
   local code, problems = ctx.rep:exitCode()
   ctx.out('Report: ' .. ctx.reportDir .. '/report.txt')
   if code == 0 then

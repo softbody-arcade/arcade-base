@@ -30,7 +30,11 @@ function M.copyLog(src, dst, offset, marker)
       if at and line:sub(at + #marker):match('^%s*$') then found = position; break end
       position = newline + 1
     end
-    if found then start = found end
+    if found then
+      start = found
+    else
+      text, start = 'log unavailable: launch marker not found\n', 1
+    end
   end
   files.writeAtomic(dst, text:sub(start))
   return true
@@ -57,6 +61,10 @@ end
 function Report:setCommit(commit) self.commit = commit end
 function Report:fps(value) self.frames = value end
 function Report:setFailure(reason) self.failure = self.failure or reason end
+function Report:addProblem(text)
+  self.extraProblems = self.extraProblems or {}
+  self.extraProblems[#self.extraProblems + 1] = text
+end
 function Report:setInterrupted() self.interrupted = true end
 function Report:setGame(value) self.game = value end
 
@@ -100,6 +108,7 @@ function Report:verdict()
   local problems = {}
   if self.interrupted then problems[#problems + 1] = 'the run was interrupted' end
   if self.failure then problems[#problems + 1] = self.failure end
+  for _, text in ipairs(self.extraProblems or {}) do problems[#problems + 1] = text end
   if self.game or self.mode == 'game' then
     local game = self.game or {}
     if not game.joined then

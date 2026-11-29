@@ -3,11 +3,13 @@ local mailbox = require('arcadePlaytest/mailbox')
 local multi = require('arcadePlaytest/multi')
 local M = {}
 local joinPath = 'settings/arcade-playtest/join.json'
+local mailboxPath = 'settings/arcade-playtest/mailbox.json'
 local status = {phase='idle', attempt=1, player='', session=false, part='none', ready=false}
 local req, box, null
 local initialized, dirty, ended = false, false, false
 local phaseAt, nextRetry, lastFps, frameCount, frameTime
 local triedLogin, joinRequested = false, false
+local handoff, handoffPoll = false, nil
 
 local function now()
   if type(socket) == 'table' and type(socket.gettime) == 'function' then return socket.gettime() end
@@ -39,7 +41,8 @@ local function phase(name, detail)
 end
 
 function M.pumpAllowed()
-  return box ~= nil and not ended and (status.phase == 'joining' or status.phase == 'joined') and box:leaseOk() and not box:over()
+  return box ~= nil and not ended and (status.phase == 'joining' or status.phase == 'joined')
+    and (handoff or box:leaseOk()) and not box:over()
 end
 
 function M.identity()
@@ -152,13 +155,46 @@ local function updatePart()
   if status.part == 'running' then progress() end
 end
 
+local function handoffOffered()
+  local raw = readFile(mailboxPath)
+  if not raw or raw == '' then return false end
+  local ok, value = pcall(jsonDecode, raw)
+  return ok and type(value) == 'table' and value.run == req.run and value.launch == req.launch
+    and value.handoff == true and value.over ~= true
+end
+
+local function endHandoff(reason)
+  if not handoff then return end
+  handoff = false
+  pump('disarm')
+  log('I', 'arcade-kit', 'handoff ended: ' .. reason)
+end
+
+local function updateHandoff(t)
+  if ended or status.phase ~= 'joined' then return end
+  if handoffPoll and t - handoffPoll < 0.5 then return end
+  handoffPoll = t
+  local offered = handoffOffered()
+  if offered and not handoff then
+    stopPart('handoff')
+    handoff = true
+    log('I', 'arcade-kit', 'handoff')
+  elseif handoff and not offered then
+    endHandoff('mailbox changed')
+  elseif handoff and req.once then
+    local join = readFile(joinPath)
+    if join and join ~= '' then endHandoff('new join request') end
+  end
+end
+
 local function update(dt)
   local t, net = now(), MPCoreNetwork
   box:poll()
   if box:over() and not ended then pump('disarm'); stopPart('over'); ended = true end
   if not ended then prepare(t, net) end
   if status.phase ~= 'joining' and status.phase ~= 'joined' and status.phase ~= 'left' then return end
-  if not ended and not box:leaseOk() then
+  updateHandoff(t)
+  if not ended and not handoff and not box:leaseOk() then
     stopPart('lease')
     phase('lost', 'conductor lost')
     return
@@ -169,6 +205,7 @@ local function update(dt)
     phase('left')
   end
   observe(net)
+  if handoff and (status.session ~= true or status.server == null) then endHandoff('session ended') end
   if not ended then updatePart() end
   if status.phase == 'joined' and dt and dt > 0 then
     frameCount, frameTime = frameCount + 1, frameTime + dt

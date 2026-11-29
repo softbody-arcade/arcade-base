@@ -49,6 +49,7 @@ if arg[1] == '--recover' or mode == 'hold' then
   for _, name in ipairs({'join.json', 'mailbox.json'}) do
     files.writeAtomic(protocol .. '/' .. name, '{}')
     journal:record('file', protocol .. '/' .. name)
+    journal:record('created', protocol .. '/' .. name)
   end
   local line = require('json').encode({run = run, launch = run .. '-guest-1', invocation = run, at = 1800000000,
     kind = 'pass', name = 'before the kill'})
@@ -240,9 +241,13 @@ mapfile -d '' -t got < "$SYSTEMD_RUN_ARGS"
 for word in "${got[@]}"; do
   if [[ $word == --setenv=SHA=* ]]; then fail 'SHA was set without a --sha'; fi
 done
-if (ARCADE_BASE=$base bash "$base/probes/playtest/lib/service-run" 'bad run' "$co" -- "$production_luajit" /abs/main.lua) 2> /dev/null; then
-  fail 'the adapter accepted an invalid run name'
-fi
+for bad_run in 'bad run' 'bad/run' '' 'a;b'; do
+  rm -f "$SYSTEMD_RUN_ARGS"
+  if (ARCADE_BASE=$base PATH=$tmp/sysbin:$PATH bash "$base/probes/playtest/lib/service-run" "$bad_run" "$co" -- "$production_luajit" /abs/main.lua) 2> /dev/null; then
+    fail "the adapter accepted the run name '$bad_run'"
+  fi
+  if [[ -e $SYSTEMD_RUN_ARGS ]]; then fail "systemd-run was reached for the run name '$bad_run'"; fi
+done
 
 state=$tmp/state
 home=$tmp/home
