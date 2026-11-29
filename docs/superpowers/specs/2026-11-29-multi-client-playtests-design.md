@@ -78,8 +78,9 @@ A run has one **own** client (the maintainer's game, signed in to their BeamMP a
 
 **The own client** is the maintainer's normal game:
 
-- Started with `steam -applaunch 284160`, so Steam's launch options apply: on the maintainer's machine these run `~/.local/bin/beammp-steam`, which starts the launcher next to the game and stops it when the game quits. The client manager checks that a launcher answers on port 4444 after the start, and stops with a clear message if none does.
-- Joined through a **join request** (see **Joining**) that the join kit uses once and deletes. Without a valid request, the kit does nothing, so a normal start from Steam is a normal game.
+- Started with `steam -applaunch 284160 -arcadeLaunch <launch ID>`, so Steam's launch options apply: on the maintainer's machine these run `~/.local/bin/beammp-steam`, which starts the launcher next to the game and stops it when the game quits. The extra argument reaches the game and ties the start to its join request (see **Joining**).
+- Before the start, the client manager reads, without changing them, the own user folder's `launcherPort` (must be unset or 4444) and `launcherIp` (unset or `127.0.0.1`), and stops with a clear message otherwise. After the start it checks that the launcher answering on 4444 belongs to the game it just started (a child of the same Steam launch), and that the game's command line has no `-mcpremote`; if either check fails, it closes the game again and stops.
+- Joined through a **join request** (see **Joining**) that the join kit uses once and deletes. Without a valid request and the matching `-arcadeLaunch` argument, the kit does nothing, so a normal start from Steam is a normal game.
 - Stopped by ending the game process. The `beammp-steam` wrapper takes its launcher down with it.
 - **An already-running game** is closed and started again through Steam by `make game` and `make playtest`, whatever it was doing. The maintainer chose this over reusing it or asking first, so back-to-back runs need no hands. The command says so before it closes the game. `make game-stop` ends the game whether or not the tool started it.
 
@@ -90,14 +91,16 @@ Before any write into an extra client's folder, before installing into it, and b
 - the extra client's folder, and each path the launcher or installer writes (`mods`, `mods/multiplayer`, `settings`, `lua`, `scripts`, `screenshots`), contains no symbolic link and resolves outside the maintainer's user folder `~/.local/share/BeamNG/BeamNG.drive/`;
 - the maintainer's user folder doesn't resolve inside the extra client's folder either.
 
+Resolved paths can hide a bind mount, so the manager also compares device and inode numbers: no writable destination of an extra client may be the same directory as, or sit on a mount of, any directory in the maintainer's folder, and no mount point may exist anywhere under the extra client's folder before the manager's own bind mount.
+
 Any failure stops the start with the offending path. Inside the namespace, the manager checks that the bind mount took effect before running the launcher: the hardcoded path must show the extra client's folder, identified by a marker file the manager wrote there.
 
 ### Joining
 
 The join kit is a startup script (`scripts/arcadePlaytest/modScript.lua`, which the game loads from any user folder) plus a small extension, both installed by `install.sh`. At game start it:
 
-1. **Reads the join request.** A file in the user folder with the run ID, the role, the server port, an expiry time, and the events to record. The client manager writes it; for the own client it expires five minutes after it was written, for an extra client when its run ends. No request, an expired request, or a malformed one: the kit stops here and does nothing else, not even loading the pump.
-2. **Checks the setup, failing closed:** the game was not started with `-mcpremote` (which would expose MCP on all interfaces); `launcherIp` is unset or exactly `127.0.0.1`; the request names `127.0.0.1`. Hostnames are not accepted.
+1. **Reads the join request.** A file in the user folder with the run ID, the role, a launch ID, the launcher port, the server port, an expiry time, and the events to record. The client manager writes a new one, with a new launch ID, right before each start of a game. The game must have been started with `-arcadeLaunch <launch ID>` naming the same launch ID; a normal start from Steam has no such argument. The own client's request also expires two minutes after it was written, and the client manager deletes it if the game hasn't used it by then. No request, an expired request, a malformed one, or a launch ID that doesn't match the game's argument: the kit stops here and does nothing else, not even loading the pump.
+2. **Checks the setup, failing closed:** the game was not started with `-mcpremote` (which would expose MCP on all interfaces); `launcherIp` is unset or exactly `127.0.0.1`; `launcherPort` equals the request's launcher port; the request names `127.0.0.1`. Hostnames are not accepted.
 3. **Loads the event recorder** (see **Recording**) and **the MCP pump** (today's `cnrMcpPump`, moved into the base under a base name). The pump keeps MCP answering only while the client is in a BeamMP session with the requested server, at exactly `127.0.0.1` and the requested port.
 4. **Waits for the launcher connection,** retrying `MPCoreNetwork.connectToLauncher()` every few seconds for up to two minutes: a freshly restarted launcher can't bind its port for about a minute, and the game itself gives up after about 20 seconds.
 5. **Logs in** when not logged in: an account client is logged in by its launcher's saved key; a guest calls `MPCoreNetwork.login()` with no arguments.
@@ -108,11 +111,11 @@ A role that starts the suite **not yet joined** still has its game running with 
 
 ### Identity
 
-Every MCP answer is checked before it is trusted. The join kit exposes the client's run ID, role, process start time and user folder. After each connect and each restart, the conductor asks for them and refuses a client whose answer doesn't match the run and role it expects. That covers an MCP port that fell back to a neighbouring port, an old game still running, and a client from an earlier run.
+Every MCP answer is checked before it is trusted. The join kit exposes the client's run ID, role, launch ID and user folder. After each connect and each restart, the conductor asks for them and refuses a client whose answer doesn't match the run, the role and the launch ID of the start it just made. A previous game of the same role has an older launch ID, so it can't pass for the new one. That covers an MCP port that fell back to a neighbouring port, an old game still running, and a client from an earlier run.
 
 ### Recording
 
-A watcher that lives in a client is lost when that client restarts, and a late joiner's first events arrive while it joins. So the join kit loads an **event recorder** at game start, before any join, recording the events the join request lists (with the game time and the BeamMP session they arrived in). The conductor reads and clears the record over MCP. After a restart the kit loads it again before joining, so the first events of a rejoin are never missed. Suite-specific watchers for frame timing (a flash, a catch, a reset) are loaded with `lua()` and report the same way, and a suite reloads them after a restart.
+A watcher that lives in a client is lost when that client restarts, and a late joiner's first events arrive while it joins. So the join kit loads an **event recorder** at game start, before any join, recording the events the join request lists (with the game time and the BeamMP session they arrived in). A suite declares those events per role, for example `joiner = {'extra', joined = false, record = {'cnr_spectate'}}`; the conductor writes them into each request it issues. An event a role didn't declare is only seen from the moment the suite calls `listen` for it. The conductor reads and clears the record over MCP. After a restart the kit loads it again before joining, so the first events of a rejoin are never missed. Suite-specific watchers for frame timing (a flash, a catch, a reset) are loaded with `lua()` and report the same way, and a suite reloads them after a restart.
 
 ### The conductor
 
@@ -120,12 +123,14 @@ The conductor is a LuaJIT program on the PC. It runs as a transient user service
 
 | Runner hook | In the game today | In the conductor |
 |---|---|---|
-| `line` | log and results file | report file on the PC, and the same line in the own client's log and results file |
+| `line` | log and results file | the report file on the PC, which is authoritative; the own client's results file is a mirror (below) |
 | `status` | `guihooks.trigger('ArcadePlaytestStatus', …)` | the same call in the own client over MCP, at most a few times a second |
 | `send` | `TriggerServerEvent` | `TriggerServerEvent` in the own client |
 | `listen` / `remove` | `AddEventHandler` | the own client's event recorder, read by polling |
 | `decode` | `jsonDecode` | a JSON decoder on the PC |
 | `toast` | `ui_message` | the same in the own client |
+
+**The mirror.** The conductor rewrites the own client's `settings/arcade-playtest/<suite>.txt` in full from the host report, and logs the new lines there, whenever lines were added and the own client answers. While the own client is away (during its rejoin) nothing is sent; when it is back the next rewrite catches it up. Nothing is lost or written twice, because the host report is the only source.
 
 The runner gets one small addition: an optional `env.context(ctx)` hook, called when a run starts, through which the conductor adds `ctx.client` and the role-aware checks. Everything else in `runner.lua` stays as it is, and the in-game runner simply doesn't provide the hook.
 
@@ -134,7 +139,7 @@ The conductor ticks about ten times a second and passes the real elapsed time as
 **Roles.** A suite declares its clients next to its steps, with their starting state:
 
 ```lua
-steps.clients = { you = 'own', runner = 'extra', cop = 'extra', joiner = {'extra', joined = false} }
+steps.clients = { runner = 'extra', cop = 'extra', you = {'own', joined = false, record = {'cnr_spectate'}} }
 ```
 
 `ctx.client(role)` returns a handle with:
@@ -149,21 +154,23 @@ steps.clients = { you = 'own', runner = 'extra', cop = 'extra', joiner = {'extra
 
 Helpers build steps from these, in the style of today's helpers: for example `h.rejoin('cop')` (one step that waits until the cop is back) and `h.look(name, role, question)` (a screenshot check). Today's `ctx.send`, `ctx.listen` and `ctx.check` keep working and mean the own client; their lines carry the role `you`.
 
-**Single-client suites.** A suite without `steps.clients` runs the way it does today: the conductor starts and joins the own client, starts the suite in the in-game runner with `arcadePlaytest.run`, waits for its summary, and copies the results into the run's report. Today's suites call game globals directly, so they keep running inside the game.
+**Single-client suites.** A suite without `steps.clients` runs the way it does today: the conductor starts and joins the own client and starts the suite in the in-game runner. Today's suites call game globals directly, so they keep running inside the game. For a conducted start, `arcadePlaytest.run` takes an invocation ID and a default question timeout (five minutes, applied to an ask without one). It answers whether the suite started, and writes the invocation ID into the results file's first line and into its summary. The conductor accepts only a summary with its own invocation ID, so a results file left from an earlier run can't pass as this one. The wait ends with a FAIL when the suite didn't start, when the game process is gone, or after an overall deadline from the suite's steps.
 
 **Questions.** An ask step works as today: its status shows in the Arcade Playtest app in the maintainer's game, with Pass, Fail and Skip. The in-game extension gets a **relay mode** for conducted runs: it doesn't run a suite itself, it shows the status the conductor sends, and it keeps the maintainer's answer until the conductor collects it and passes it to the runner. While the own client is rejoining, a pending question waits; its timeout still counts.
 
 ### Screenshots
 
-`shot(label)` calls MCP `screenshot` in that client. The game writes the file asynchronously under `screenshots/mcp/` in that client's user folder; this is the one write into the maintainer's folder beyond the installer's files and the join request. The conductor maps the returned path to the client's real folder (for an extra client, the folder behind its namespace), waits until the file exists and its size is stable, moves it into the run's folder under the role and label, and deletes the original. Two clients capturing at the same moment can't mix up their files, because each is read from its own folder.
+`shot(label)` takes a screenshot in that client the way MCP `screenshot` does, but through the join kit, which waits for the game's own save result for that capture. The game writes the file asynchronously under `screenshots/mcp/` in that client's user folder; this is the one write into the maintainer's folder beyond the installer's files and the join request. Once the kit reports the save as done, the conductor maps the path to the client's real folder (for an extra client, the folder behind its namespace), checks that the file is a complete image, moves it into the run's folder under the role and label, and deletes the original. A failed or missing save result fails the step. Two clients capturing at the same moment can't mix up their files, because each is read from its own folder.
 
 **Screenshot checks.** `h.look(name, role, question)` takes a screenshot and writes a `LOOK` line with the question and the screenshot, counting as neither a pass nor a fail. The conductor never decides a `LOOK` itself.
 
 ### Start and finish
 
-At the start the conductor checks that the local test server's service is active, that its configured port is the one in every join request, and that no other run is active. It then starts the clients the suite declares, each as a user service bound to the conductor's own service (`BindsTo=`), so **systemd stops every extra client when the conductor stops for any reason**, killed included. It waits until each client that starts joined has joined and identified itself, records the own client's frame rate, and runs the steps.
+**Ownership comes first.** `make playtest` and `make game` take a machine-wide lock (a lock file held for the whole run) before anything else, staging included, so a second command stops before it can touch the server or any client.
 
-At the end, on a fatal error and on Ctrl-C, it runs the suite's cleanup, stops the extra clients, removes any join request that wasn't used, and writes the summary. A join request left behind after a kill expires on its own. The maintainer's game stays running.
+At the start the conductor checks that the local test server's service is active and that its configured port is the one in every join request. It then starts the clients the suite declares, each as a user service bound to the conductor's own service (`BindsTo=`), so **systemd stops every extra client when the conductor stops for any reason**, killed included. It waits until each client that starts joined has joined and identified itself, records the own client's frame rate, and runs the steps.
+
+At the end, on a fatal error and on Ctrl-C, it runs the suite's cleanup, stops the extra clients, removes any join request that wasn't used, and writes the summary. A join request left behind after a kill is harmless: it expires within two minutes, and a normal Steam start never carries the `-arcadeLaunch` argument it would need. The maintainer's game stays running.
 
 **Exit status:** `make playtest` fails when any step failed. `LOOK` lines don't change the exit status; they are listed as waiting for review.
 
@@ -197,7 +204,7 @@ Converting these is later work (see **Non-goals**); the conductor provides every
 - `make playtest SUITE=<name>` runs `make start-test PLAYTEST=1` (with `ARCADE_BASE` and an optional `SHA`, as today), keeps the snapshot's suites for the run, and runs the conductor.
 - `make game` starts the maintainer's game with a join request and the pump; `make game-stop` ends it. This is #137.
 - `make clients-stop` stops any extra clients left running.
-- The first multi-client suite runs #110's gap checks with a real runner and a real cop. Its steps come from the gap suite `cnr_110_gaps` on the #110 branch, and the four gaps listed on #110 are its checks. The second suite is #83's late joiner: two clients play a round, a third (`joined = false`) joins during it, and it must spectate the running round; its recorder catches the first spectator event.
+- The first multi-client suite runs #110's gap checks with a real runner and a real cop. Its steps come from the gap suite `cnr_110_gaps` on the #110 branch, and the four gaps listed on #110 are its checks. The second suite is #83's late joiner: the two extra clients play a round, the maintainer's client (`joined = false`) joins during it, and it must spectate the running round; its recorder catches the first spectator event.
 
 ## Launcher facts (proven 2026-11-29)
 
@@ -216,7 +223,8 @@ BeamMP-Launcher 2.8.1, native Linux build, BeamNG.drive 0.40.6, BeamMP Server 3.
 ## Engine assumptions to check
 
 - **MCP in every client**: the pump keeps MCP answering in a BeamMP session on each extra client with its own `-mcpport`, and `run_lua` and `screenshot` work there. Only the own client's MCP was used so far.
-- **`steam -applaunch` while Steam is running** starts the game with its launch options and returns at once.
+- **`steam -applaunch` while Steam is running** starts the game with its launch options and returns at once, and the extra `-arcadeLaunch <id>` reaches the game's argument list (`args` in GE Lua) through the `beammp-steam` wrapper. If it doesn't, the fallback is the two-minute expiry alone, and the maintainer decides whether that window is acceptable.
+- **The game's screenshot save result** can be observed per capture from GE Lua (`screenshot.lua` already receives it).
 - **The relay-mode app** receives status from Lua sent by MCP the same way as from the in-game runner.
 - **Screenshots of a background window** are taken correctly while it is unfocused and limited to 20 fps.
 - **`BindsTo=` between two transient user services** stops the extra clients' game and launcher processes inside their namespaces when the conductor's service stops.
@@ -234,11 +242,11 @@ BeamMP-Launcher 2.8.1, native Linux build, BeamNG.drive 0.40.6, BeamMP Server 3.
 ## Automated acceptance
 
 - **Runner:** the existing runner tests still pass; new tests cover the `env.context` hook and the conductor's env (its `line`, `status`, `send`, `listen`, `decode` and `toast` against a fake MCP client), and the in-game env's relay mode.
-- **Join kit**, with stubbed `MPCoreNetwork` and settings: it does nothing without a request, with an expired or malformed one, or when started with `-mcpremote`; it refuses a `launcherIp` that isn't `127.0.0.1`, a request naming a hostname or another address, and a misleading name such as `127.example`; it logs in a guest before connecting; it deletes a one-time request after use; it keeps retrying the launcher connection for its full window.
-- **Client manager**, with a temporary home: ports for clients 1 to 3 don't overlap, MCP fallback ranges included; it writes settings only into the extra client's folder and removes `launcherIp`; it refuses an extra folder whose root, or a linked `mods/multiplayer` or other descendant, resolves into the maintainer's folder, and a sentinel file in a fake maintainer folder survives every refused start; a failed bind mount stops the start before the launcher runs.
-- **Conductor**, with a fake MCP client and a fake client manager: each lifecycle step calls the manager once, `leave` waits for "dropped", `join` and `rejoin` wait for "synced and identified", and each times out with a FAIL; a client answering with the wrong run or role is refused; a step without a timeout gets the default; a stalled call hits its deadline; `lua()` returns `false` as false and tables intact.
+- **Join kit**, with stubbed `MPCoreNetwork` and settings: it does nothing without a request, with an expired or malformed one, without the matching `-arcadeLaunch` argument, or when started with `-mcpremote`; it refuses a `launcherPort` that differs from the request; it refuses a `launcherIp` that isn't `127.0.0.1`, a request naming a hostname or another address, and a misleading name such as `127.example`; it logs in a guest before connecting; it deletes a one-time request after use; it keeps retrying the launcher connection for its full window.
+- **Client manager**, with a temporary home: ports for clients 1 to 3 don't overlap, MCP fallback ranges included; it writes settings only into the extra client's folder and removes `launcherIp`; it refuses an extra folder whose root, or a linked `mods/multiplayer` or other descendant, resolves into the maintainer's folder, or a bind mount of a maintainer directory placed under the extra folder; a sentinel file in a fake maintainer folder survives every refused start; a failed bind mount stops the start before the launcher runs; a second `make playtest` or `make game` stops at the lock before staging.
+- **Conductor**, with a fake MCP client and a fake client manager: each lifecycle step calls the manager once, `leave` waits for "dropped", `join` and `rejoin` wait for "synced and identified", and each times out with a FAIL; a client answering with the wrong run, role or launch ID is refused, including the previous game of the same role; an event a role declared and that arrives before the conductor's first poll is delivered; a single-client suite that fails to load, with a PASS results file from an earlier run present, ends in a FAIL; the own client's results file catches up after its rejoin without lost or doubled lines; a step without a timeout gets the default; a stalled call hits its deadline; `lua()` returns `false` as false and tables intact.
 - **Suite source:** with different contents for the same suite at the checkout's HEAD and at the staged `SHA`, the run uses the staged one and the report names its commit.
-- **Screenshots:** two fake clients producing the same file name at once end up as two correct files in the run's folder, and the originals are gone.
+- **Screenshots:** two fake clients producing the same file name at once end up as two correct files in the run's folder, and the originals are gone; a file whose save result hasn't arrived is never moved.
 - The installer records the new files and refuses foreign ones, as today.
 - `make test` and `make privacy` in arcade-base; `make test` in Cops and Robbers.
 
