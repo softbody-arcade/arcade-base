@@ -32,6 +32,7 @@ playtest-check:
 	bash probes/playtest/tests/app_test.sh
 	luajit probes/playtest/tests/runner_test.lua
 	luajit probes/playtest/tests/extension_test.lua
+	luajit probes/playtest/tests/joinkit_test.lua
 	for f in $$(find probes/playtest -name '*.lua'); do luajit -bl "$$f" >/dev/null || exit 1; done
 	bash -n probes/playtest/install.sh
 	bash probes/playtest/tests/install_test.sh
