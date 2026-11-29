@@ -26,6 +26,7 @@ declare -A seen=()
 paths=(
   lua/ge/extensions/arcadePlaytest.lua
   lua/ge/extensions/arcadePlaytestKit.lua
+  lua/ge/extensions/arcadePlaytestPump.lua
   lua/ge/extensions/arcadePlaytest/{runner,joinkit,mailbox,multi}.lua
   scripts/arcadePlaytest/modScript.lua
   ui/modules/apps/ArcadePlaytest/{app.json,app.vue}

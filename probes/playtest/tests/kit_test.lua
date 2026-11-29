@@ -11,7 +11,7 @@ end
 
 local function client(kind)
   local c = {now=1000, files={}, handlers={}, logs={}, retries={}, logins=0, joins={}, leaves=0,
-    loads={}, modes={}, phases={}, auth={}, connected=false, session=false, nickname='', loaded={}, cleaned=0}
+    loads={}, arms={}, disarms=0, modes={}, phases={}, auth={}, connected=false, session=false, nickname='', loaded={}, cleaned=0}
   c.req = {run='round', launch='launch1', role='driver', kind=kind or 'extra', launcherPort=4446,
     serverPort=30814, serverName='Test track', start='synced', late=false, once=true, expires=0,
     invocation=null, suite=null, resumeAt=null}
@@ -60,6 +60,12 @@ local function client(kind)
       table.insert(c.loads,name)
       extensions[name] = dofile(ge .. name .. '.lua')
       _G[name] = extensions[name]
+      if name == 'arcadePlaytestPump' then
+        local pump = extensions[name]
+        local arm, disarm = pump.arm, pump.disarm
+        pump.arm = function(port) table.insert(c.arms,port); c.armed=port; arm(port) end
+        pump.disarm = function() c.disarms=c.disarms+1; c.armed=nil; disarm() end
+      end
       if extensions[name].onExtensionLoaded then extensions[name].onExtensionLoaded() end
     end,
     isExtensionLoaded=function(name) return c.loaded[name] end
@@ -117,7 +123,7 @@ end
 local c = client()
 c.req=nil
 MPCoreNetwork=setmetatable({}, {__index=function() error('network access while idle') end})
-c:start(); c:frame(60); assert(c:phase() == 'idle' and #c.loads == 2)
+c:start(); c:frame(60); assert(c:phase() == 'idle' and #c.loads == 2 and #c.arms == 0 and not c.armed)
 for _,change in ipairs({
   function(s) table.insert(s.args,'-mcpremote') end,
   function(s) s.req.expires=s.now end,
@@ -127,7 +133,7 @@ for _,change in ipairs({
   function(s) s.req.role=42 end
 }) do
   c=client(); change(c); c:start(); c:untilPhase('refused')
-  assert(#c.loads == 2 and #c.retries == 0 and c.logins == 0 and #c.joins == 0)
+  assert(#c.loads == 2 and #c.retries == 0 and c.logins == 0 and #c.joins == 0 and #c.arms == 0 and not c.armed)
   assert(#c.logs > 0)
 end
 
@@ -140,10 +146,12 @@ c.auth.success=true; c:untilPhase('waitGo'); c:frame(1); assert(#c.joins == 0)
 c.box.go={attempt=1,['until']=c.now}; c:frame(0.5); assert(#c.joins == 0)
 c.box.go={attempt=2,['until']=c.now+15}; c:frame(0.5); assert(#c.joins == 0)
 c.box.launch='old'; c:go(); assert(#c.joins == 0)
+assert(#c.arms == 0 and not c.armed and #c.loads == 2, 'pump stays untouched before a valid go')
 c.box.launch='launch1'; c:go(); c:untilPhase('joining')
 local args=c.joins[1]
 assert(#c.joins == 1 and args[1]=='127.0.0.1' and args[2]==30814 and args[3]=='Test track' and args[4]==true)
 assert(not c.files[dir .. 'join.json'])
+assert(#c.arms == 1 and c.armed == 30814 and c.loads[3] == 'arcadePlaytestPump' and c.modes[extensions.arcadePlaytestPump] == 'manual')
 c.session=true; c.server={ip='127.0.0.1',port=30815}; c:frame(); assert(c:phase() == 'joining')
 c:matched(); assert(c:record('status').player == '')
 c.nickname='Guest'; c:frame()
@@ -152,7 +160,9 @@ assert(ident.player=='Guest' and ident.run=='round' and ident.role=='driver' and
 local st=c:record('status')
 assert(st.phase=='joined' and st.session and st.server=='127.0.0.1:30814' and st.attempt==1 and st.part=='none')
 c:frame(5); st=c:record('status'); assert(st.fps > 0 and st.at == c.now)
+assert(c.armed == 30814 and c.disarms == 0)
 c.box.leaveNow=true; c:frame(0.5); c:untilPhase('left')
+assert(c.armed == nil and c.disarms == 1)
 c.session=false; c:frame(0.5); assert(c.leaves==1 and c:record('status').session==false)
 
 for _,auth in ipairs({{success=true},{Auth=1},{}}) do
@@ -183,12 +193,16 @@ assert(c:record('status').ready and c:record('status').part=='running')
 c:frame(10.01,true); c:untilPhase('lost'); c:frame(1)
 local outcome=c:record('outcome')
 assert(outcome.outcome=='stopped' and outcome.reason=='lease' and c.cleaned==1 and #c.joins==1)
+assert(c.armed == nil and #c.arms == 1 and c.disarms >= 1)
 
 c=client('own'); c:suite('copsAndRobbers'); assert(not c.handlers.joinedEvent)
 c.loaded.copsAndRobbers=true; c:frame()
 assert(c:phase()=='joining' and c.handlers.joinedEvent, 'listener must be installed on the extension-load frame')
+assert(c.armed == 30814)
 c.handlers.joinedEvent('first packet'); c:frame()
 assert(c.event=='first packet' and c:record('status').ready and c.files[dir .. 'requests.jsonl'])
-c:matched(); c.box.over=true; c.box.leaveNow=true; c:frame(0.5); c:frame()
+c:matched(); assert(c.armed == 30814)
+c.box.over=true; c:frame(0.5); assert(c.armed == nil, 'over disarms the pump')
+c.box.leaveNow=true; c:frame(0.5); c:frame()
 assert(c:record('outcome').reason=='over' and c.cleaned==1 and c.leaves==1)
 print('client kit tests passed')

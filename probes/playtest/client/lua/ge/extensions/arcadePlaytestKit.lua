@@ -32,6 +32,11 @@ local function phase(name, detail)
   log((name == 'refused' or name == 'failed') and 'E' or 'I', 'arcade-kit', detail and name .. ': ' .. detail or name)
 end
 
+local function pump(action, port)
+  if action == 'arm' and not extensions.arcadePlaytestPump then extensions.load('arcadePlaytestPump') end
+  if extensions.arcadePlaytestPump then extensions.arcadePlaytestPump[action](port) end
+end
+
 function M.identity()
   return {run=req and req.run, launch=req and req.launch, role=req and req.role, phase=status.phase, player=status.player}
 end
@@ -85,6 +90,7 @@ local function prepare(t, net)
   if joinRequested and net and box:goFor(status.attempt) then
     phase('joining')
     net.connectToServer('127.0.0.1', req.serverPort, req.serverName, true)
+    pump('arm', req.serverPort)
     if req.once then FS:removeFile(joinPath) end
   end
 end
@@ -144,15 +150,17 @@ end
 local function update(dt)
   local t, net = now(), MPCoreNetwork
   box:poll()
-  if box:over() and not ended then stopPart('over'); ended = true end
+  if box:over() and not ended then pump('disarm'); stopPart('over'); ended = true end
   if not ended then prepare(t, net) end
   if status.phase ~= 'joining' and status.phase ~= 'joined' and status.phase ~= 'left' then return end
   if not ended and not box:leaseOk() then
+    pump('disarm')
     stopPart('lease')
     phase('lost', 'conductor lost')
     return
   end
   if net and box:leaveNow() and status.phase ~= 'left' then
+    pump('disarm')
     net.leaveServer(false)
     phase('left')
   end

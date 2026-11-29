@@ -8,7 +8,7 @@ installer=probes/playtest/install.sh
 bash "$installer" --suites "$root/suites" "$root/user"
 test -f "$root/user/lua/ge/extensions/arcadePlaytest/suites/demo.lua"
 bash "$installer" --suites "$root/suites" "$root/user"
-files=(lua/ge/extensions/arcadePlaytestKit.lua lua/ge/extensions/arcadePlaytest/{joinkit,mailbox,multi}.lua scripts/arcadePlaytest/modScript.lua)
+files=(lua/ge/extensions/arcadePlaytestKit.lua lua/ge/extensions/arcadePlaytestPump.lua lua/ge/extensions/arcadePlaytest/{joinkit,mailbox,multi}.lua scripts/arcadePlaytest/modScript.lua)
 record=$root/user/arcade-playtest-installed
 for p in "${files[@]}"; do
   test -f "$root/user/$p"
