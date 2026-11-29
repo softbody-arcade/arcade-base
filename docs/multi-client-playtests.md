@@ -8,22 +8,22 @@ Single-client suites work as before: see [probes/playtest/README.md](../probes/p
 
 - **Local test server only.** Every client joins exactly `127.0.0.1` on the staged server's port, through its own launcher, and only after the conductor has checked that the launcher and the server belong to this run. A game joins only with a fresh, matching join request, the `-arcadeLaunch` argument from this start, a go for this launch and attempt, and a live lease.
 - **The maintainer's game folder is only read**, apart from the installer's files, the files in `settings/arcade-playtest/` and screenshots under `screenshots/arcade-playtest/<run>/`. Extra clients live in their own folders under `~/.local/share/BeamNG-arcade/`, and their launcher and game run in a private namespace, so the BeamMP launcher (which ignores `--user-path` on Linux and clears `mods/multiplayer`) never sees the maintainer's folder.
-- **One run at a time.** A run holds a machine-wide lock. The conductor runs as a user service with a recovery action, so a killed run still stops its extra clients, removes the requests it created and writes an `interrupted` report.
+- **One run at a time.** A run holds a lock per user account (in `~/.local/state/arcade-playtest/`). The conductor runs as a user service with a recovery action, so a killed run still stops its extra clients, removes the requests it created and writes an `interrupted` report.
 - **Nothing hangs.** Every step, request and command has a deadline, and the whole run has one.
 
 ## One-time setup
 
-- The tools in [DEVELOPMENT.md](DEVELOPMENT.md#prerequisites) under "Needed for multi-client playtests".
-- Steam's launch options for BeamNG.drive start a BeamMP launcher on port 4444 next to the game (on the maintainer's machine the `beammp-steam` wrapper does this).
+- The tools in [DEVELOPMENT.md](DEVELOPMENT.md#prerequisites): the first group (including LuaJIT) and "Needed only to run multi-client playtests".
+- Steam's launch options for BeamNG.drive are `~/.local/bin/beammp-steam %command%`: a wrapper script named `beammp-steam` that starts `beammp-launcher --no-launch` on port 4444, waits for it, runs the game and stops the launcher when the game exits. The client manager requires this: it accepts the game's launcher only when both share a parent whose command line runs `beammp-steam`.
 - The game's MCP setting is on, and the game has been started once (its user folder and `settings/` exist).
-- Extra client folders are created on their first run. A new folder copies the other extra client's settings when one exists; otherwise its first start shows the game's first-drive intro once.
+- Extra client folders are created on their first run; to create one ahead of time, run `probes/playtest/clients create slot1 1` (and `slot2 2`). A new folder copies the other extra client's settings when one exists; otherwise its first start shows the game's first-drive intro once.
 
 ## Commands
 
-A game wraps these in its own `make` targets (Cops and Robbers: `make playtest SUITE=<name> [SHA=<commit>]`, `make game`, `make game-stop`, `make clients-stop`). From the base:
+A game wraps these in its own `make` targets (planned for Cops and Robbers in [cops-and-robbers#137](https://github.com/softbody-arcade/cops-and-robbers/issues/137): `make playtest SUITE=<name> [SHA=<commit>]`, `make game`, `make game-stop`, `make clients-stop`). From the base, with `ARCADE_BASE` exported as the absolute path of this checkout (`export ARCADE_BASE="$(pwd -P)"` from its root); `run` refuses to start otherwise:
 
 - `probes/playtest/run suite --suite <name> --checkout <dir> --keep <dir> --report <dir> --server-port <port> --server-unit <unit> --server-log <path> --stage <path> [--stage-arg <arg>]… [--sha <commit>]` stages the server, keeps the staged commit's suites, starts the clients, runs the suite and writes the report.
-- `probes/playtest/run game --checkout <dir> --server-port <port> --server-unit <unit> --server-log <path>` starts the maintainer's game (closing an open one first), joins it, and checks that MCP answers. On success, MCP stays usable for that local session until the game leaves it.
+- `probes/playtest/run game --checkout <dir> --server-port <port> --server-unit <unit> --server-log <path>` starts the maintainer's game (closing an open one first), joins it, and checks that MCP answers. On success, MCP stays usable for that local session; it switches off when the game leaves the session or moves to another server, when a new join request arrives, or when that handoff mailbox disappears or changes.
 - `probes/playtest/run stop` closes the maintainer's game.
 - `probes/playtest/clients stop-all` stops any extra clients left running.
 - `probes/playtest/clients check <name>` explains why an extra client folder is refused.

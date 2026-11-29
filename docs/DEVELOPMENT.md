@@ -10,25 +10,24 @@ Needed to contribute today (`make test`, the hooks and the board script):
 - `git` 2.41 or newer (the privacy check uses `--attr-source`)
 - `ssh-keygen` for SSH commit signing
 - Bash 4.4+, `jq` and `gh` 2.106+ for `scripts/board` and its tests
+- `luajit` 2.1 (with `ffi`) for the playtest checks in `make test` (`make playtest-check`) and the multi-client conductor
 
-Needed once game code moves here from Cops and Robbers (not used by any check yet):
+Needed for the engine probe checks (`make probes-check`), and for the rest once game code moves here from Cops and Robbers:
 
-- `lua5.3` for tests and Lua checks
+- `lua5.3` for tests and Lua checks (used by `make probes-check` today)
 - Node 22 with npm for UI checks
 - `zip`, `unzip`, `rsync`, `gzip`, `sha256sum` (GNU coreutils) and GNU tar for packaging
 
-Needed for the playtest checks in `make test` (`make playtest-check`):
+`make doctor` checks these two groups and your contributor setup, so until you install the second group it reports those tools as missing. Everything in the first group must pass.
 
-- `luajit` 2.1 (with `ffi`)
+Needed only to run [multi-client playtests](multi-client-playtests.md) (not checked by `make doctor`):
 
-Needed for multi-client playtests ([multi-client playtests](multi-client-playtests.md)):
-
-- `jq`, `curl`, `flock` and `findmnt` (util-linux), `ss` (iproute2)
+- `curl`, `flock` and `findmnt` (util-linux), `ss` (iproute2)
 - `unshare` with unprivileged user namespaces enabled
 - systemd user services (`systemd-run --user`)
-- Steam with BeamNG.drive, and the BeamMP launcher (`beammp-launcher` on `PATH`)
-
-`make doctor` checks both groups and your contributor setup, so until you install the second group it reports those tools as missing. Everything in the first group must pass.
+- Steam with BeamNG.drive, with launch options that run the `beammp-steam` wrapper (see the multi-client page)
+- the BeamMP launcher as `beammp-launcher`, on `PATH` or in `~/.local/bin`
+- the game's MCP setting turned on
 
 ## Checks
 
