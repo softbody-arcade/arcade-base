@@ -9,6 +9,22 @@ sentinel=$production/current/mods/multiplayer/sentinel.zip
 mkdir -p "${sentinel%/*}" "$ARCADE_OWN_USER" "$HOME" "$tmp/bin" "$tmp/game dir/BinLinux"
 printf 'original contents\n' > "$tmp/expected"
 cp "$tmp/expected" "$sentinel"
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+has() {
+  if ! grep -Fq -- "$1" "$2"; then fail "expected '$1' in $2: $(cat -- "$2")"; fi
+}
+lacks_line() {
+  if grep -Fxq -- "$1" "$2"; then fail "unexpected line '$1' in $2: $(cat -- "$2")"; fi
+}
+exit_is() {
+  if [[ $1 != "$2" ]]; then fail "$3: exit $1, expected $2"; fi
+}
+never_ran() {
+  if [[ -e $ran ]]; then fail "$1: the stub ran: $(cat -- "$ran")"; fi
+}
 clients=probes/playtest/clients
 ns=probes/playtest/lib/clients-ns.sh
 root=$ARCADE_CLIENTS_HOME/slot1
@@ -68,8 +84,11 @@ failed .arcade-client mount-noop game "$root" 29400 L1
 grep -Fq -- "$production/current" "$MOUNT_LOG"
 reset
 printf 'slot2\n' > "$production/current/.arcade-client"
-ARCADE_MOUNT=$tmp/bin/mount-noop "$ns" launcher "$root" 4446 >"$tmp/output" 2>"$tmp/error" && exit 1
-[[ ! -e $ran ]] && grep -Fq .arcade-client "$tmp/error"
+status=0
+ARCADE_MOUNT=$tmp/bin/mount-noop "$ns" launcher "$root" 4446 >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'marker naming another client'
+never_ran 'marker naming another client'
+has .arcade-client "$tmp/error"
 failed mode mount-copies walk "$root" 4446
 failed slot mount-copies launcher "$ARCADE_CLIENTS_HOME/other" 4446
 failed port mount-copies launcher "$root" 99999
@@ -85,7 +104,9 @@ reset
 status=0
 ARCADE_MOUNT=$tmp/bin/mount-copies "$ns" launcher "$root" 4446 >"$tmp/output" 2>"$tmp/error" || status=$?
 mv "$tmp/production-current" "$production/current"
-[[ $status == 1 && ! -e $ran ]] && grep -Fq "$production/current" "$tmp/error"
+exit_is "$status" 1 'missing production folder'
+never_ran 'missing production folder'
+has "$production/current" "$tmp/error"
 [[ ! -e $MOUNT_LOG ]]
 
 reset
@@ -110,8 +131,11 @@ cat > "$tmp/path-bin/getent" <<'STUB'
 printf 'user:x:1:1::%s:/bin/bash\n' "$FIXTURE_HOME"
 STUB
 chmod +x "$tmp/path-bin/unshare" "$tmp/path-bin/getent"
-FIXTURE_HOME=$ARCADE_PASSWD_HOME ARCADE_TEST_MODE=0 PATH="$tmp/path-bin:$PATH" "$ns" launcher "$root" 4446 >"$tmp/output" 2>"$tmp/error" || true
-[[ $(cat "$ran") == path-unshare && ! -e $UNSHARE_LOG ]]
+status=0
+FIXTURE_HOME=$ARCADE_PASSWD_HOME ARCADE_TEST_MODE=0 PATH="$tmp/path-bin:$PATH" "$ns" launcher "$root" 4446 >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'unshare found through PATH without test mode'
+[[ $(cat "$ran") == path-unshare ]]
+if [[ -e $UNSHARE_LOG ]]; then fail 'the unshare override was used without test mode'; fi
 
 reset
 probe=$tmp/probe
@@ -125,7 +149,8 @@ STUB
   (unset ARCADE_UNSHARE ARCADE_MOUNT; ARCADE_LAUNCHER=$tmp/bin/real-launcher "$ns" launcher "$root" 4446)
   grep -Fxq .arcade-client "$ran"
   grep -Fxq "uid=$(id -u)" "$ran"
-  ! grep -Fxq mods "$ran"
+  lacks_line mods "$ran"
+  lacks_line sentinel.zip "$ran"
   cmp "$tmp/expected" "$sentinel"
   [[ ! -e $production/current/.arcade-client ]]
   echo 'real namespace case passed'
