@@ -5,6 +5,8 @@ struct arcade_timespec { long tv_sec; long tv_nsec; };
 int clock_gettime(int clock, struct arcade_timespec *time);
 int nanosleep(const struct arcade_timespec *req, struct arcade_timespec *rem);
 int fork(void);
+int setpgid(int pid, int pgid);
+int open(const char *path, int flags, ...);
 int execvp(const char *file, char *const argv[]);
 void _exit(int status);
 int dup2(int oldfd, int newfd);
@@ -16,7 +18,7 @@ char *strerror(int err);
 ]]
 
 local M, C = {}, ffi.C
-local EINTR = 4
+local ESRCH, EINTR, EACCES = 3, 4, 13
 
 local function check(result, name)
   if result < 0 then error(name .. ': ' .. ffi.string(C.strerror(ffi.errno())), 2) end
@@ -60,10 +62,18 @@ local function start(argv, output)
   local fd = check(C.fileno(output), 'fileno')
   local pid = check(C.fork(), 'fork')
   if pid == 0 then
+    if C.setpgid(0, 0) < 0 then C._exit(126) end
     if C.dup2(fd, 1) < 0 or C.dup2(fd, 2) < 0 then C._exit(126) end
     if fd > 2 then C.close(fd) end
+    local input = C.open('/dev/null', 0)
+    if input < 0 or C.dup2(input, 0) < 0 then C._exit(126) end
+    if input ~= 0 then C.close(input) end
     C.execvp(argv[1], args)
     C._exit(ffi.errno() == 2 and 127 or 126)
+  end
+  if C.setpgid(pid, pid) < 0 then
+    local err = ffi.errno()
+    if err ~= EACCES and err ~= ESRCH then check(-1, 'setpgid') end
   end
   return pid
 end
@@ -100,6 +110,10 @@ local function waitUntil(pid, deadline)
   end
 end
 
+local function signalGroup(pid, signal)
+  if C.kill(-pid, signal) < 0 and ffi.errno() ~= ESRCH then check(-1, 'kill process group') end
+end
+
 local function runTo(argv, limit, output)
   if limit ~= nil then assert(limit >= 0 and limit < math.huge, 'invalid time limit') end
   local pid = start(argv, output)
@@ -107,11 +121,10 @@ local function runTo(argv, limit, output)
   if limit then
     code = waitUntil(pid, M.mono() + limit)
     if code == nil then
-      check(C.kill(pid, 15), 'kill TERM')
-      if waitUntil(pid, M.mono() + 5) == nil then
-        check(C.kill(pid, 9), 'kill KILL')
-        M.wait(pid, true)
-      end
+      signalGroup(pid, 15)
+      M.sleep(5)
+      signalGroup(pid, 9)
+      M.wait(pid, true)
       code = 'timeout'
     end
   else
@@ -130,12 +143,12 @@ function M.run(argv, limit)
   return code == 0, text, code
 end
 
-local escapes = {['$'] = '$$', ['%'] = '%%', ['"'] = '\\"', ['\\'] = '\\\\',
+local escapes = {['$'] = '$$', ['"'] = '\\"', ['\\'] = '\\\\',
   ['\n'] = '\\n', ['\t'] = '\\t', ['\r'] = '\\r'}
 
 function M.systemdQuote(s)
   assert(not s:find('\0', 1, true), 'NUL in systemd argument')
-  return '"' .. s:gsub('[%$%%"\\\1-\31\127]', function(c)
+  return '"' .. s:gsub('[%$"\\\1-\31\127]', function(c)
     return escapes[c] or string.format('\\x%02x', c:byte())
   end) .. '"'
 end

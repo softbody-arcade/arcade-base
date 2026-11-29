@@ -9,6 +9,7 @@ ffi.cdef[[
 char *mkdtemp(char *template);
 int kill(int pid, int signal);
 int getpid(void);
+int prctl(int option, ...);
 ]]
 
 local template = ffi.new('char[64]', '/tmp/arcade-conductor-test-XXXXXX')
@@ -59,6 +60,29 @@ local function testProcesses()
   local done, status = sys.wait(pid, true)
   assert(done and status == 137)
 
+  local PR_SET_CHILD_SUBREAPER = 36
+  assert(ffi.C.prctl(PR_SET_CHILD_SUBREAPER, ffi.new('unsigned long', 1)) == 0)
+  local function checkGrandchild(script)
+    local ok, output, code = sys.run({'sh', '-c', script}, 0.5)
+    local child = assert(tonumber(output))
+    local deadline = sys.mono() + 1
+    while ffi.C.waitpid(child, nil, 1) == 0 do
+      if sys.mono() >= deadline then
+        assert(ffi.C.kill(child, 9) == 0)
+        sys.wait(child, true)
+        error('grandchild survived command timeout')
+      end
+      sys.sleep(0.02)
+    end
+    assert(not ok and code == 'timeout')
+    assert(ffi.C.kill(child, 0) == -1 and ffi.errno() == 3)
+  end
+  checkGrandchild('sleep 30 & echo $!; wait')
+  checkGrandchild([[(trap '' TERM; exec sleep 30) & echo $!; wait]])
+  assert(ffi.C.prctl(PR_SET_CHILD_SUBREAPER, ffi.new('unsigned long', 0)) == 0)
+  ok, out = sys.run({'readlink', '/proc/self/fd/0'})
+  assert(ok and out == '/dev/null\n', 'child stdin is /dev/null')
+
   local started = sys.mono()
   ok, out, code = sys.run({'sh', '-c', 'echo $$; exec sleep 30'}, 1)
   assert(ok == false and code == 'timeout' and sys.mono() - started >= 1)
@@ -68,8 +92,9 @@ local function testProcesses()
   assert(ok == false and code == 'timeout' and ffi.C.kill(assert(tonumber(out)), 0) == -1 and ffi.errno() == 3)
   assert(sys.mono() - started >= 5.2, 'allows five seconds after TERM')
   assert(math.abs(sys.now() - os.time()) <= 1)
+  assert(sys.systemdQuote('a$b%c d') == '"a$$b%c d"', 'keeps literal percent')
   assert(sys.systemdQuote('a$b c') == '"a$$b c"')
-  assert(sys.systemdQuote('x%"\\\n') == [["x%%\"\\\n"]])
+  assert(sys.systemdQuote('x%"\\\n') == [["x%\"\\\n"]])
 end
 
 local function testState()
