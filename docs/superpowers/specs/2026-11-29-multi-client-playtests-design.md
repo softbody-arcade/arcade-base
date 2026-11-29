@@ -49,6 +49,7 @@ Outcomes that would make this a failure even if the code worked:
 - **The conductor runs outside the game** and keeps today's suite format. The maintainer rejected running it inside their own client because their client may itself have to leave and rejoin.
 - **Rejoin checks use three clients**, because a round only starts with two players. For "the same player comes back", the maintainer's account leaves and rejoins while the guests keep the round going.
 - **The maintainer's client spectates by default.** A suite gives it a role only when the check needs the account or a human. This was proposed in the conversation and accepted.
+- **An open game is restarted:** when `make game` or `make playtest` starts while the maintainer's game is open, the tool closes it and starts it again through Steam, rather than reusing it or asking the maintainer to close it.
 
 ## How it works
 
@@ -80,7 +81,7 @@ A run has one **own** client (the maintainer's game, signed in to their BeamMP a
 - Started with `steam -applaunch 284160`, so Steam's launch options apply: on the maintainer's machine these run `~/.local/bin/beammp-steam`, which starts the launcher next to the game and stops it when the game quits. The client manager checks that a launcher answers on port 4444 after the start, and stops with a clear message if none does.
 - Joined through a **join request** (see **Joining**) that the join kit uses once and deletes. Without a valid request, the kit does nothing, so a normal start from Steam is a normal game.
 - Stopped by ending the game process. The `beammp-steam` wrapper takes its launcher down with it.
-- **An already-running game:** *open question for the maintainer, see the end of this document.*
+- **An already-running game** is closed and started again through Steam by `make game` and `make playtest`, whatever it was doing. The maintainer chose this over reusing it or asking first, so back-to-back runs need no hands. The command says so before it closes the game. `make game-stop` ends the game whether or not the tool started it.
 
 ### Isolation
 
@@ -245,7 +246,7 @@ BeamMP-Launcher 2.8.1, native Linux build, BeamNG.drive 0.40.6, BeamMP Server 3.
 
 Run by the maintainer, watched:
 
-1. `make game` from a closed game: within two minutes the game is on the local test server, with MCP answering. Then start the game from Steam normally: it does not join.
+1. `make game` from a closed game: within two minutes the game is on the local test server, with MCP answering. `make game` again with the game open: it says so, closes the game and brings it back on the server. Then start the game from Steam normally: it does not join.
 2. A conducted run with two extra clients: the app shows each step; one question appears and the maintainer's answer reaches the report.
 3. A rejoin of an extra client and of the own client during a round: each comes back within two minutes, and the round survives because the other two clients stay.
 4. Ctrl-C in the middle of a run, and separately killing the conductor's service: in both cases the extra clients stop, the maintainer's game keeps running, and no join request is used later.
@@ -266,7 +267,3 @@ Run by the maintainer, watched:
 2. **The own client's runner conducts.** The in-game runner grows roles and reaches the guests through their MCP from inside the game, with a helper outside for lifecycle. Rejected by the maintainer: when the own client has to leave and rejoin, the conductor quits with it.
 3. **A runner in every client, coordinated through the server.** A playtest-only server plugin relays commands as BeamMP events. Exact timing everywhere, but test code on the server that must never ship, a lost runner whenever a guest disconnects, and lifecycle still needs a helper outside.
 4. **A bot client that speaks the BeamMP protocol** (#43's first idea). Dropped: real clients joined on the first day, and a bot can't show what a player sees.
-
-## Open question for the maintainer
-
-- **When `make game` or `make playtest` starts while the maintainer's game is already open**, what should happen? Being open after an earlier run is the normal case.
