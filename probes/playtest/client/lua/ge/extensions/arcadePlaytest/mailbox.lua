@@ -10,14 +10,16 @@ function M.new(fs, ident)
     lastPoll = now
     local text = fs.read(path .. 'mailbox.json')
     local ok, value = pcall(fs.decode, text)
-    if ok and type(value) == 'table' and value.run == ident.run and value.launch == ident.launch then current = value else current = nil end
+    if ok and type(value) == 'table' and type(ident.run) == 'string' and ident.run ~= '' and type(ident.launch) == 'string' and ident.launch ~= '' and value.run == ident.run and value.launch == ident.launch then current = value else current = nil end
   end
   function self:leaseOk()
-    return current ~= nil and type(current.heartbeat) == 'number' and fs.now() - current.heartbeat < 10
+    if not current or type(current.heartbeat) ~= 'number' then return false end
+    local age = fs.now() - current.heartbeat
+    return age < 10 and age > -2
   end
   function self:goFor(attempt)
     local go = current and current.go
-    return self:leaseOk() and type(go) == 'table' and go.attempt == attempt and type(go['until']) == 'number' and fs.now() < go['until']
+    return type(attempt) == 'number' and self:leaseOk() and type(go) == 'table' and go.attempt == attempt and type(go['until']) == 'number' and fs.now() < go['until']
   end
   for _, name in ipairs({'joinNow', 'startNow', 'leaveNow', 'over'}) do
     self[name] = function() return current ~= nil and current[name] == true end
@@ -40,11 +42,24 @@ function M.new(fs, ident)
     return copy
   end
   function self:append(entry)
+    local filename = path .. 'requests.jsonl'
+    local existing = fs.read(filename) or ''
+    if counter == 0 then
+      for line in existing:gmatch('([^\n]+)\n') do
+        local ok, value = pcall(fs.decode, line)
+        if ok and type(value) == 'table' and type(value.id) == 'string' then
+          local prefix = ident.launch .. '-'
+          local suffix = value.id:sub(#prefix + 1)
+          if value.id:sub(1, #prefix) == prefix and suffix:match('^%d+$') then
+            counter = math.max(counter, tonumber(suffix))
+          end
+        end
+      end
+    end
     counter = counter + 1
     local value = record(entry)
     value.id, value.at = ident.launch .. '-' .. counter, fs.now()
-    local filename = path .. 'requests.jsonl'
-    fs.write(filename, (fs.read(filename) or '') .. fs.encode(value) .. '\n')
+    fs.write(filename, existing .. fs.encode(value) .. '\n')
     return value.id
   end
   function self:writeStatus(fields)
