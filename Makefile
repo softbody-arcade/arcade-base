@@ -39,11 +39,16 @@ playtest-check:
 	luajit probes/playtest/tests/pump_test.lua
 	luajit probes/playtest/tests/conductor_base_test.lua
 	luajit probes/playtest/tests/conductor_clients_test.lua
+	luajit probes/playtest/tests/conductor_main_test.lua
 	for f in $$(find probes/playtest -name '*.lua'); do luajit -bl "$$f" >/dev/null || exit 1; done
 	bash -n probes/playtest/install.sh
 	bash probes/playtest/tests/install_test.sh
 	bash -n probes/playtest/clients
 	bash -n probes/playtest/lib/clients-common.sh
 	bash -n probes/playtest/lib/clients-ns.sh
+	bash -n probes/playtest/lib/service-run
+	bash -n probes/playtest/run
+	bash -n probes/playtest/tests/fake-service-run
 	bash probes/playtest/tests/clients_test.sh
 	bash probes/playtest/tests/clients_ns_test.sh
+	bash probes/playtest/tests/run_test.sh

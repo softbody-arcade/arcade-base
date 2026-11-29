@@ -1,0 +1,1124 @@
+package.path = 'probes/playtest/conductor/?.lua;probes/playtest/client/lua/ge/extensions/?.lua;' .. package.path
+local json = require('json')
+local files = require('files')
+local state = require('state')
+local roles = require('roles')
+local realSys = require('sys')
+local main = require('main')
+local report = require('report')
+
+local COMMIT = '0123456789abcdef0123456789abcdef01234567'
+
+local function eq(actual, expected, message)
+  assert(actual == expected, (message or 'value') .. (': expected %s, got %s'):format(tostring(expected), tostring(actual)))
+end
+
+local function sh(...)
+  local ok, out = realSys.run({...})
+  assert(ok, out)
+  return out
+end
+
+local function read(path)
+  local f, err, code = io.open(path, 'rb')
+  if not f and code == 2 then return nil end
+  assert(f, err)
+  local text = assert(f:read('*a'))
+  assert(f:close())
+  return text
+end
+
+local function write(path, text, append)
+  local f = assert(io.open(path, append and 'ab' or 'wb'))
+  assert(f:write(text))
+  assert(f:close())
+end
+
+local function exists(path)
+  local f = io.open(path, 'rb')
+  if f then f:close() end
+  return f ~= nil
+end
+
+local function contains(text, needle, message)
+  assert(text and text:find(needle, 1, true), (message or 'missing') .. ': ' .. needle)
+end
+
+local function absent(text, needle, message)
+  assert(not (text and text:find(needle, 1, true)), (message or 'unexpected') .. ': ' .. needle)
+end
+
+local tmp = sh('mktemp', '-d'):match('^([^\n]+)')
+local serial = 0
+
+local function newWorld(o)
+  o = o or {}
+  serial = serial + 1
+  local dir = tmp .. '/w' .. serial
+  local w = {dir = dir, time = 0, epoch = 1800000000, calls = {}, limits = {}, events = {}, out = {},
+    run = o.run or 'demo-20261129-100000-abc123', mode = o.mode or 'suite', joined = {}, serverOk = true,
+    stops = {}, installs = {}, checks = {}, timed = {}, published = {}, lineBuffers = {}}
+  w.checkout, w.base = dir .. '/checkout', dir .. '/base'
+  w.keep, w.report = w.checkout .. '/.playtest/keep', w.checkout .. '/.playtest/' .. w.run
+  w.serverLog = w.checkout .. '/.playtest/server.log'
+  w.stateDir, w.lockPath = dir .. '/state', dir .. '/lock/arcade-playtest.lock'
+  w.ownRoot, w.clientsHome = dir .. '/own', dir .. '/clients'
+  w.ownLauncherLog = dir .. '/own-launcher.log'
+  w.clientsBin, w.installer = w.base .. '/probes/playtest/clients', w.base .. '/probes/playtest/install.sh'
+  sh('mkdir', '-p', w.checkout .. '/.playtest', w.checkout .. '/scripts', w.base .. '/probes/playtest', w.ownRoot,
+    w.clientsHome .. '/slot1/current', w.clientsHome .. '/slot1/launcher', w.clientsHome .. '/slot2/current',
+    w.clientsHome .. '/slot2/launcher', dir .. '/lock')
+  write(w.serverLog, '')
+  w.clientsJson = o.clients
+
+  function w:event(name) self.events[#self.events + 1] = name end
+  function w:count(name)
+    local n = 0
+    for _, e in ipairs(self.events) do if e == name then n = n + 1 end end
+    return n
+  end
+  function w:index(name)
+    for i, e in ipairs(self.events) do if e == name then return i end end
+  end
+  function w:at(seconds, fn) self.timed[#self.timed + 1] = {at = seconds, fn = fn} end
+
+  w.stage = function(self, argv, limit)
+    self:event('stage')
+    eq(argv[2], 'PLAYTEST_KEEP=' .. self.keep)
+    eq(argv[3], self.checkout .. '/scripts/server')
+    eq(argv[4], 'start-test')
+    sh('mkdir', '-p', self.keep)
+    write(self.keep .. '/demo.lua', 'return {}\n')
+    write(self.keep .. '/COMMIT', COMMIT .. '\n')
+    if self.clientsJson then write(self.keep .. '/demo.clients.json', self.clientsJson) end
+    return true, 'staged\n', 0
+  end
+  w.curl = function() return false, '', 7 end
+
+  local sys = {systemdQuote = realSys.systemdQuote}
+  function sys.now() return w.epoch + w.time end
+  function sys.mono() return w.time end
+  function sys.sleep(s) w.time = w.time + s end
+  function sys.run(argv, limit)
+    local call = {}
+    for i, v in ipairs(argv) do call[i] = v end
+    w.calls[#w.calls + 1] = call
+    w.limits[#w.calls] = limit
+    local first, second = argv[1], argv[2]
+    if first == 'env' and second and second:match('^PLAYTEST_KEEP=') then
+      return w.stage(w, argv, limit)
+    elseif first == w.clientsBin then
+      if second == 'own-check' then
+        w:event('own-check')
+        return not w.ownCheckFails, w.ownCheckFails and 'own game closed' or 'ok\n', w.ownCheckFails and 1 or 0
+      elseif second == 'check' then
+        w:event('check:' .. argv[3])
+        local bad = w.checks[argv[3]] == false
+        return not bad, bad and 'missing client folder' or 'ok\n', bad and 1 or 0
+      elseif second == 'stop' then
+        w:event('stop:' .. argv[3])
+        eq(argv[4], '--unit-prefix')
+        eq(argv[5], 'arcade-playtest-' .. w.run)
+        w.stops[#w.stops + 1] = argv[3]
+        return true, '', 0
+      end
+      error('unexpected clients command ' .. tostring(second))
+    elseif first == 'bash' and second == w.installer then
+      local root = argv[#argv]
+      local suites = argv[3] == '--suites' and argv[4] or nil
+      w:event('install:' .. (root == w.ownRoot and 'own' or root:match('/(slot%d)/current$') or root))
+      w.installs[#w.installs + 1] = {root = root, suites = suites}
+      return true, '', 0
+    elseif first == 'curl' then
+      w:event('curl')
+      return w.curl(w, argv)
+    elseif first == 'systemctl' then
+      eq(argv[2], '--user')
+      eq(argv[3], 'stop')
+      eq(argv[4], '--')
+      w:event('systemctl-stop:' .. argv[5])
+      return true, '', 0
+    elseif first == 'kill' then
+      w:event('kill')
+      if w.onKill then w.onKill(w, argv) end
+      return true, '', 0
+    end
+    return realSys.run(argv, limit)
+  end
+  w.sys = sys
+
+  local function ident(self, role)
+    local c = self.ctl.clients[role]
+    return {run = self.run, launch = c.launch, invocation = self.ctlOpts.invocation}
+  end
+  local function merge(target, extra)
+    for k, v in pairs(extra or {}) do target[k] = v end
+    return target
+  end
+  function w:launch(role) return self.ctl.clients[role].launch end
+  function w:putMeta(role, required, sum, override)
+    local value = merge(ident(self, role), {required = required or {}, timeoutSum = sum or 100})
+    write(self.ctl.clients[role].protocol .. '/meta.json', json.encode(merge(value, override)))
+  end
+  function w:putOutcome(role, outcome, override)
+    local value = merge(ident(self, role), {outcome = outcome, reason = outcome == 'stopped' and 'over' or nil})
+    write(self.ctl.clients[role].protocol .. '/outcome.json', json.encode(merge(value, override)))
+  end
+  function w:putLines(role, list, override)
+    local c = self.ctl.clients[role]
+    local buffer = self.lineBuffers[c.launch] or ''
+    for _, line in ipairs(list) do
+      line = merge(merge({}, line), ident(self, role))
+      line = merge(line, override)
+      if line.at then line.at = self.epoch + line.at end
+      buffer = buffer .. json.encode(line) .. '\n'
+    end
+    self.lineBuffers[c.launch] = buffer
+    write(c.protocol .. '/demo.lines.jsonl', buffer)
+  end
+  function w:status(role, value) self.ctl.clients[role].status = value end
+  function w:restart(role)
+    local ctl, c = self.ctl, self.ctl.clients[role]
+    for _, name in ipairs({'demo.lines.jsonl', 'meta.json', 'outcome.json'}) do
+      local text = read(c.protocol .. '/' .. name)
+      if text then write(c.dir .. '/' .. name, text) end
+    end
+    write(c.dir .. '/beamng.log', 'final game line ' .. c.launch .. '\n')
+    write(c.dir .. '/Launcher.log', 'final launcher line ' .. c.launch .. '\n')
+    table.insert(ctl.history, {role = role, launch = c.launch, dir = c.dir, outcome = 'restarted'})
+    self.newLaunch(ctl, c)
+  end
+  function w:ended(role)
+    local c = self.ctl.clients[role]
+    table.insert(self.ctl.history, {role = role, launch = c.launch, dir = c.dir, outcome = 'ended'})
+    self.ctl.failed = role .. ': game process ended'
+    self.ctl.over = true
+  end
+  function w:finish(role, lines, required, sum)
+    self:putMeta(role, required, sum)
+    self:putLines(role, lines)
+    self:putOutcome(role, 'completed')
+  end
+
+  function w.newLaunch(ctl, c)
+    c.serial = c.serial + 1
+    c.launch = w.run .. '-' .. c.role .. '-' .. c.serial
+    c.dir = w.ctlOpts.dir .. '/' .. c.launch
+    sh('mkdir', '-p', c.dir, c.protocol)
+    for _, name in ipairs({'join.json', 'mailbox.json', 'status.json', 'meta.json', 'requests.jsonl', 'outcome.json',
+      'demo.lines.jsonl'}) do write(c.protocol .. '/' .. name, '') end
+    c.status, c.leaveNow, c.pending, c.job = nil, false, nil, nil
+    if c.spec.kind == 'own' then c.launcherOffset = w.launcherOffset end
+    w.ctlOpts.state:record('client', {role = c.role, name = c.spec.name, launch = c.launch, dir = c.dir, root = c.root})
+    for _, name in ipairs({'join.json', 'mailbox.json'}) do w.ctlOpts.state:record('file', c.protocol .. '/' .. name) end
+  end
+
+  w.clientctl = {new = function(opts)
+    w.ctlOpts = opts
+    local ctl = {clients = {}, history = {}, requests = {}, over = false}
+    w.ctl = ctl
+    for _, r in ipairs(opts.roles) do
+      local root = r.kind == 'own' and opts.ownRoot or opts.clientsHome .. '/' .. r.name .. '/current'
+      ctl.clients[r.role] = {role = r.role, spec = r, root = root, protocol = root .. '/settings/arcade-playtest',
+        serial = 0, leaveNow = false}
+    end
+    function ctl:start(role)
+      w:event('start:' .. role)
+      w.newLaunch(self, self.clients[role])
+      if w.onStart then w.onStart(w, self, self.clients[role]) end
+      return true
+    end
+    function ctl:joined(role) return w.joined[role] == true end
+    function ctl:tick(now)
+      w.ticks = (w.ticks or 0) + 1
+      if w.tickError and (w.ticks == w.tickError or w.tickErrorAlways and w.ticks > w.tickError) then error('boom') end
+      for _, item in ipairs(w.timed) do
+        if not item.done and w.time >= item.at then item.done = true; item.fn(w, self) end
+      end
+      if w.script then w.script(w, self, now) end
+      for role, c in pairs(self.clients) do
+        if c.launch then
+          write(c.protocol .. '/mailbox.json', json.encode({run = w.run, launch = c.launch, heartbeat = now,
+            over = self.over, leaveNow = c.leaveNow == true}))
+          local list = w.published[role] or {}
+          w.published[role] = list
+          list[#list + 1] = {leaveNow = c.leaveNow == true, over = self.over, time = w.time,
+            session = c.status and c.status.session}
+        end
+      end
+      return not self.failed, self.failed
+    end
+    return ctl
+  end}
+
+  w.ownership = {serverOk = function(_, unit, port)
+    w:event('server-ok')
+    eq(unit, 'test-server')
+    eq(port, 30814)
+    return w.serverOk
+  end}
+
+  function w:argv(extra)
+    local a
+    if self.mode == 'game' then
+      a = {'game', '--run', self.run, '--checkout', self.checkout, '--server-port', '30814', '--server-unit', 'test-server',
+        '--server-log', self.serverLog}
+    else
+      a = {'suite', '--run', self.run, '--suite', 'demo', '--checkout', self.checkout, '--keep', self.keep,
+        '--report', self.report, '--server-port', '30814', '--server-unit', 'test-server',
+        '--server-log', self.serverLog, '--stage', self.checkout .. '/scripts/server', '--stage-arg', 'start-test'}
+    end
+    for _, v in ipairs(extra or {}) do a[#a + 1] = v end
+    return a
+  end
+  function w:deps()
+    return {sys = self.sys, files = files, state = state, ownership = self.ownership, clientctl = self.clientctl,
+      report = report, roles = roles, json = json, base = self.base, lockPath = self.lockPath, stateDir = self.stateDir,
+      ownRoot = self.ownRoot, clientsHome = self.clientsHome, ownLauncherLog = self.ownLauncherLog,
+      out = function(text) self.out[#self.out + 1] = text end}
+  end
+  function w:go(argv) return main.run(argv or self:argv(), self:deps()) end
+  function w:reportText() return read(self.report .. '/report.txt') end
+  function w:output() return table.concat(self.out, '\n') end
+  function w:noStates()
+    local ok, listing = realSys.run({'find', self.stateDir, '-name', '*.state'})
+    return not ok or listing == ''
+  end
+  function w:unlocked()
+    local handle = main.lock(self.lockPath)
+    if handle then main.unlock(handle) end
+    return handle ~= nil
+  end
+  function w:protocol(role) return self.ctl.clients[role].protocol end
+  return w
+end
+
+local function lockTests()
+  local w = newWorld()
+  local handle = assert(main.lock(w.lockPath))
+  assert(main.lock(w.lockPath) == nil, 'a second open file description cannot take the lock')
+  local fd = handle.fd
+  local info = read('/proc/self/fdinfo/' .. fd)
+  local flags = tonumber(info:match('flags:%s*(%d+)'), 8)
+  assert(math.floor(flags / 0x80000) % 2 == 1, 'lock fd carries O_CLOEXEC')
+  local ok, out = realSys.run({'sh', '-c', 'test ! -e /proc/self/fd/' .. fd .. ' && echo closed'})
+  assert(ok and out == 'closed\n', 'a child never holds the lock')
+  main.unlock(handle)
+  assert(w:unlocked())
+
+  local held = assert(main.lock(w.lockPath))
+  eq(w:go(), 1)
+  contains(w:output(), 'Another playtest run is active.')
+  assert(w:noStates(), 'no state file for the loser')
+  eq(w:count('stage'), 0)
+  assert(w.ctl == nil)
+  main.unlock(held)
+  assert(w:unlocked())
+end
+
+local function validationTests()
+  local variants = {
+    {'--suite', 'bad name'}, {'--suite', 'bad-name'}, {'--sha', 'abc'}, {'--sha', 'v'},
+    {'--server-port', '0'}, {'--server-port', '65536'}, {'--server-port', 'x'}, {'--server-unit', 'bad unit'},
+    {'--stage-arg', 'a$(id)'}, {'--keep', '/tmp/elsewhere'}, {'--report', '/tmp/elsewhere'},
+    {'--server-log', '/tmp/elsewhere.log'}, {'--stage', '/bin/true'}, {'--checkout', '/nonexistent/checkout'},
+    {'--run', 'bad run'},
+  }
+  for _, variant in ipairs(variants) do
+    local w = newWorld()
+    local argv = w:argv()
+    local found = false
+    for i = 1, #argv - 1 do
+      if argv[i] == variant[1] then argv[i + 1], found = variant[2], true; break end
+    end
+    if not found then argv[#argv + 1], argv[#argv + 2] = variant[1], variant[2] end
+    eq(w:go(argv), 1, table.concat(variant, ' '))
+    eq(w:count('stage'), 0, 'stage ran for ' .. table.concat(variant, ' '))
+    assert(w.ctl == nil and #w.installs == 0)
+    assert(w:unlocked())
+  end
+  local w = newWorld()
+  eq(w:go({'bogus'}), 1)
+  eq(w:go({'suite', '--unknown', 'x'}), 1)
+  eq(w:go({'suite', '--run'}), 1)
+  local good = newWorld()
+  for _, sha in ipairs({COMMIT, 'v1.2.3', 'v2.0.0-rc.1+build'}) do
+    good = newWorld()
+    good.script = function(g) g:finish('you', {}, {}, 10) end
+    good.timed[1] = {at = 1, fn = function(g) g:finish('you', {{at = 1, kind = 'pass', name = 'a'}}, {you = {'a'}}) end}
+    eq(good:go(good:argv({'--sha', sha})), 0, sha)
+  end
+end
+
+local function stageTests()
+  local w = newWorld()
+  w.stage = function(self, argv, limit)
+    self:event('stage')
+    eq(limit, 900)
+    return false, '', 'timeout'
+  end
+  eq(w:go(), 1)
+  eq(w:count('stage'), 1)
+  eq(w:count('own-check'), 0)
+  eq(#w.installs, 0)
+  assert(w.ctl == nil and w:unlocked())
+  contains(w:output(), 'stage')
+  contains(w:reportText(), 'stage')
+  eq(#state.unfinished(w.stateDir), 0)
+
+  w = newWorld()
+  w.stage = function() return false, 'make: *** failed', 2 end
+  eq(w:go(), 1)
+  contains(w:output(), 'make: *** failed')
+  eq(#w.installs, 0)
+
+  w = newWorld()
+  w.stage = function(self)
+    self:event('stage')
+    sh('mkdir', '-p', self.keep)
+    write(self.keep .. '/COMMIT', COMMIT .. '\n')
+    return true, '', 0
+  end
+  eq(w:go(), 1)
+  eq(w:count('own-check'), 0)
+  eq(#w.installs, 0)
+  contains(w:output(), 'demo.lua')
+
+  w = newWorld({clients = '{"a":"own","b":"extra"'})
+  eq(w:go(), 1)
+  eq(w:count('server-ok'), 0)
+  eq(w:count('own-check'), 0)
+  eq(#w.installs, 0)
+  assert(w.ctl == nil)
+
+  w = newWorld({clients = '{"a":"extra"}'})
+  eq(w:go(), 1)
+  eq(#w.installs, 0)
+  assert(w.ctl == nil)
+
+  w = newWorld()
+  w.stage = function(self)
+    self:event('stage')
+    sh('mkdir', '-p', self.keep)
+    write(self.keep .. '/demo.lua', 'return {}\n')
+    return true, '', 0
+  end
+  eq(w:go(), 1)
+  eq(#w.installs, 0)
+  contains(w:output(), 'COMMIT')
+end
+
+local function gateTests()
+  for _, mode in ipairs({'suite', 'game'}) do
+    local w = newWorld({mode = mode})
+    w.serverOk = false
+    eq(w:go(), 1)
+    eq(w:count('server-ok'), 1)
+    eq(w:count('own-check'), 0, mode .. ' own-check')
+    eq(#w.installs, 0)
+    assert(w.ctl == nil, 'no client action for an unavailable server')
+    assert(w:unlocked())
+    eq(#state.unfinished(w.stateDir), 0)
+  end
+  local w = newWorld()
+  w.ownCheckFails = true
+  eq(w:go(), 1)
+  eq(#w.installs, 0)
+  assert(w.ctl == nil)
+  contains(w:output(), 'own game closed')
+
+  w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  w.checks.slot1 = false
+  eq(w:go(), 1)
+  eq(#w.installs, 0, 'no install before every extra passed its check')
+  assert(w.ctl == nil)
+end
+
+local function runTests()
+  local w = newWorld({clients = '{"driver":"own","guest":"extra"}'})
+  w.ctl = nil
+  w:at(2, function(self, ctl)
+    self.joined.driver, self.joined.guest = true, true
+    self:status('driver', {phase = 'joined', session = true, fps = 41.26})
+  end)
+  w:at(5, function(self)
+    self:putMeta('driver', {driver = {'a'}, guest = {'b'}}, 100)
+    self:putMeta('guest', {driver = {'a'}, guest = {'b'}}, 100)
+  end)
+  w:at(10, function(self)
+    self:putLines('guest', {{at = 10.1, kind = 'pass', name = 'b'}, {at = 10.4, kind = 'note', name = 'late note'}})
+    self:putLines('driver', {{at = 10.2, kind = 'pass', name = 'a'}, {at = 10.3, kind = 'summary', name = 'Summary: 1 PASS'}})
+  end)
+  w:at(11, function(self)
+    self:putOutcome('guest', 'completed')
+    self:putOutcome('driver', 'completed')
+  end)
+  eq(w:go(), 0)
+  local text = w:reportText()
+  local guestTag, driverTag = '[guest/' .. w.run .. '-guest-1]', '[driver/' .. w.run .. '-driver-1]'
+  contains(text, guestTag)
+  contains(text, driverTag)
+  contains(text, COMMIT)
+  contains(text, '41.3')
+  assert(text:find('PASS b', 1, true) < text:find('PASS a', 1, true), 'lines are ordered by at across roles')
+  assert(text:find('late note', 1, true) > text:find('PASS a', 1, true))
+  local order = {'stage', 'server-ok', 'own-check', 'check:slot1', 'install:own', 'install:slot1', 'start:driver', 'start:guest'}
+  local last = 0
+  for _, name in ipairs(order) do
+    local i = w:index(name)
+    assert(i and i > last, 'event order: ' .. name)
+    last = i
+  end
+  eq(w.installs[1].suites, w.keep)
+  eq(w.installs[1].root, w.ownRoot)
+  eq(w.installs[2].root, w.clientsHome .. '/slot1/current')
+  eq(w.ctlOpts.suite, 'demo')
+  eq(w.ctlOpts.run, w.run)
+  eq(w.ctlOpts.invocation, w.run)
+  eq(w.ctlOpts.serverPort, 30814)
+  eq(w.ctlOpts.serverUnit, 'test-server')
+  eq(w.ctlOpts.serverLog, w.serverLog)
+  eq(w.ctlOpts.clientsBin, w.clientsBin)
+  eq(w.ctlOpts.dir, w.report)
+  eq(w.ctlOpts.ownRoot, w.ownRoot)
+  eq(w.ctlOpts.clientsHome, w.clientsHome)
+  eq(#w.stops, 1)
+  eq(w.stops[1], 'slot1')
+  for _, role in ipairs({'driver', 'guest'}) do
+    assert(not exists(w:protocol(role) .. '/join.json'), role .. ' join request removed')
+    assert(not exists(w:protocol(role) .. '/mailbox.json'), role .. ' mailbox removed')
+  end
+  assert(w:unlocked())
+  eq(#state.unfinished(w.stateDir), 0)
+  assert(assert(state.open(w.stateDir, w.run)):isFinished())
+  local saved = assert(state.open(w.stateDir, w.run)):records()
+  eq(saved[1].kind, 'run')
+  eq(saved[1].value.report, w.report)
+  eq(saved[1].value.suite, 'demo')
+  eq(w.limits[1] or 900, 900)
+
+  w = newWorld()
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 0)
+  eq(w.ctlOpts.roles[1].role, 'you')
+  contains(w:reportText(), '[you/' .. w.run .. '-you-1]')
+
+  w = newWorld()
+  w:at(3, function(self)
+    self:putMeta('you', {you = {'a'}}, 100)
+    self:putOutcome('you', 'stopped')
+  end)
+  eq(w:go(), 1, 'stopped before the first check')
+  contains(w:reportText(), 'stopped')
+
+  w = newWorld()
+  w:at(3, function(self) self:finish('you', {{at = 3, kind = 'fail', name = 'a', detail = 'bad'}}, {you = {'a'}}) end)
+  eq(w:go(), 1, 'a failing check')
+  contains(w:reportText(), 'FAIL a: bad')
+
+  w = newWorld()
+  w:at(3, function(self) self:putMeta('you', {you = {'a'}}, 100); self:putLines('you', {{at = 3, kind = 'fail', name = 'a', detail = 'first'}}) end)
+  w:at(5, function(self) self:restart('you') end)
+  w:at(8, function(self) self:finish('you', {{at = 8, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 1, 'a FAIL in a restarted launch')
+  local text2 = w:reportText()
+  contains(text2, 'restarted')
+  contains(text2, 'FAIL a: first')
+  contains(text2, 'PASS a')
+
+  w = newWorld()
+  w:at(3, function(self) self:putMeta('you', {you = {'a'}}, 100); self:putLines('you', {{at = 3, kind = 'note', name = 'first launch'}}) end)
+  w:at(5, function(self) self:restart('you') end)
+  w:at(8, function(self) self:finish('you', {{at = 8, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 0, 'restarted then completed')
+  local text3 = w:reportText()
+  contains(text3, 'first launch')
+  contains(text3, '[you/' .. w.run .. '-you-2] PASS a')
+  eq(w:count('start:you'), 1)
+
+  w = newWorld()
+  w:at(3, function(self) self:putMeta('you', {you = {'a'}}, 100); self:putLines('you', {{at = 3, kind = 'pass', name = 'a'}}) end)
+  w:at(5, function(self) self:ended('you') end)
+  eq(w:go(), 1, 'ended')
+  contains(w:reportText(), 'ended')
+  contains(w:output(), 'game process ended')
+
+  w = newWorld()
+  w:at(3, function(self)
+    self:finish('you', {{at = 3, kind = 'pass', name = 'a'}}, {you = {'a'}})
+    self:ended('you')
+  end)
+  eq(w:go(), 0, 'a game that completed and then exited is not ended')
+  absent(w:reportText(), 'ended')
+  contains(w:reportText(), 'completed')
+
+  w = newWorld()
+  w:at(3, function(self) self:finish('you', {{at = 3, kind = 'note', name = 'a', detail = 'only a note'}}, {you = {'a'}}, 2000) end)
+  eq(w:go(), 1, 'a required check with only a note')
+  contains(w:reportText(), 'you: a')
+
+  w = newWorld()
+  w:at(10, function(self) self:putMeta('you', {you = {'a'}}, 2000) end)
+  eq(w:go(), 1)
+  assert(w.time >= 2609 and w.time <= 2650, 'deadline uses the published timeout sum: ' .. w.time)
+  contains(w:reportText(), 'deadline')
+
+  w = newWorld()
+  eq(w:go(), 1)
+  assert(w.time >= 900 and w.time <= 940, 'startup deadline is 900 s: ' .. w.time)
+  eq(#state.unfinished(w.stateDir), 0)
+  assert(not exists(w:protocol('you') .. '/mailbox.json'))
+
+  w = newWorld({clients = '{"driver":"own","guest":"extra"}'})
+  w:at(2, function(self)
+    self:putMeta('driver', {driver = {'a'}}, 100)
+    self:putLines('driver', {{at = 2, kind = 'pass', name = 'a'}})
+    self:putOutcome('driver', 'completed')
+    local old = {invocation = 'older-invocation'}
+    self:putMeta('guest', {guest = {'b'}}, 100, old)
+    self:putLines('guest', {{at = 2, kind = 'pass', name = 'stale check'}}, old)
+    self:putOutcome('guest', 'completed', old)
+    local other = {launch = 'another-launch'}
+    self:putLines('guest', {{at = 2, kind = 'pass', name = 'foreign launch'}}, other)
+    self:putOutcome('guest', 'completed', other)
+  end)
+  eq(w:go(), 1, 'old records from another invocation do not count')
+  absent(w:reportText(), 'stale check')
+  absent(w:reportText(), 'foreign launch')
+  assert(w.time >= 900, 'waited for the current outcome')
+end
+
+local function progressTests()
+  local w = newWorld()
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'visible'}}, {you = {'visible'}}) end)
+  eq(w:go(), 0)
+  contains(w:output(), 'visible')
+  contains(w:output(), w.report .. '/report.txt')
+end
+
+local function gameTests()
+  local w = newWorld({mode = 'game'})
+  w:at(2, function(self)
+    self.joined.you = true
+    self:status('you', {phase = 'joined', session = true})
+  end)
+  local answers = {}
+  w.curl = function(self, argv)
+    local body, url, maxTime
+    for i, v in ipairs(argv) do
+      if v == '--data' or v == '--data-raw' or v == '-d' then body = argv[i + 1] end
+      if v == '--max-time' then maxTime = argv[i + 1] end
+    end
+    url = argv[#argv]
+    eq(url, 'http://127.0.0.1:29292/mcp')
+    eq(maxTime, '5')
+    local request = assert(json.decode(body))
+    eq(request.jsonrpc, '2.0')
+    eq(request.method, 'tools/call')
+    eq(request.params.name, 'run_lua')
+    eq(request.params.arguments.code, 'return arcadePlaytestKit.identity().launch')
+    local launch = self:launch('you')
+    local text = self.time < 20 and 'another-launch' or launch
+    answers[#answers + 1] = text
+    return true, json.encode({jsonrpc = '2.0', id = request.id, result = {content = {{type = 'text', text = text}}, isError = false}}), 0
+  end
+  eq(w:go(), 0)
+  assert(#answers >= 2 and w.time >= 20 and w.time < 24, 'only this launch counts: ' .. w.time)
+  eq(w:count('install:own'), 1)
+  eq(w.installs[1].suites, nil)
+  eq(w.ctlOpts.suite, nil)
+  eq(#w.ctlOpts.roles, 1)
+  eq(w.ctlOpts.roles[1].role, 'you')
+  eq(w.ctlOpts.dir, w.checkout .. '/.playtest/' .. w.run)
+  eq(w:count('stop:slot1'), 0)
+  assert(not exists(w:protocol('you') .. '/mailbox.json'))
+  assert(not exists(w:protocol('you') .. '/join.json'))
+  assert(exists(w.checkout .. '/.playtest/' .. w.run .. '/report.txt'))
+  assert(w:unlocked())
+
+  w = newWorld({mode = 'game'})
+  w:at(2, function(self)
+    self.joined.you = true
+    self:status('you', {phase = 'joined', session = true})
+  end)
+  w.curl = function(self)
+    return true, json.encode({jsonrpc = '2.0', id = 1, result = {content = {{type = 'text', text = 'error: no extension'}}, isError = true}}), 0
+  end
+  eq(w:go(), 1)
+  assert(w.time >= 900)
+  contains(w:output(), 'joined')
+
+  w = newWorld({mode = 'game'})
+  w:at(2, function(self) self:status('you', {phase = 'waitGo', session = false}) end)
+  eq(w:go(), 1)
+  contains(w:output(), 'waitGo')
+  eq(w:count('curl'), 0, 'no identity check before the client has joined')
+
+  w = newWorld({mode = 'game'})
+  w:at(2, function(self)
+    self.joined.you = true
+    self:status('you', {phase = 'joined', session = true})
+  end)
+  w.curl = function(self) return true, 'not json at all', 0 end
+  eq(w:go(), 1, 'garbage and empty answers never count')
+
+  w = newWorld({mode = 'game'})
+  w:at(2, function(self)
+    self.joined.you = true
+    self:status('you', {phase = 'joined', session = true})
+  end)
+  w.curl = function() return true, json.encode({jsonrpc = '2.0', id = 1, result = {content = {{type = 'text', text = 'x'}}, isError = false}}), 0 end
+  w.script = nil
+  w:at(6, function(self, ctl)
+    ctl.failed = 'you: second port ownership failed on port 4445'
+    ctl.over = true
+    ctl.clients.you.leaveNow = true
+  end)
+  w:at(11, function(self) self:status('you', {phase = 'left', session = false}) end)
+  eq(w:go(), 1)
+  assert(w.time >= 11 and w.time < 16, 'waits for the session to end, not for the full window: ' .. w.time)
+  local list, leaving = w.published.you, 0
+  for _, item in ipairs(list) do
+    if item.leaveNow and item.session == true then leaving = leaving + 1 end
+  end
+  assert(leaving >= 8, 'leaveNow published repeatedly while the session lasts: ' .. leaving)
+  assert(list[#list].leaveNow == true and list[#list].session == false)
+  assert(not exists(w:protocol('you') .. '/mailbox.json') and not exists(w:protocol('you') .. '/join.json'))
+  contains(w:output(), 'second port ownership failed')
+
+  w = newWorld({mode = 'game'})
+  w:at(2, function(self, ctl)
+    ctl.failed = 'you: second port ownership failed on port 4445'
+    ctl.over = true
+    ctl.clients.you.leaveNow = true
+  end)
+  w:at(2, function(self) self:status('you', {phase = 'joined', session = true}) end)
+  eq(w:go(), 1)
+  assert(w.time >= 32 and w.time < 36, 'gives up after 30 s: ' .. w.time)
+  assert(not exists(w:protocol('you') .. '/mailbox.json'))
+end
+
+local function ownerDeadlineTests()
+  local w = newWorld()
+  w.onStart = function(self, ctl, c)
+    if c.role == 'you' then c.job = {pid = 4242, command = 'own-start', path = self.dir .. '/job.log'} end
+  end
+  w.onKill = function(self, argv)
+    eq(argv[2], '-s')
+    eq(argv[3], 'KILL')
+    eq(argv[4], '--')
+    eq(argv[5], '-4242')
+    self.ctl.clients.you.job = nil
+    self.ctl.failed = 'you: own-start failed: killed'
+    self.ctl.over = true
+  end
+  eq(w:go(), 1)
+  eq(w:count('kill'), 1)
+  assert(w.time >= 180 and w.time < 250, 'hung own-start killed at its limit: ' .. w.time)
+  contains(w:output(), 'own-start failed')
+
+  w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  w:at(2, function(self, ctl)
+    ctl.clients.b.pending = {id = 'b-1', kind = 'leave'}
+    ctl.clients.b.leaveNow = true
+  end)
+  w:at(110, function(self)
+    self:finish('a', {{at = 110, kind = 'pass', name = 'x'}}, {a = {'x'}})
+    self:finish('b', {{at = 110, kind = 'pass', name = 'y'}}, {b = {'y'}})
+  end)
+  local failedAt
+  w:at(50, function(self, ctl) assert(ctl.clients.b.pending, 'still pending at 50 s') end)
+  w.script = function(self, ctl)
+    if not failedAt and ctl.requests['b-1'] then failedAt = self.time end
+  end
+  eq(w:go(), 0)
+  assert(failedAt and failedAt >= 59 and failedAt < 100, 'leave for a client that is not joined expires: ' .. tostring(failedAt))
+  eq(w.ctl.requests['b-1'].state, 'failed')
+  assert(w.ctl.requests['b-1'].error:find('timed out', 1, true))
+  eq(w.ctl.clients.b.pending, nil)
+  eq(w.ctl.clients.b.leaveNow, false)
+
+  w = newWorld()
+  w:at(2, function(self, ctl) ctl.clients.you.pending = {id = 'y-1', kind = 'rejoin'} end)
+  eq(w:go(), 1)
+  assert(w.time >= 300 and w.time < 350, 'a stuck rejoin fails the run: ' .. w.time)
+  eq(w.ctl.requests['y-1'].state, 'failed')
+  contains(w:output(), 'timed out')
+
+  w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  w.tickError = 3
+  eq(w:go(), 1)
+  contains(w:output(), 'boom')
+  assert(not exists(w:protocol('a') .. '/mailbox.json') and not exists(w:protocol('b') .. '/mailbox.json'))
+  eq(#w.stops, 1)
+  eq(#state.unfinished(w.stateDir), 0)
+  assert(w:unlocked())
+  contains(w:reportText(), 'boom')
+
+  w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  w.tickError, w.tickErrorAlways = 3, true
+  eq(w:go(), 1)
+  assert(not exists(w:protocol('a') .. '/mailbox.json'))
+  assert(not exists(w:protocol('b') .. '/join.json'))
+  eq(#w.stops, 1)
+  eq(#state.unfinished(w.stateDir), 0)
+  assert(w.time < 200, 'cleanup stays bounded when every tick fails: ' .. w.time)
+end
+
+local function logTests()
+  local w = newWorld({clients = '{"driver":"own","guest":"extra"}'})
+  w.launcherOffset = 4
+  w.onStart = function(self, ctl, c)
+    if c.role == 'driver' then
+      write(self.ownRoot .. '/beamng.log', 'old game line\nI|arcade-kit|launch ' .. c.launch .. '\nmine\n')
+      write(self.ownLauncherLog, 'old\nthis launch\n')
+    end
+  end
+  w:at(5, function(self) self:restart('guest') end)
+  w:at(6, function(self)
+    write(self.clientsHome .. '/slot1/current/beamng.log', 'guest second game log\n')
+    write(self.clientsHome .. '/slot1/launcher/Launcher.log', 'guest second launcher log\n')
+    self:finish('driver', {{at = 6, kind = 'pass', name = 'a'}}, {driver = {'a'}})
+    self:finish('guest', {{at = 6.1, kind = 'pass', name = 'b'}}, {guest = {'b'}})
+  end)
+  eq(w:go(), 0)
+  local first, second = w.run .. '-guest-1', w.run .. '-guest-2'
+  local logs = w.report .. '/logs/'
+  eq(read(logs .. 'guest-' .. first .. '/beamng.log'), 'final game line ' .. first .. '\n')
+  eq(read(logs .. 'guest-' .. first .. '/Launcher.log'), 'final launcher line ' .. first .. '\n')
+  eq(read(logs .. 'guest-' .. second .. '/beamng.log'), 'guest second game log\n')
+  eq(read(logs .. 'guest-' .. second .. '/Launcher.log'), 'guest second launcher log\n')
+  local own = w.run .. '-driver-1'
+  eq(read(logs .. 'driver-' .. own .. '/beamng.log'), 'I|arcade-kit|launch ' .. own .. '\nmine\n')
+  eq(read(logs .. 'driver-' .. own .. '/Launcher.log'), 'this launch\n')
+  eq(read(w.ownRoot .. '/beamng.log'):sub(1, 3), 'old', 'the maintainer log is only read')
+
+  w = newWorld()
+  w.launcherOffset = 100
+  w.onStart = function(self, ctl, c)
+    write(self.ownRoot .. '/beamng.log', 'I|arcade-kit|launch ' .. c.launch .. '\n')
+    write(self.ownLauncherLog, 'rewritten\nlauncher\n')
+  end
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 0)
+  eq(read(w.report .. '/logs/you-' .. w.run .. '-you-1/Launcher.log'), 'rewritten\nlauncher\n',
+    'a launcher log shorter than the recorded offset is copied from its start')
+end
+
+local function shotThroughMain()
+  local w = newWorld()
+  w:at(2, function(self)
+    local c = self.ctl.clients.you
+    local capture = c.root .. '/screenshots/arcade-playtest/' .. self.run
+    sh('mkdir', '-p', capture)
+    write(capture .. '/' .. c.launch .. '-1.png', 'FIRST')
+    write(capture .. '/' .. c.launch .. '-2.png', 'SECOND')
+    write(capture .. '/unlisted.png', 'KEEP')
+    local rel = 'screenshots/arcade-playtest/' .. self.run .. '/' .. c.launch
+    self:finish('you', {
+      {at = 2, kind = 'look', name = 'hud', detail = 'is the HUD visible?', shot = rel .. '-1.png'},
+      {at = 2.1, kind = 'look', name = 'hud', detail = 'is the HUD still visible?', shot = rel .. '-2.png'},
+    }, {})
+  end)
+  eq(w:go(), 0, 'LOOK lines do not change the exit status')
+  local launch = w.run .. '-you-1'
+  eq(read(w.report .. '/shots/you-' .. launch .. '-1.png'), 'FIRST')
+  eq(read(w.report .. '/shots/you-' .. launch .. '-2.png'), 'SECOND')
+  eq(read(w.ownRoot .. '/screenshots/arcade-playtest/' .. w.run .. '/unlisted.png'), 'KEEP')
+  assert(not exists(w.ownRoot .. '/screenshots/arcade-playtest/' .. w.run .. '/' .. launch .. '-1.png'))
+  local text = w:reportText()
+  contains(text, 'For the maintainer to skim:')
+  contains(text, 'not reviewed')
+  contains(text, 'is the HUD still visible?')
+end
+
+local function recoveryTests()
+  local function journalled(w, run, opts)
+    opts = opts or {}
+    local rdir = w.dir .. '/recovered-report'
+    local rootA, rootB = w.dir .. '/own', w.dir .. '/clients/slot1/current'
+    local pA, pB = rootA .. '/settings/arcade-playtest', rootB .. '/settings/arcade-playtest'
+    sh('mkdir', '-p', pA, pB, w.dir .. '/old-launch-dir')
+    write(pA .. '/join.json', '{}')
+    write(pA .. '/mailbox.json', '{}')
+    write(pB .. '/join.json', '{}')
+    write(pB .. '/mailbox.json', '{}')
+    write(w.dir .. '/keepme.txt', 'must survive')
+    local line = function(role, launch, name, kind, at)
+      return json.encode({run = run, launch = launch, invocation = run, at = w.epoch + at, kind = kind, name = name}) .. '\n'
+    end
+    write(pA .. '/demo.lines.jsonl', line('driver', run .. '-driver-1', 'before the kill', 'pass', 1))
+    write(w.dir .. '/old-launch-dir/demo.lines.jsonl', line('guest', run .. '-guest-1', 'archived line', 'fail', 2))
+    local st = state.new(w.stateDir, run)
+    st:record('run', {mode = 'suite', suite = 'demo', report = rdir, keep = w.keep, checkout = w.checkout})
+    st:record('run', {commit = COMMIT})
+    st:record('unit', 'arcade-playtest-' .. run .. '-slot1-game.service')
+    st:record('unit', 'arcade-playtest-' .. run .. '-slot1-launcher.service')
+    st:record('client', {role = 'driver', name = 'own', launch = run .. '-driver-1', dir = w.dir .. '/d1', root = rootA})
+    st:record('client', {role = 'guest', name = 'slot1', launch = run .. '-guest-1', dir = w.dir .. '/old-launch-dir', root = rootB})
+    st:record('client', {role = 'guest', launch = run .. '-guest-1', dir = w.dir .. '/old-launch-dir', outcome = 'restarted'})
+    for _, p in ipairs({pA, pB}) do
+      st:record('file', p .. '/join.json')
+      st:record('file', p .. '/mailbox.json')
+    end
+    st:record('file', w.dir .. '/keepme.txt')
+    return st, rdir, pA, pB
+  end
+
+  local w = newWorld()
+  journalled(w, 'earlier-run')
+  w.script = nil
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 0)
+  local stopGame, stage = w:index('systemctl-stop:arcade-playtest-earlier-run-slot1-game.service'), w:index('stage')
+  assert(stopGame and stage and stopGame < stage, 'an earlier unfinished run is recovered before staging')
+  assert(w:index('systemctl-stop:arcade-playtest-earlier-run-slot1-launcher.service'))
+  assert(assert(state.open(w.stateDir, 'earlier-run')):isFinished())
+  local interrupted = read(w.dir .. '/recovered-report/report.txt')
+  contains(interrupted, 'interrupted')
+  contains(interrupted, 'before the kill')
+  contains(interrupted, 'archived line')
+  contains(interrupted, '[guest/earlier-run-guest-1]')
+  contains(interrupted, COMMIT)
+  eq(read(w.dir .. '/keepme.txt'), 'must survive', 'only join and mailbox files are removed')
+
+  w = newWorld()
+  local _, rdir, pA, pB = journalled(w, 'solo')
+  eq(w:go({'--recover', 'solo'}), 0)
+  assert(not exists(pA .. '/join.json') and not exists(pA .. '/mailbox.json'))
+  assert(not exists(pB .. '/join.json') and not exists(pB .. '/mailbox.json'))
+  eq(w:count('systemctl-stop:arcade-playtest-solo-slot1-game.service'), 1)
+  eq(w:count('systemctl-stop:arcade-playtest-solo-slot1-launcher.service'), 1)
+  contains(read(rdir .. '/report.txt'), 'interrupted')
+  assert(assert(state.open(w.stateDir, 'solo')):isFinished())
+  eq(w:count('stage'), 0)
+  local before = #w.events
+  eq(w:go({'--recover', 'solo'}), 0)
+  eq(#w.events, before, 'a finished run is left alone')
+  eq(w:go({'--recover', 'never-existed'}), 0)
+  eq(#w.events, before, 'no state file, no action')
+  assert(w:unlocked())
+
+  w = newWorld()
+  local _, rdir2, qA, qB = journalled(w, 'live')
+  local held = assert(main.lock(w.lockPath))
+  eq(w:go({'--recover', 'live'}), 0)
+  eq(#w.events, 0, 'recovery next to an active run changes nothing')
+  assert(exists(qA .. '/join.json') and exists(qA .. '/mailbox.json') and exists(qB .. '/mailbox.json'))
+  assert(not assert(state.open(w.stateDir, 'live')):isFinished())
+  assert(not exists(rdir2 .. '/report.txt'))
+  main.unlock(held)
+  eq(w:go({'--recover'}), 1)
+end
+
+local function reportTests()
+  local function make(name, declared)
+    local dir = tmp .. '/report-' .. name
+    local rep = report.new{dir = dir, suite = 'demo', commit = COMMIT, roles = declared or {{role = 'a'}, {role = 'b'}}}
+    return rep, dir
+  end
+  local function rec(kind, name, at, extra)
+    local r = {kind = kind, name = name, at = 1800000000 + at, run = 'r', invocation = 'i'}
+    for k, v in pairs(extra or {}) do r[k] = v end
+    return r
+  end
+  local meta = {required = {a = {'x'}, b = {'y'}}, timeoutSum = 10}
+  local function code(rep) return (rep:exitCode()) end
+
+  local rep = make('pass')
+  rep:addLaunch('a', 'L-a-1', {rec('pass', 'x', 1)}, 'completed', meta)
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2)}, 'completed', meta)
+  eq(code(rep), 0)
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2)}, 'stopped', meta)
+  eq(code(rep), 1, 'stopped')
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2)}, nil, meta)
+  eq(code(rep), 1, 'a missing outcome')
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2)}, 'ended', meta)
+  eq(code(rep), 1, 'ended')
+
+  rep = make('two')
+  rep:addLaunch('a', 'L-a-1', {rec('pass', 'x', 1)}, 'completed', meta)
+  eq(code(rep), 1, 'a declared role that never ran')
+
+  rep = make('earlier')
+  rep:addLaunch('a', 'L-a-1', {rec('note', 'x', 1)}, 'stopped', meta)
+  rep:addLaunch('a', 'L-a-2', {rec('pass', 'x', 3)}, 'completed', meta)
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2)}, 'completed', meta)
+  eq(code(rep), 1, 'an earlier launch must be completed or restarted')
+  rep:addLaunch('a', 'L-a-1', {rec('note', 'x', 1)}, 'restarted', meta)
+  eq(code(rep), 0)
+  rep:addLaunch('a', 'L-a-1', {rec('fail', 'z', 1)}, 'restarted', meta)
+  eq(code(rep), 1, 'a FAIL anywhere')
+  rep:addLaunch('a', 'L-a-1', {rec('skip', 'z', 1), rec('look', 'l', 1)}, 'restarted', meta)
+  eq(code(rep), 0, 'SKIP and LOOK do not fail the run')
+
+  rep = make('note')
+  rep:addLaunch('a', 'L-a-1', {rec('note', 'x', 1)}, 'completed', meta)
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2)}, 'completed', meta)
+  eq(code(rep), 1, 'a required check with only a note')
+  local _, problems = rep:exitCode()
+  assert(table.concat(problems, '\n'):find('a: x', 1, true))
+  rep:addLaunch('a', 'L-a-1', {rec('note', 'x', 1)}, 'completed', nil)
+  eq(code(rep), 1, 'no published metadata for a completed launch')
+
+  rep = make('failure')
+  rep:addLaunch('a', 'L-a-1', {rec('pass', 'x', 1)}, 'completed', meta)
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2)}, 'completed', meta)
+  rep:setFailure('second port ownership failed')
+  eq(code(rep), 1)
+  rep:write()
+  contains(read(tmp .. '/report-failure/report.txt'), 'second port ownership failed')
+
+  rep = make('interrupt')
+  rep:addLaunch('a', 'L-a-1', {rec('pass', 'x', 1)}, 'completed', meta)
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2)}, 'completed', meta)
+  rep:setInterrupted()
+  eq(code(rep), 1)
+  rep:write()
+  contains(read(tmp .. '/report-interrupt/report.txt'), 'interrupted')
+
+  rep = make('game', {{role = 'you'}})
+  rep:addLaunch('you', 'L-you-1', {}, nil, nil)
+  rep:setGame{joined = true, matched = true, phase = 'joined'}
+  eq(code(rep), 0)
+  rep:setGame{joined = true, matched = false, phase = 'joined'}
+  eq(code(rep), 1)
+  rep:setGame{joined = false, matched = true, phase = 'waitGo'}
+  eq(code(rep), 1)
+
+  rep = make('text')
+  rep:addLaunch('b', 'L-b-1', {rec('pass', 'y', 2), rec('look', 'screen', 4, {detail = 'is it red?', shot = 'x.png'})}, 'completed', meta)
+  rep:addLaunch('a', 'L-a-1', {rec('fail', 'x', 1, {detail = 'wrong'}), rec('summary', 'Summary: 0 PASS, 1 FAIL, 0 SKIP', 5)}, 'completed', meta)
+  rep:fps(37.5)
+  rep:write()
+  local text = read(tmp .. '/report-text/report.txt')
+  assert(text:find('[a/L-a-1] FAIL x: wrong', 1, true) < text:find('[b/L-b-1] PASS y', 1, true))
+  contains(text, '37.5')
+  contains(text, COMMIT)
+  contains(text, 'a: 0 PASS, 1 FAIL, 0 SKIP, 0 LOOK')
+  contains(text, 'b: 1 PASS, 0 FAIL, 0 SKIP, 1 LOOK')
+  contains(text, 'overall: 1 PASS, 1 FAIL, 0 SKIP, 1 LOOK')
+  contains(text, 'For the maintainer to skim:')
+  contains(text, 'is it red?')
+  contains(text, 'not reviewed')
+
+  local logs = tmp .. '/report-logs-src'
+  sh('mkdir', '-p', logs)
+  write(logs .. '/beamng.log', 'game')
+  write(logs .. '/Launcher.log', 'launcher')
+  rep = make('logs')
+  rep:addLaunch('a', 'L-a-1', {}, 'completed', meta, logs)
+  eq(read(tmp .. '/report-logs/logs/a-L-a-1/beamng.log'), 'game')
+  eq(read(tmp .. '/report-logs/logs/a-L-a-1/Launcher.log'), 'launcher')
+end
+
+local function shotTests()
+  local function setup(name)
+    local root = tmp .. '/shot-' .. name .. '/client'
+    local capture = root .. '/screenshots/arcade-playtest/r1'
+    local outside = tmp .. '/shot-' .. name .. '/outside'
+    sh('mkdir', '-p', capture, outside)
+    write(outside .. '/secret.png', 'SECRET')
+    local rep, dir = nil, tmp .. '/shot-' .. name .. '/report'
+    rep = report.new{dir = dir, suite = 'demo', roles = {{role = 'a'}}}
+    return rep, root, capture, outside, dir
+  end
+  local function look(name, shot, at)
+    return {kind = 'look', name = name, detail = 'q', shot = shot, at = 1800000000 + (at or 1), run = 'r1', invocation = 'i'}
+  end
+  local rel = 'screenshots/arcade-playtest/r1/'
+
+  local rep, root, capture, outside, dir = setup('plain')
+  write(capture .. '/L-1.png', 'ONE')
+  write(capture .. '/L-2.png', 'TWO')
+  write(capture .. '/other.png', 'NOT LISTED')
+  rep:addLaunch('a', 'L', {look('same', rel .. 'L-1.png', 1), look('same', rel .. 'L-2.png', 2)}, 'completed', {required = {}})
+  local moved = rep:collectShots(root, 'r1', 'a')
+  eq(moved, 2)
+  eq(read(dir .. '/shots/a-L-1.png'), 'ONE')
+  eq(read(dir .. '/shots/a-L-2.png'), 'TWO')
+  assert(not exists(capture .. '/L-1.png') and not exists(capture .. '/L-2.png'))
+  eq(read(capture .. '/other.png'), 'NOT LISTED')
+  rep:write()
+  contains(read(dir .. '/report.txt'), 'shots/a-L-1.png')
+
+  rep, root, capture, outside, dir = setup('missing')
+  rep:addLaunch('a', 'L', {look('pending', rel .. 'L-1.png')}, 'completed', {required = {}})
+  eq(rep:collectShots(root, 'r1', 'a'), 0, 'a capture whose file is not there is never moved')
+  rep:write()
+  contains(read(dir .. '/report.txt'), 'no screenshot')
+
+  rep, root, capture, outside, dir = setup('link')
+  sh('ln', '-s', outside .. '/secret.png', capture .. '/L-1.png')
+  rep:addLaunch('a', 'L', {look('linked', rel .. 'L-1.png')}, 'completed', {required = {}})
+  eq(rep:collectShots(root, 'r1', 'a'), 0)
+  eq(read(outside .. '/secret.png'), 'SECRET')
+  assert(not exists(dir .. '/shots/a-L-1.png'))
+
+  rep, root, capture, outside, dir = setup('escape')
+  write(capture .. '/L-1.png', 'ONE')
+  rep:addLaunch('a', 'L', {look('dots', rel .. '../../../../outside/secret.png'), look('abs', outside .. '/secret.png'),
+    look('wrong run', 'screenshots/arcade-playtest/other/L-1.png')}, 'completed', {required = {}})
+  eq(rep:collectShots(root, 'r1', 'a'), 0)
+  eq(read(outside .. '/secret.png'), 'SECRET')
+  eq(read(capture .. '/L-1.png'), 'ONE')
+
+  rep, root, capture, outside, dir = setup('shotslink')
+  write(capture .. '/L-1.png', 'ONE')
+  sh('mkdir', '-p', dir)
+  sh('ln', '-s', outside, dir .. '/shots')
+  rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
+  local result, reason = rep:collectShots(root, 'r1', 'a')
+  assert(not result and reason, 'a symlinked shots folder is refused')
+  eq(read(capture .. '/L-1.png'), 'ONE')
+  local ok, listing = realSys.run({'find', outside, '-type', 'f'})
+  eq(listing, outside .. '/secret.png\n')
+
+  rep, root, capture, outside, dir = setup('reportlink')
+  write(capture .. '/L-1.png', 'ONE')
+  local linkedDir = tmp .. '/shot-reportlink/linked-report'
+  sh('ln', '-s', outside, linkedDir)
+  rep = report.new{dir = linkedDir, suite = 'demo', roles = {{role = 'a'}}}
+  rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
+  result, reason = rep:collectShots(root, 'r1', 'a')
+  assert(not result and reason, 'a symlinked report folder is refused')
+  eq(read(capture .. '/L-1.png'), 'ONE')
+  assert(not exists(outside .. '/shots/a-L-1.png'))
+
+  rep, root, capture, outside, dir = setup('capturelink')
+  sh('rm', '-rf', '--', capture)
+  write(outside .. '/L-1.png', 'OUTSIDE')
+  sh('ln', '-s', outside, capture)
+  rep:addLaunch('a', 'L', {look('x', rel .. 'L-1.png')}, 'completed', {required = {}})
+  result, reason = rep:collectShots(root, 'r1', 'a')
+  assert(not result and reason, 'a capture folder resolving outside the client root is refused')
+  eq(read(outside .. '/L-1.png'), 'OUTSIDE')
+  assert(not exists(dir .. '/shots/a-L-1.png'))
+
+  rep, root, capture, outside, dir = setup('roles')
+  write(capture .. '/Lb-1.png', 'FOR B')
+  rep:addLaunch('a', 'La', {look('x', rel .. 'Lb-1.png')}, 'completed', {required = {}})
+  rep:addLaunch('b', 'Lb', {look('x', rel .. 'Lb-1.png')}, 'completed', {required = {}})
+  eq(rep:collectShots(root, 'r1', 'b'), 1)
+  eq(read(dir .. '/shots/b-Lb-1.png'), 'FOR B')
+  assert(not exists(dir .. '/shots/a-La-1.png'))
+end
+
+lockTests()
+local ok, err = xpcall(function()
+  validationTests()
+  stageTests()
+  gateTests()
+  runTests()
+  progressTests()
+  gameTests()
+  ownerDeadlineTests()
+  logTests()
+  shotThroughMain()
+  recoveryTests()
+  reportTests()
+  shotTests()
+end, debug.traceback)
+sh('rm', '-rf', '--', tmp)
+assert(ok, err)
+print('conductor main checks passed')

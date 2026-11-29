@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+unset CDPATH
+
+(($# >= 5)) && [[ $3 == -- ]] || { echo 'usage: service-run <run> <checkout> -- <luajit> <main.lua> [<argument>...]' >&2; exit 2; }
+[[ -n ${ARCADE_BASE:-} && $ARCADE_BASE == /* ]] || { echo 'service-run: ARCADE_BASE must be an absolute path' >&2; exit 2; }
+run=$1 checkout=$2
+shift 3
+[[ $run =~ ^[A-Za-z0-9_-]+$ ]] || { echo 'service-run: invalid run name' >&2; exit 2; }
+
+quote_words() {
+  "$1" - "$ARCADE_BASE" "${@:2}" <<'LUA'
+package.path = arg[1] .. '/probes/playtest/conductor/?.lua;' .. package.path
+local sys = require('sys')
+for i = 2, #arg do io.write(sys.systemdQuote(arg[i]), '\0') end
+LUA
+}
+
+mapfile -d '' -t quoted < <(quote_words "$1" "$1" "$2" --recover "$run")
+((${#quoted[@]} == 4)) || { echo 'service-run: cannot quote the recovery command' >&2; exit 2; }
+recover="ExecStopPost=${quoted[0]} ${quoted[1]} ${quoted[2]} ${quoted[3]}"
+
+command_words=("${@//\$/\$\$}")
+environment=(--setenv="ARCADE_BASE=$ARCADE_BASE" --setenv=PLAYTEST=1)
+[[ -z ${SHA:-} ]] || environment+=(--setenv="SHA=$SHA")
+
+exec systemd-run --user --collect --pty --wait --unit="arcade-playtest-$run" \
+  --working-directory="$checkout" --setenv=ARCADE_TEST_MODE= --setenv=ARCADE_PASSWD_HOME= \
+  "${environment[@]}" -p "$recover" -- "${command_words[@]}"

@@ -1,0 +1,720 @@
+local source = debug.getinfo(1, 'S').source
+local here = source:match('^@(.*)/[^/]*$') or '.'
+for _, entry in ipairs({here .. '/?.lua', here .. '/../client/lua/ge/extensions/?.lua'}) do
+  if not package.path:find(entry, 1, true) then package.path = entry .. ';' .. package.path end
+end
+
+local ffi = require('ffi')
+local bit = require('bit')
+local realSys = require('sys')
+local realFiles = require('files')
+local realState = require('state')
+local realRoles = require('roles')
+local realOwnership = require('ownership')
+local realClientctl = require('clientctl')
+local realReport = require('report')
+local json = require('json')
+
+ffi.cdef[[
+int flock(int fd, int operation);
+]]
+
+local M, C = {}, ffi.C
+local EWOULDBLOCK = 11
+local MCP_URL = 'http://127.0.0.1:29292/mcp'
+local IDENTITY_CODE = 'return arcadePlaytestKit.identity().launch'
+local STARTUP_SECONDS, STAGE_SECONDS, TAIL_SECONDS = 900, 900, 600
+local TICK_SECONDS = 0.5
+local jobLimits = {prepare = 120, start = 180, ['own-start'] = 180, stop = 120, ['own-stop'] = 120}
+
+function M.lock(path)
+  local fd = C.open(path, bit.bor(2, 0x40, 0x80000), ffi.new('unsigned int', 384))
+  if fd < 0 then error(path .. ': ' .. ffi.string(C.strerror(ffi.errno())), 2) end
+  if C.flock(fd, bit.bor(2, 4)) < 0 then
+    local err = ffi.errno()
+    C.close(fd)
+    if err == EWOULDBLOCK then return nil end
+    error(path .. ': ' .. ffi.string(C.strerror(err)), 2)
+  end
+  return {fd = fd}
+end
+
+function M.unlock(handle) C.close(handle.fd) end
+
+local function readAll(path)
+  local f, err, code = io.open(path, 'rb')
+  if not f and code == 2 then return nil end
+  assert(f, err)
+  local text = assert(f:read('*a'))
+  assert(f:close())
+  return text
+end
+
+local function exists(path)
+  local f = io.open(path, 'rb')
+  if f then f:close() end
+  return f ~= nil
+end
+
+local function startsWith(text, prefix) return text:sub(1, #prefix) == prefix end
+
+local function tail(text, limit)
+  text = text:gsub('%s+$', '')
+  if #text > limit then return '...' .. text:sub(-limit) end
+  return text
+end
+
+local valueOptions = {['--run'] = 'run', ['--suite'] = 'suite', ['--checkout'] = 'checkout', ['--keep'] = 'keep',
+  ['--report'] = 'report', ['--server-port'] = 'serverPort', ['--server-unit'] = 'serverUnit',
+  ['--server-log'] = 'serverLog', ['--stage'] = 'stage', ['--sha'] = 'sha'}
+
+local function parse(argv)
+  local mode = argv[1]
+  if mode == '--recover' then
+    if #argv ~= 2 then return nil, 'usage: main.lua --recover <run>' end
+    return {mode = 'recover', run = argv[2]}
+  end
+  if mode ~= 'suite' and mode ~= 'game' then return nil, 'usage: main.lua suite|game|--recover ...' end
+  local a = {mode = mode, stageArgs = {}}
+  local seen = {}
+  local i = 2
+  while i <= #argv do
+    local name, value = argv[i], argv[i + 1]
+    if value == nil then return nil, name .. ': missing value' end
+    if name == '--stage-arg' then
+      a.stageArgs[#a.stageArgs + 1] = value
+    elseif valueOptions[name] then
+      if seen[name] then return nil, name .. ': given twice' end
+      seen[name] = true
+      a[valueOptions[name]] = value
+    else
+      return nil, 'unknown option: ' .. name
+    end
+    i = i + 2
+  end
+  return a
+end
+
+local function resolvePath(sys, path)
+  local ok, out = sys.run({'realpath', '-m', '--', path})
+  if ok then return (out:match('^([^\n]*)')) end
+end
+
+local function validate(a, sys)
+  local function check(condition, message) if not condition then return message end end
+  for name, value in pairs(a) do
+    if type(value) == 'string' and value:find('$(', 1, true) then return name .. ': contains $(' end
+  end
+  for _, value in ipairs(a.stageArgs) do
+    if value:find('$(', 1, true) then return '--stage-arg: contains $(' end
+  end
+  local bad = check(a.run and a.run:match('^[A-Za-z0-9_-]+$'), 'invalid run name')
+    or check(a.serverUnit and a.serverUnit:match('^[A-Za-z0-9_.-]+$'), 'invalid server unit')
+    or check(a.serverPort and a.serverPort:match('^%d+$') and tonumber(a.serverPort) >= 1 and tonumber(a.serverPort) <= 65535,
+      'invalid server port')
+    or check(a.checkout and a.checkout:sub(1, 1) == '/' and sys.run({'test', '-d', a.checkout}), 'checkout is not an existing directory')
+    or check(a.serverLog, 'missing --server-log')
+  if bad then return bad end
+  local checkout = resolvePath(sys, a.checkout)
+  local function inside(name, path)
+    if not path or path:sub(1, 1) ~= '/' then return name .. ': expected an absolute path' end
+    local resolved = resolvePath(sys, path)
+    if not resolved or not startsWith(resolved, checkout .. '/') then return name .. ': outside the checkout' end
+  end
+  if a.mode == 'game' then
+    if a.suite or a.keep or a.report or a.stage or a.sha or #a.stageArgs > 0 then
+      return 'suite options are not valid in game mode'
+    end
+    return inside('--server-log', a.serverLog)
+  end
+  bad = check(a.suite and a.suite:match('^[A-Za-z0-9_]+$'), 'invalid suite name')
+    or check(a.sha == nil or a.sha:match('^%x+$') and #a.sha == 40 and a.sha == a.sha:lower()
+      or a.sha:match('^v[0-9][0-9A-Za-z.+-]*$'), 'invalid --sha')
+  if bad then return bad end
+  return inside('--stage', a.stage) or inside('--keep', a.keep) or inside('--report', a.report)
+    or inside('--server-log', a.serverLog)
+end
+
+local function accountHome(sys)
+  if os.getenv('ARCADE_TEST_MODE') == '1' then
+    local home = os.getenv('ARCADE_PASSWD_HOME')
+    if home and home ~= '' then return home end
+  end
+  local ok, uid = sys.run({'id', '-u'})
+  assert(ok, uid)
+  local found, account = sys.run({'getent', 'passwd', assert(uid:match('^(%d+)'))})
+  assert(found, account)
+  local home = assert(account:match('^[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:(/[^:]*):'))
+  return home
+end
+
+local function defaults()
+  local sys = realSys
+  local base = os.getenv('ARCADE_BASE')
+  assert(base and base:sub(1, 1) == '/', 'ARCADE_BASE must be an absolute path')
+  local home = accountHome(sys)
+  local stateRoot
+  if os.getenv('ARCADE_TEST_MODE') == '1' then stateRoot = os.getenv('ARCADE_PLAYTEST_STATE') end
+  if not stateRoot or stateRoot == '' then stateRoot = home .. '/.local/state/arcade-playtest' end
+  local own = os.getenv('ARCADE_OWN_USER')
+  local clients = os.getenv('ARCADE_CLIENTS_HOME')
+  return {sys = sys, files = realFiles, state = realState, roles = realRoles,
+    ownership = realOwnership.new{sys = sys}, clientctl = realClientctl, report = realReport,
+    base = base, lockPath = stateRoot .. '/lock', stateDir = stateRoot .. '/runs',
+    ownRoot = (own and own ~= '') and own or home .. '/.local/share/BeamNG/BeamNG.drive/current',
+    clientsHome = (clients and clients ~= '') and clients or home .. '/.local/share/BeamNG-arcade',
+    ownLauncherLog = home .. '/.local/share/BeamMP-Launcher/Launcher.log',
+    out = function(text) io.stdout:write(text, '\n') end}
+end
+
+local function filteredRecords(list, run, launch, invocation)
+  local result = {}
+  for _, record in ipairs(list) do
+    if type(record) == 'table' and record.run == run and record.launch == launch
+      and (invocation == nil or record.invocation == invocation) then
+      result[#result + 1] = record
+    end
+  end
+  return result
+end
+
+local function readJsonObject(path)
+  local text = readAll(path)
+  if not text or text == '' then return nil end
+  local value = json.decode(text)
+  if type(value) == 'table' then return value end
+end
+
+local function readLaunchFiles(deps, run, invocation, launch, directory, suite)
+  local meta = readJsonObject(directory .. '/meta.json')
+  if meta and not (meta.run == run and meta.launch == launch and meta.invocation == invocation) then meta = nil end
+  local outcome = readJsonObject(directory .. '/outcome.json')
+  if outcome and not (outcome.run == run and outcome.launch == launch and outcome.invocation == invocation
+    and type(outcome.outcome) == 'string') then outcome = nil end
+  local records = {}
+  local path = directory .. '/' .. suite .. '.lines.jsonl'
+  if exists(path) then
+    local all = deps.files.readJsonl(path, 0)
+    records = filteredRecords(all, run, launch, invocation)
+  end
+  return records, meta, outcome and outcome.outcome
+end
+
+local function recoverOne(deps, run, out)
+  local st = deps.state.open(deps.stateDir, run)
+  if not st or st:isFinished() then return false end
+  local sys = deps.sys
+  local info, units, paths, launches, order = {}, {}, {}, {}, {}
+  for _, record in ipairs(st:records()) do
+    local value = record.value
+    if record.kind == 'run' and type(value) == 'table' then
+      for k, v in pairs(value) do info[k] = v end
+    elseif record.kind == 'unit' and type(value) == 'string' then
+      units[#units + 1] = value
+    elseif record.kind == 'file' and type(value) == 'string' then
+      paths[#paths + 1] = value
+    elseif record.kind == 'client' and type(value) == 'table' and type(value.launch) == 'string' then
+      local item = launches[value.launch]
+      if not item then
+        item = {launch = value.launch}
+        launches[value.launch] = item
+        order[#order + 1] = item
+      end
+      for k, v in pairs(value) do item[k] = v end
+    end
+  end
+  for i = #units, 1, -1 do
+    local ok, text = sys.run({'systemctl', '--user', 'stop', '--', units[i]}, 60)
+    if not ok then out('recovery: could not stop ' .. units[i] .. ': ' .. tail(tostring(text), 300)) end
+  end
+  for _, path in ipairs(paths) do
+    local name = path:match('([^/]*)$')
+    if path:sub(1, 1) == '/' and (name == 'join.json' or name == 'mailbox.json') then os.remove(path) end
+  end
+  if type(info.report) == 'string' and info.report:sub(1, 1) == '/' then
+    local written, err = pcall(function()
+      local rep = deps.report.new{dir = info.report, suite = info.suite, commit = info.commit, mode = info.mode}
+      rep:setInterrupted()
+      local roots = {}
+      for _, item in ipairs(order) do
+        if item.role and item.root then
+          local records, meta, outcome = {}, nil, nil
+          if info.suite then
+            local sources = {}
+            if item.dir then sources[#sources + 1] = item.dir end
+            sources[#sources + 1] = item.root .. '/settings/arcade-playtest'
+            for _, directory in ipairs(sources) do
+              local ok, a, b, c = pcall(readLaunchFiles, deps, run, run, item.launch, directory, info.suite)
+              if ok and (#a > 0 or c) then records, meta, outcome = a, b, c; break end
+            end
+          end
+          rep:addLaunch(item.role, item.launch, records, item.outcome or outcome, meta, nil)
+          roots[item.role] = item.root
+        end
+      end
+      for role, root in pairs(roots) do pcall(rep.collectShots, rep, root, run, role) end
+      rep:write()
+    end)
+    if not written then out('recovery: could not write the report: ' .. tostring(err)) end
+  end
+  st:finish()
+  out('recovered interrupted run ' .. run)
+  return true
+end
+
+local function recover(runName, deps, out)
+  if not runName:match('^[A-Za-z0-9_-]+$') then out('invalid run name'); return 1 end
+  deps.sys.run({'mkdir', '-p', '-m', '700', '--', (deps.lockPath:match('^(.*)/[^/]*$'))})
+  local handle = (deps.lock or M.lock)(deps.lockPath)
+  if not handle then
+    out('Another playtest run holds the lock; it recovers interrupted runs when it starts.')
+    return 0
+  end
+  local ok, err = pcall(recoverOne, deps, runName, out)
+  M.unlock(handle)
+  if not ok then out('recovery failed: ' .. tostring(err)); return 1 end
+  return 0
+end
+
+local function newContext(a, deps, journal, out)
+  local reportDir = a.mode == 'suite' and a.report or a.checkout .. '/.playtest/' .. a.run
+  return {a = a, deps = deps, sys = deps.sys, journal = journal, out = out, mode = a.mode, suite = a.suite,
+    invocation = a.mode == 'suite' and a.run or nil, reportDir = reportDir, launches = {}, order = {},
+    jobSeen = setmetatable({}, {__mode = 'k'}), jobKilled = setmetatable({}, {__mode = 'k'}),
+    pendingSeen = setmetatable({}, {__mode = 'k'}), clientsBin = deps.base .. '/probes/playtest/clients',
+    installer = deps.base .. '/probes/playtest/install.sh', startMono = deps.sys.mono(), nextProbe = 0}
+end
+
+local function finishEarly(ctx, reason)
+  ctx.out('Playtest run failed: ' .. reason)
+  if ctx.rep then
+    ctx.rep:setFailure(reason)
+    local ok, err = pcall(ctx.rep.write, ctx.rep)
+    if ok then ctx.out('Report: ' .. ctx.reportDir .. '/report.txt') else ctx.out('could not write the report: ' .. tostring(err)) end
+  end
+  pcall(ctx.journal.finish, ctx.journal)
+  return 1
+end
+
+local function printLine(ctx, role, launch, record)
+  if record.kind == 'summary' then return end
+  local text = tostring(record.kind):upper() .. ' ' .. tostring(record.name or '')
+  if record.detail ~= nil and record.detail ~= '' then text = text .. ': ' .. tostring(record.detail) end
+  ctx.out(('[%s/%s] %s'):format(role, launch, text))
+end
+
+local function observe(ctx)
+  local ctl = ctx.ctl
+  for _, role in ipairs(ctx.roles) do
+    local c = ctl.clients[role.role]
+    if c and c.launch then
+      local item = ctx.launches[c.launch]
+      if not item then
+        item = {role = role.role, launch = c.launch, cursor = 0}
+        ctx.launches[c.launch] = item
+      end
+      if c.status and c.status.phase ~= item.phase then
+        item.phase = c.status.phase
+        ctx.out(('[%s] %s'):format(role.role, tostring(item.phase)))
+      end
+      if ctx.suite then
+        local meta = readJsonObject(c.protocol .. '/meta.json')
+        if meta and meta.run == ctx.a.run and meta.launch == c.launch and meta.invocation == ctx.invocation then
+          item.meta = meta
+        end
+        local outcome = readJsonObject(c.protocol .. '/outcome.json')
+        if outcome and outcome.run == ctx.a.run and outcome.launch == c.launch and outcome.invocation == ctx.invocation
+          and type(outcome.outcome) == 'string' then
+          item.outcome = outcome.outcome
+        end
+        local path = c.protocol .. '/' .. ctx.suite .. '.lines.jsonl'
+        if exists(path) then
+          local records, cursor = ctx.deps.files.readJsonl(path, item.cursor)
+          item.cursor = cursor
+          for _, record in ipairs(filteredRecords(records, ctx.a.run, c.launch, ctx.invocation)) do
+            printLine(ctx, role.role, c.launch, record)
+          end
+        end
+      end
+    end
+  end
+end
+
+local function guard(ctx, mono)
+  local ctl = ctx.ctl
+  for _, role in ipairs(ctx.roles) do
+    local c = ctl.clients[role.role]
+    local job = c and c.job
+    if job then
+      local first = ctx.jobSeen[job]
+      if not first then
+        ctx.jobSeen[job] = mono
+      elseif mono - first > (jobLimits[job.command] or 180) and not ctx.jobKilled[job] then
+        ctx.jobKilled[job] = true
+        ctx.sys.run({'kill', '-s', 'KILL', '--', '-' .. tostring(job.pid)}, 10)
+      end
+    end
+    local pending = c and c.pending
+    if pending then
+      local first = ctx.pendingSeen[pending]
+      if not first then
+        ctx.pendingSeen[pending] = mono
+      elseif pending.kind == 'leave' and mono - first >= 60 then
+        ctl.requests[pending.id] = {state = 'failed', error = 'request timed out'}
+        c.pending, c.leaveNow = nil, false
+      elseif pending.kind ~= 'leave' and mono - first >= 300 then
+        ctl.requests[pending.id] = {state = 'failed', error = 'request timed out'}
+        c.pending = nil
+        ctl.failed = ctl.failed or (role.role .. ': request timed out')
+        ctl.over = true
+      end
+    end
+  end
+end
+
+local function updateDeadline(ctx, mono)
+  local sum, key = 0, {}
+  for _, role in ipairs(ctx.roles) do
+    local c = ctx.ctl.clients[role.role]
+    local item = c and c.launch and ctx.launches[c.launch]
+    if not (item and item.meta) then return end
+    sum = sum + (tonumber(item.meta.timeoutSum) or 0)
+    key[#key + 1] = item.launch
+  end
+  local joined = table.concat(key, ',')
+  if joined ~= ctx.metaKey then
+    ctx.metaKey = joined
+    ctx.deadline = math.max(ctx.deadline, mono + sum + TAIL_SECONDS)
+  end
+end
+
+local function recordFrames(ctx)
+  for _, role in ipairs(ctx.roles) do
+    if not role.late and not ctx.ctl:joined(role.role) then return end
+  end
+  for _, role in ipairs(ctx.roles) do
+    local c = ctx.ctl.clients[role.role]
+    local fps = role.kind == 'own' and c.status and c.status.fps
+    if type(fps) == 'number' and fps > 0 then ctx.fps = fps end
+  end
+end
+
+local function probeIdentity(ctx, launch)
+  local body = json.encode({jsonrpc = '2.0', id = 1, method = 'tools/call',
+    params = {name = 'run_lua', arguments = {code = IDENTITY_CODE}}})
+  local ok, text = ctx.sys.run({'curl', '--silent', '--max-time', '5', '-X', 'POST', '-H', 'Content-Type: application/json',
+    '--data', body, MCP_URL}, 10)
+  if not ok then return false end
+  local answer = json.decode(text)
+  local result = type(answer) == 'table' and answer.result
+  local content = type(result) == 'table' and result.content
+  local first = type(content) == 'table' and content[1]
+  return type(first) == 'table' and result.isError ~= true and first.text == launch
+end
+
+local function finished(ctx, mono)
+  local ctl = ctx.ctl
+  if ctx.mode == 'game' then
+    local c = ctl.clients[ctx.roles[1].role]
+    if not (c and c.launch and ctl:joined(ctx.roles[1].role)) then return false end
+    if mono >= ctx.nextProbe then
+      ctx.nextProbe = mono + 2
+      ctx.matched = probeIdentity(ctx, c.launch)
+    end
+    return ctx.matched == true
+  end
+  for _, role in ipairs(ctx.roles) do
+    local c = ctl.clients[role.role]
+    local item = c and c.launch and ctx.launches[c.launch]
+    if not item or c.pending or not (item.outcome == 'completed' or item.outcome == 'stopped') then return false end
+  end
+  return true
+end
+
+local function safeTick(ctx)
+  if ctx.tickBroken then return false end
+  local ok, err = pcall(ctx.ctl.tick, ctx.ctl, ctx.sys.now())
+  if not ok then
+    ctx.tickBroken = true
+    ctx.out('conductor error: ' .. tostring(err))
+    ctx.tickError = ctx.tickError or ('conductor error: ' .. tostring(err))
+    return false
+  end
+  return true
+end
+
+local function loop(ctx)
+  local sys = ctx.sys
+  while true do
+    local mono = sys.mono()
+    local ok, err = pcall(function()
+      observe(ctx)
+      guard(ctx, mono)
+      updateDeadline(ctx, mono)
+      recordFrames(ctx)
+    end)
+    if not ok then return false, 'cannot read client files: ' .. tostring(err) end
+    if ctx.ctl.failed then return false, ctx.ctl.failed end
+    local checked, complete = pcall(finished, ctx, mono)
+    if not checked then return false, 'conductor error: ' .. tostring(complete) end
+    if complete then return true end
+    if mono >= ctx.deadline then return false, 'deadline exceeded' end
+    local ticked, tickError = pcall(ctx.ctl.tick, ctx.ctl, sys.now())
+    if not ticked then return false, 'conductor error: ' .. tostring(tickError) end
+    if ctx.ctl.failed then return false, ctx.ctl.failed end
+    sys.sleep(TICK_SECONDS)
+  end
+end
+
+local function settle(ctx, seconds, condition)
+  local sys = ctx.sys
+  local started = sys.mono()
+  while sys.mono() - started < seconds do
+    pcall(function() observe(ctx); guard(ctx, sys.mono()) end)
+    if not condition() then return true end
+    if not safeTick(ctx) then return false end
+    sys.sleep(TICK_SECONDS)
+  end
+  return false
+end
+
+local function anyJob(ctx)
+  for _, role in ipairs(ctx.roles) do
+    local c = ctx.ctl.clients[role.role]
+    if c and c.job then return true end
+  end
+  return false
+end
+
+local function allOutcomes(ctx)
+  for _, role in ipairs(ctx.roles) do
+    local c = ctx.ctl.clients[role.role]
+    local item = c and c.launch and ctx.launches[c.launch]
+    if c and c.launch and not (item and item.outcome) then return false end
+  end
+  return true
+end
+
+local function collectLogs(ctx, c)
+  local deps = ctx.deps
+  local own = c.spec.kind == 'own'
+  ctx.sys.run({'mkdir', '-p', '-m', '700', '--', c.dir})
+  local ok, err = pcall(function()
+    ctx.deps.report.copyLog(c.root .. '/beamng.log', c.dir .. '/beamng.log', nil, own and 'launch ' .. c.launch or nil)
+    local launcher = own and deps.ownLauncherLog or deps.clientsHome .. '/' .. c.spec.name .. '/launcher/Launcher.log'
+    ctx.deps.report.copyLog(launcher, c.dir .. '/Launcher.log', own and c.launcherOffset or nil)
+  end)
+  if not ok then ctx.out('could not collect logs for ' .. c.launch .. ': ' .. tostring(err)) end
+end
+
+local function buildReport(ctx)
+  local rep, ctl = ctx.rep, ctx.ctl
+  for _, role in ipairs(ctx.roles) do
+    local c = ctl.clients[role.role]
+    for _, item in ipairs(ctl.history) do
+      if item.role == role.role and item.outcome == 'restarted' then
+        local ok, records, meta = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, item.launch, item.dir, ctx.suite)
+        if not ok then ctx.out('could not read ' .. item.launch .. ': ' .. tostring(records)); records, meta = {}, nil end
+        rep:addLaunch(role.role, item.launch, records, 'restarted', meta, item.dir)
+      end
+    end
+    if c and c.launch then
+      collectLogs(ctx, c)
+      local records, meta, outcome = {}, nil, nil
+      if ctx.suite then
+        local ok, a, b, d = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, c.launch, c.protocol, ctx.suite)
+        if ok then records, meta, outcome = a, b, d else ctx.out('could not read ' .. c.launch .. ': ' .. tostring(a)) end
+      end
+      if not outcome then
+        for _, item in ipairs(ctl.history) do
+          if item.launch == c.launch and item.outcome == 'ended' then outcome = 'ended' end
+        end
+      end
+      rep:addLaunch(role.role, c.launch, records, outcome, meta, c.dir)
+    end
+  end
+  for _, role in ipairs(ctx.roles) do
+    local c = ctl.clients[role.role]
+    if c and c.launch and ctx.suite then
+      local ok, moved, reason = pcall(rep.collectShots, rep, c.root, ctx.a.run, role.role)
+      if not ok then ctx.out('could not collect screenshots: ' .. tostring(moved))
+      elseif not moved then ctx.out('screenshots for ' .. role.role .. ' refused: ' .. tostring(reason)) end
+    end
+  end
+end
+
+local function cleanup(ctx, failure)
+  local ctl, sys = ctx.ctl, ctx.sys
+  ctl.over = true
+  safeTick(ctx)
+  if ctx.suite and not ctx.tickBroken then
+    settle(ctx, 30, function() return not allOutcomes(ctx) end)
+  end
+  local own = ctx.ownRole and ctl.clients[ctx.ownRole.role]
+  if own and not ctx.tickBroken then
+    settle(ctx, 30, function()
+      local s = own.status
+      return (own.leaveNow == true and s ~= nil and s.session == true) or (s ~= nil and s.phase == 'joining')
+    end)
+  end
+  if not ctx.tickBroken then settle(ctx, 120, function() return anyJob(ctx) end) end
+  for _, role in ipairs(ctx.roles) do
+    if role.kind == 'extra' then
+      local ok, text = sys.run({ctx.clientsBin, 'stop', role.name, '--unit-prefix', 'arcade-playtest-' .. ctx.a.run}, 120)
+      if not ok then ctx.out('could not stop ' .. role.name .. ': ' .. tail(tostring(text), 300)) end
+    end
+  end
+  local ok, err = pcall(function()
+    pcall(observe, ctx)
+    local reason = failure
+    local ended = reason and reason:match('^(%S+): game process ended$')
+    if ended and ctx.suite then
+      local c = ctl.clients[ended]
+      local item = c and c.launch and ctx.launches[c.launch]
+      if item and item.outcome == 'completed' then failure = nil end
+    end
+    if failure then ctx.rep:setFailure(failure) end
+    buildReport(ctx)
+  end)
+  if not ok then ctx.out('could not build the report: ' .. tostring(err)) end
+  for _, role in ipairs(ctx.roles) do
+    local c = ctl.clients[role.role]
+    if c and c.launch then
+      os.remove(c.protocol .. '/join.json')
+      os.remove(c.protocol .. '/mailbox.json')
+    end
+  end
+  return failure
+end
+
+local function runLocked(a, deps, out)
+  local sys = deps.sys
+  for _, run in ipairs(deps.state.unfinished(deps.stateDir)) do
+    local ok, err = pcall(recoverOne, deps, run, out)
+    if not ok then out('recovery of ' .. run .. ' failed: ' .. tostring(err)) end
+  end
+  local journal = deps.state.new(deps.stateDir, a.run)
+  local ctx = newContext(a, deps, journal, out)
+  ctx.deadline = ctx.startMono + STARTUP_SECONDS
+  local invalid = validate(a, sys)
+  if invalid then return finishEarly(ctx, invalid) end
+  journal:record('run', {mode = a.mode, suite = a.suite, report = ctx.reportDir, keep = a.keep, checkout = a.checkout})
+  ctx.rep = deps.report.new{dir = ctx.reportDir, suite = a.suite, mode = a.mode}
+
+  if a.mode == 'suite' then
+    local argv = {'env', 'PLAYTEST_KEEP=' .. a.keep, a.stage}
+    for _, value in ipairs(a.stageArgs) do argv[#argv + 1] = value end
+    local ok, text, code = sys.run(argv, STAGE_SECONDS)
+    if not ok then
+      return finishEarly(ctx, code == 'timeout' and 'stage timed out after ' .. STAGE_SECONDS .. ' s'
+        or 'stage failed (' .. tostring(code) .. '): ' .. tail(tostring(text), 2000))
+    end
+    if not exists(a.keep .. '/' .. a.suite .. '.lua') then
+      return finishEarly(ctx, 'the staged snapshot has no ' .. a.suite .. '.lua in ' .. a.keep)
+    end
+    local declaration = readAll(a.keep .. '/' .. a.suite .. '.clients.json')
+    local list, err = deps.roles.parse(declaration, 2)
+    if not list then return finishEarly(ctx, a.suite .. '.clients.json: ' .. tostring(err)) end
+    ctx.roles = list
+    local commit = readAll(a.keep .. '/COMMIT')
+    commit = commit and commit:match('^%s*([^\r\n]-)%s*[\r\n]') or commit and commit:match('^%s*(.-)%s*$')
+    if not commit or commit == '' then return finishEarly(ctx, 'the staged snapshot did not record its COMMIT') end
+    ctx.rep:setCommit(commit)
+    journal:record('run', {commit = commit})
+  else
+    ctx.roles = assert(deps.roles.parse(nil, 2))
+  end
+  ctx.rep:setRoles(ctx.roles)
+  for _, role in ipairs(ctx.roles) do if role.kind == 'own' then ctx.ownRole = role end end
+
+  if not deps.ownership:serverOk(a.serverUnit, tonumber(a.serverPort)) then
+    return finishEarly(ctx, 'the test server unit ' .. a.serverUnit .. ' is not active, or the listener on port '
+      .. a.serverPort .. ' is not that unit\'s')
+  end
+  local ok, text = sys.run({ctx.clientsBin, 'own-check'}, 120)
+  if not ok then return finishEarly(ctx, 'own client check failed: ' .. tail(tostring(text), 1000)) end
+  for _, role in ipairs(ctx.roles) do
+    if role.kind == 'extra' then
+      ok, text = sys.run({ctx.clientsBin, 'check', role.name}, 60)
+      if not ok then return finishEarly(ctx, role.name .. ' check failed: ' .. tail(tostring(text), 1000)) end
+    end
+  end
+  for _, role in ipairs(ctx.roles) do
+    local root = role.kind == 'own' and deps.ownRoot or deps.clientsHome .. '/' .. role.name .. '/current'
+    local argv = {'bash', ctx.installer}
+    if a.mode == 'suite' then argv[#argv + 1], argv[#argv + 2] = '--suites', a.keep end
+    argv[#argv + 1] = root
+    ok, text = sys.run(argv, 120)
+    if not ok then return finishEarly(ctx, 'install into ' .. root .. ' failed: ' .. tail(tostring(text), 1000)) end
+  end
+
+  ctx.ctl = deps.clientctl.new{sys = sys, files = deps.files, ownership = deps.ownership, state = journal,
+    dir = ctx.reportDir, run = a.run, invocation = ctx.invocation, suite = a.suite,
+    serverPort = tonumber(a.serverPort), serverUnit = a.serverUnit, serverLog = a.serverLog,
+    clientsBin = ctx.clientsBin, roles = ctx.roles, ownRoot = deps.ownRoot, clientsHome = deps.clientsHome,
+    ownLauncherLog = nil}
+  local failure
+  for _, role in ipairs(ctx.roles) do
+    local started, startOk, reason = pcall(ctx.ctl.start, ctx.ctl, role.role)
+    if not started then failure = 'cannot start ' .. role.role .. ': ' .. tostring(startOk); break end
+    if startOk == false then failure = reason or ctx.ctl.failed or ('cannot start ' .. role.role); break end
+  end
+  if not failure then
+    local done, reason = loop(ctx)
+    if not done then failure = reason end
+  end
+  if failure then ctx.out('Playtest run failed: ' .. failure) end
+  failure = cleanup(ctx, failure) or ctx.tickError and ctx.tickError
+
+  if a.mode == 'game' then
+    local c = ctx.ctl.clients[ctx.ownRole.role]
+    local joined = false
+    pcall(function() joined = ctx.ctl:joined(ctx.ownRole.role) end)
+    ctx.rep:setGame{joined = joined or ctx.matched == true, matched = ctx.matched == true,
+      phase = c and c.status and c.status.phase or 'none'}
+  end
+  if ctx.fps then ctx.rep:fps(ctx.fps) end
+  local written, err = pcall(ctx.rep.write, ctx.rep)
+  if not written then ctx.out('could not write the report: ' .. tostring(err)) end
+  pcall(journal.finish, journal)
+  local code, problems = ctx.rep:exitCode()
+  ctx.out('Report: ' .. ctx.reportDir .. '/report.txt')
+  if code == 0 then
+    ctx.out('Playtest passed.')
+  else
+    ctx.out('Playtest failed:')
+    for _, problem in ipairs(problems) do ctx.out('  ' .. problem) end
+  end
+  return code
+end
+
+function M.run(argv, deps)
+  deps = deps or defaults()
+  local out = deps.out or print
+  local a, err = parse(argv)
+  if not a then out(err); return 1 end
+  if not a.run or not a.run:match('^[A-Za-z0-9_-]+$') then out('invalid run name'); return 1 end
+  if a.mode == 'recover' then return recover(a.run, deps, out) end
+  deps.sys.run({'mkdir', '-p', '-m', '700', '--', (deps.lockPath:match('^(.*)/[^/]*$'))})
+  local handle = (deps.lock or M.lock)(deps.lockPath)
+  if not handle then
+    out('Another playtest run is active.')
+    return 1
+  end
+  local ok, code = xpcall(runLocked, debug.traceback, a, deps, out)
+  M.unlock(handle)
+  if not ok then
+    out('Playtest run failed: ' .. tostring(code))
+    return 1
+  end
+  return code
+end
+
+if arg and arg[0] and source == '@' .. arg[0] then
+  io.stdout:setvbuf('line')
+  local list = {}
+  for i = 1, #arg do list[i] = arg[i] end
+  os.exit(M.run(list))
+end
+
+return M

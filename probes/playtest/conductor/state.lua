@@ -3,25 +3,21 @@ local json = require('json')
 local sys = require('sys')
 local M = {}
 
-function M.new(dir, run)
+local kinds = {unit = true, file = true, client = true, run = true}
+
+local function checkRun(run)
   assert(type(run) == 'string' and run ~= '' and run ~= '.' and run ~= '..'
     and not run:find('[/%z]'), 'invalid run name')
-  local ok, out = sys.run({'mkdir', '-p', '-m', '700', '--', dir})
-  assert(ok, out)
-  local path = dir .. '/' .. run .. '.state'
-  local existing, err, code = io.open(path, 'rb')
-  if existing then existing:close(); error(path .. ': run already exists') end
-  assert(code == 2, err)
+end
 
-  local snapshot = {run = run, records = assert(json.decode('[]')), finished = false}
+local function journalFor(path, snapshot)
   local function save()
     files.writeAtomic(path, json.encode(snapshot))
   end
-  save()
   local journal = {}
   function journal:record(kind, value)
     assert(not snapshot.finished, 'run already finished')
-    assert(kind == 'unit' or kind == 'file' or kind == 'client', 'unexpected resource kind')
+    assert(kinds[kind], 'unexpected resource kind')
     assert(value ~= nil, 'expected a resource value')
     local index = #snapshot.records + 1
     snapshot.records[index] = {kind = kind, value = value}
@@ -33,7 +29,41 @@ function M.new(dir, run)
     local written, reason = pcall(save)
     if not written then snapshot.finished = false; error(reason) end
   end
+  function journal:records()
+    local copy = {}
+    for i, record in ipairs(snapshot.records) do copy[i] = record end
+    return copy
+  end
+  function journal:isFinished() return snapshot.finished end
+  return journal, save
+end
+
+function M.new(dir, run)
+  checkRun(run)
+  local ok, out = sys.run({'mkdir', '-p', '-m', '700', '--', dir})
+  assert(ok, out)
+  local path = dir .. '/' .. run .. '.state'
+  local existing, err, code = io.open(path, 'rb')
+  if existing then existing:close(); error(path .. ': run already exists') end
+  assert(code == 2, err)
+
+  local snapshot = {run = run, records = assert(json.decode('[]')), finished = false}
+  local journal, save = journalFor(path, snapshot)
+  save()
   return journal
+end
+
+function M.open(dir, run)
+  checkRun(run)
+  local path = dir .. '/' .. run .. '.state'
+  local f, err, code = io.open(path, 'rb')
+  if not f and code == 2 then return nil end
+  local text, reason = assert(f, err):read('*a')
+  assert(f:close())
+  local snapshot = assert(json.decode(assert(text, reason)))
+  assert(type(snapshot) == 'table' and snapshot.run == run and type(snapshot.finished) == 'boolean'
+    and type(snapshot.records) == 'table', path .. ': invalid run state')
+  return (journalFor(path, snapshot))
 end
 
 function M.unfinished(dir)
