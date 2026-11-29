@@ -100,6 +100,7 @@ local function fixture(declaration)
   function sys.mono() return f.time end
   function sys.run(argv)
     if argv[1] == 'ss' then
+      if f.failSs then return false,'ss: failed' end
       if argv[2] == '-ltnpH' then return true,f.listeners end
       eq(argv[2], '-tnpH')
       return true,f.connections
@@ -731,6 +732,45 @@ local function ownerSampleTests()
   assert(f.ctl.failed and f.ctl.failed:find('ownership failed',1,true),'two foreign samples in a row fail')
 end
 
+local function queryErrorTests()
+  local f = fixture()
+  f:boot('first')
+  f:joined('first','Ann')
+  f.listeners = f.listeners .. listener(4445,11)
+  f.failSs = true
+  f:tick(1)
+  f:tick(1)
+  f:tick(1)
+  assert(not f.ctl.failed,'failed queries are not foreign owners: ' .. tostring(f.ctl.failed))
+  f:tick(100)
+  assert(not f.ctl.failed,'still inside the 120 s window: ' .. tostring(f.ctl.failed))
+  f.failSs = false
+  f.connections = f.connections .. pair(10,11,4445,52110)
+  f:tick(1)
+  eq(f.ctl.clients.first.verified,true)
+
+  f = fixture()
+  f:boot('first')
+  f:joined('first','Ann')
+  f.listeners = f.listeners .. listener(4445,11)
+  f.failSs = true
+  f:tick(1)
+  f:tick(125)
+  assert(f.ctl.failed and f.ctl.failed:find('timed out',1,true),'the window still ends it: ' .. tostring(f.ctl.failed))
+end
+
+local function gameCaptureTest()
+  local f = fixture()
+  f.ctl.suite, f.ctl.invocation = nil, nil
+  f.ctl:start('first')
+  assert(not f.ctl.failed, tostring(f.ctl.failed))
+  eq(fsCommand({'find',f.roots.first,'-path','*screenshots*','-print'}),'')
+  eq(f.ctl.clients.first.capture,nil)
+  f = fixture()
+  f.ctl:start('first')
+  assert(f.ctl.clients.first.capture,'a suite run keeps its capture folder')
+end
+
 local function ownershipTests()
   local limits = {}
   local rows = {listen=listener(4444,11), conn=pair(10,11,4444,52010)}
@@ -760,6 +800,25 @@ local function ownershipTests()
   assert(pid == nil and err == 'cannot list listeners')
   assert(not hung:serverOk('unit',4444))
   assert(filesystem.mono() - started < 5,'hung commands are cut at their limit')
+
+  local stubborn = ownership.new{sys={run=function(argv, limit, grace)
+    if argv[1] == 'ss' then argv = {'sh','-c','trap "" TERM; sleep 30'} end
+    return filesystem.run(argv, limit, grace)
+  end}}
+  started = filesystem.mono()
+  pid, err = stubborn:listener(4444)
+  assert(pid == nil and err == 'cannot list listeners')
+  local spent = filesystem.mono() - started
+  assert(spent < 3,'a command that ignores TERM is killed after the limit plus a short grace: ' .. spent)
+
+  local f = fixture()
+  f:boot('first')
+  f:joined('first','Ann')
+  f.ctl.ownership = stubborn
+  started = filesystem.mono()
+  f:tick(1)
+  spent = filesystem.mono() - started
+  assert(spent < 6,'a whole tick of hung ownership queries fits the 10 s lease: ' .. spent)
 end
 
 local function expiryTests()
@@ -787,6 +846,8 @@ local ok, err = xpcall(function()
   captureTests()
   linkTests()
   ownerSampleTests()
+  queryErrorTests()
+  gameCaptureTest()
   ownershipTests()
   expiryTests()
 end,debug.traceback)

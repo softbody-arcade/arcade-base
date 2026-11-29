@@ -289,6 +289,20 @@ failed.box.leaveNow=true; failed:frame(0.5)
 assert(failed:phase()=='failed' and failed.leaves==1, 'a failed own kit still leaves the server on leaveNow')
 failed:frame(0.5); failed:frame(0.5)
 assert(failed.leaves==1 and failed:phase()=='failed' and not arcadePlaytestKit.pumpAllowed(), 'it leaves once and stays failed')
+local other=client('own'); other.req.suite='missing_suite'; other.req.invocation='inv'; other.req.start='synced'
+other.connected=true; other.auth.success=true
+other:start(); other:untilPhase('waitGo'); other:go(); other:matched()
+other.box.startNow=true; other:frame(0.5)
+assert(other:phase()=='failed')
+other.server={ip='127.0.0.1',port='30999'}; other:frame(0.5)
+other.box.leaveNow=true; other:frame(0.5)
+assert(other.leaves==0, 'a failed own kit does not leave a session on another port')
+local seen=other:record('status')
+assert(seen.session==true and seen.server~='127.0.0.1:30814', 'the observed session is published')
+other.server={ip='localhost',port='30814'}; other:frame(0.5)
+assert(other.leaves==0, 'nor another host on the same port')
+other.server={ip='127.0.0.1',port='30814'}; other:frame(0.5)
+assert(other.leaves==1 and other:record('status').session==false, 'it leaves once the session is exactly the requested one')
 local extraFailed=client('extra'); extraFailed.req.suite='missing_suite'; extraFailed.req.invocation='inv'
 extraFailed.connected=true; extraFailed.auth.success=true
 extraFailed:start(); extraFailed:untilPhase('waitGo'); extraFailed:go(); extraFailed:matched()

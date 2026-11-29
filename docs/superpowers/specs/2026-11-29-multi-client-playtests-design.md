@@ -238,7 +238,7 @@ BeamMP-Launcher 2.8.1, native Linux build, BeamNG.drive 0.40.6, BeamMP Server 3.
 
 ## Engine assumptions to check
 
-- **`steam -applaunch` while Steam is running** starts the game with its launch options, and the extra `-arcadeLaunch <id>` reaches `Engine.getStartingArgs()` through the `beammp-steam` wrapper. If it doesn't, the own client's protection rests on the two-minute expiry and the live heartbeat, and the maintainer decides whether that is enough.
+- **`steam -applaunch` while Steam is running** starts the game with its launch options, and the extra `-arcadeLaunch <id>` reaches `Engine.getStartingArgs()` through the `beammp-steam` wrapper. If it doesn't, the own client's protection rests on the 300 s expiry and the live heartbeat, and the maintainer decides whether that is enough.
 - **An early part start** (`"start": "<extension>"`): the extension is loaded, and the part's first step has run, before the server's first events for the joining client arrive (spectator entry comes after the level has loaded).
 - **`ExecStopPost=` on a transient user service** runs after the main process is killed.
 - **The launcher's `Launcher.log`** is rewritten from the start at each launcher start, so a launch's part begins at the size recorded when it started (or at zero).

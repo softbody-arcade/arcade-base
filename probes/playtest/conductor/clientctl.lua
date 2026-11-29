@@ -176,14 +176,16 @@ local function beginLaunch(self, c, resumeAt, joinNow)
   c.left, c.stopped, c.ended, c.verified, c.completed = false, false, false, false, false
   c.go, c.granted, c.status, c.joinedAt = nil, nil, nil, nil
   c.gamePid, c.launcherPid, c.launcherOffset = nil, nil, nil
-  c.badSamples = 0
+  c.badSamples, c.alive = 0, nil
   self.state:record('client',{role=c.role,name=c.spec.name,launch=c.launch,dir=c.dir,root=c.root})
   for _, name in ipairs({'join.json','mailbox.json'}) do self.state:record('file',c.protocol .. '/' .. name) end
-  local captured, identity = pcall(self.files.captureFolder,c.root,self.run,c.capture)
-  if not captured then fail(self,c,identity); return end
-  if not c.capture then
-    c.capture = identity
-    self.state:record('client',{role=c.role,launch=c.launch,capture=identity})
+  if self.suite then
+    local captured, identity = pcall(self.files.captureFolder,c.root,self.run,c.capture)
+    if not captured then fail(self,c,identity); return end
+    if not c.capture then
+      c.capture = identity
+      self.state:record('client',{role=c.role,launch=c.launch,capture=identity})
+    end
   end
   if c.spec.kind == 'own' then
     local preparedOwn, reason = pcall(self.files.prepareOwn,c.root,self.run,self.suite)
@@ -331,10 +333,14 @@ local function checkOwnership(self, c, now, done)
   if s.phase ~= 'joined' then return end
   local mono = self.sys.mono()
   c.joinedAt = c.joinedAt or mono
-  local listener, listenError = own:listener(c.port+1)
-  local peer, peerError = own:connection(c.gamePid,c.port+1)
-  local bad = listenError or (peerError and peerError ~= 'incomplete')
-    or (listener and listener ~= c.launcherPid) or (peer and peer ~= c.launcherPid)
+  local listener, listenError, listeners = own:listener(c.port+1)
+  local peer, peerError, peers = own:connection(c.gamePid,c.port+1)
+  local function foreign(set)
+    for pid in pairs(set or {}) do if pid ~= c.launcherPid then return true end end
+    return false
+  end
+  local bad = (listener and listener ~= c.launcherPid) or (peer and peer ~= c.launcherPid)
+    or foreign(listeners) or foreign(peers)
   if bad then
     c.badSamples = (c.badSamples or 0) + 1
     if c.badSamples >= 2 then fail(self,c,'second port ownership failed on port ' .. (c.port+1)) end
@@ -403,6 +409,7 @@ local function advance(self, c, now)
     return
   end
   local alive = self.sys.run({'kill','-0','--',tostring(c.gamePid)})
+  c.alive = alive
   local s = c.status
   if p and p.kind == 'leave' then
     if not alive or (p.terminated and s and s.phase == 'left' and s.session == false) then

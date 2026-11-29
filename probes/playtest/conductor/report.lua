@@ -135,11 +135,12 @@ function Report:verdict()
           problems[#problems + 1] = role .. ': latest launch ' .. item.launch .. ' ended ' .. tostring(outcome or 'without an outcome')
         elseif not item.meta then
           problems[#problems + 1] = role .. ': no published metadata for ' .. item.launch
-        elseif item.verified == false then
-          problems[#problems + 1] = role .. ': the second port of ' .. item.launch .. ' was never verified'
         end
       elseif outcome ~= 'completed' and outcome ~= 'restarted' then
         problems[#problems + 1] = role .. ': earlier launch ' .. item.launch .. ' ended ' .. tostring(outcome or 'without an outcome')
+      end
+      if not self.interrupted and item.verified ~= true and (#item.records > 0 or (latest and outcome == 'completed')) then
+        problems[#problems + 1] = role .. ': launch ' .. item.launch .. ' never verified its launcher (second port)'
       end
       for _, record in ipairs(item.records) do
         records[#records + 1] = record

@@ -234,7 +234,12 @@ end
 local function updateFailed()
   box:poll()
   local net = MPCoreNetwork
-  if req.kind == 'own' and not leftWhileFailed and net and box:leaveNow() and net.isMPSession() then
+  if not net then return end
+  local session = net.isMPSession() == true
+  local matches = onRequestedServer(net)
+  set('session', session)
+  set('server', matches and '127.0.0.1:' .. req.serverPort or null)
+  if req.kind == 'own' and not leftWhileFailed and box:leaveNow() and matches then
     leftWhileFailed = true
     pump('disarm')
     net.leaveServer(false)

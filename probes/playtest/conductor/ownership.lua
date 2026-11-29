@@ -1,5 +1,5 @@
 local M = {}
-local LIMIT = 2
+local LIMIT, GRACE = 2, 0.5
 local Ownership = {}
 Ownership.__index = Ownership
 
@@ -8,7 +8,7 @@ function M.new(options)
 end
 
 local function sockets(sys, option, state)
-  local ok, output = sys.run({'ss', option}, LIMIT)
+  local ok, output = sys.run({'ss', option}, LIMIT, GRACE)
   if not ok then return nil end
   local rows = {}
   for line in output:gmatch('[^\n]+') do
@@ -22,22 +22,29 @@ local function sockets(sys, option, state)
   return rows
 end
 
-local function soleOwner(current, owners)
-  local pid = next(owners)
-  if not pid or next(owners, pid) or (current and current ~= pid) then return false end
-  return pid
+local function named(set, owners)
+  for pid in pairs(owners) do set[pid] = true end
+end
+
+local function sole(set)
+  local pid = next(set)
+  if pid and not next(set, pid) then return pid end
 end
 
 function Ownership:listener(port)
   local rows = sockets(self.sys, '-ltnpH', 'LISTEN')
   if not rows then return nil, 'cannot list listeners' end
-  local owner
+  local pids, unowned, seen = {}, false, false
   for _, row in ipairs(rows) do
     if tonumber(row.localEnd:match(':(%d+)$')) == port then
-      owner = soleOwner(owner, row.owners)
-      if not owner then return nil, 'listener ownership unclear' end
+      seen = true
+      if next(row.owners) == nil then unowned = true end
+      named(pids, row.owners)
     end
   end
+  if not seen then return nil end
+  local owner = sole(pids)
+  if unowned or not owner then return nil, 'listener ownership unclear', pids end
   return owner
 end
 
@@ -49,31 +56,28 @@ function Ownership:connection(pid, port)
   local rows = sockets(self.sys, '-tnpH', 'ESTAB')
   if not rows then return nil, 'cannot list connections' end
   local target = '127.0.0.1:' .. port
-  local owner, incomplete
+  local pids, incomplete = {}, nil
   for _, game in ipairs(rows) do
     if game.owners[pid] and ipv4(game.peerEnd) == target then
       local found = false
       for _, peer in ipairs(rows) do
         if ipv4(peer.localEnd) == ipv4(game.peerEnd) and ipv4(peer.peerEnd) == ipv4(game.localEnd) then
           found = true
-          if next(peer.owners) == nil then
-            incomplete = 'incomplete'
-          else
-            owner = soleOwner(owner, peer.owners)
-            if not owner then return nil, 'connection ownership unclear' end
-          end
+          if next(peer.owners) == nil then incomplete = 'incomplete' else named(pids, peer.owners) end
         end
       end
       if not found then incomplete = 'incomplete' end
     end
   end
+  local owner = sole(pids)
+  if next(pids) and not owner then return nil, 'connection ownership unclear', pids end
   return owner, incomplete
 end
 
 function Ownership:serverOk(unit, port)
   local pid = self:listener(port)
   if not pid then return false end
-  local ok, result = self.sys.run({'systemctl','--user','show','-p','ActiveState','-p','MainPID','-p','ControlGroup','--',unit}, LIMIT)
+  local ok, result = self.sys.run({'systemctl','--user','show','-p','ActiveState','-p','MainPID','-p','ControlGroup','--',unit}, LIMIT, GRACE)
   if not ok then return false end
   local properties = {}
   for line in result:gmatch('[^\r\n]+') do
@@ -84,7 +88,7 @@ function Ownership:serverOk(unit, port)
   if tonumber(properties.MainPID) == pid then return true end
   local group = properties.ControlGroup
   if not group or group == '' or group == '/' then return false end
-  ok, result = self.sys.run({'cat', '/proc/' .. pid .. '/cgroup'}, LIMIT)
+  ok, result = self.sys.run({'cat', '/proc/' .. pid .. '/cgroup'}, LIMIT, GRACE)
   if not ok then return false end
   for line in result:gmatch('[^\r\n]+') do
     local hierarchy, controllers, path = line:match('^(%d+):([^:]*):(/.*)$')

@@ -59,6 +59,16 @@ else
   }
 fi
 
+if [[ ${ARCADE_TEST_MODE:-} == 1 ]] && declare -F proc_args >/dev/null; then
+  :
+else
+  proc_args() {
+    if cat -- "/proc/$1/cmdline" 2>/dev/null; then return 0; fi
+    [[ -e /proc/$1 ]] || return 1
+    return 2
+  }
+fi
+
 declare -a protected_dirs=()
 declare -A protected_ids=()
 protection_loaded=false

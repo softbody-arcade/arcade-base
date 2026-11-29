@@ -290,6 +290,7 @@ reset_world() {
   : > "$world/cmdlines"
   : > "$world/signals"
   rm -rf -- "$world/pair"
+  rm -f -- "$world"/args-*
   rm -f -- "$world"/start-* "$world"/startcalls-* "$world/direct-steam" "$world/steam-ran" "$world/ps-failed-once"
   rm -rf -- "$world/scopes"
   mkdir -p "$world/pair"
@@ -545,12 +546,6 @@ refused '.service' start slot1 --slot 1 --launch L1 --unit-prefix arcade-t --bin
 refused '.service' start slot1 --slot 1 --launch L1 --unit-prefix arcade-t --bind-to 'bad unit.service'
 no_calls
 
-cat > "$tmp/world-bin/pgrep" <<'STUB'
-#!/usr/bin/env bash
-[[ $1 == -u && $3 == -af ]] || { echo "unexpected pgrep $*" >&2; exit 2; }
-[[ -z ${PGREP_FAILS:-} ]] || { echo 'pgrep: listing failed' >&2; exit 2; }
-grep -E -- "$4" "$WORLD/cmdlines"
-STUB
 cat > "$tmp/world-bin/steam" <<'STUB'
 #!/usr/bin/env bash
 (IFS=$'\t'; printf 'steam\t%s\n' "$*") >> "$WORLD/calls"
@@ -566,6 +561,8 @@ wrapper_command='bash /fixture/bin/beammp-steam'
 [[ $scenario != bad-wrapper ]] || wrapper_command='bash /fixture/bin/other-script'
 [[ $scenario != substring-wrapper ]] || wrapper_command='bash /fixture/bin/not-beammp-steam-at-all'
 [[ $scenario != bad-tuple ]] || peer=50001
+game_tail="-arcadeLaunch $4"
+[[ $scenario != split-launch ]] || game_tail="-arcadeLaunch OTHER $4"
 if [[ -n ${STEAM_STRANGER:-} ]]; then
   printf '6500 1 BeamNG.drive.x6\n' >> "$WORLD/processes"
   printf '6500 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OTHER\n' >> "$WORLD/cmdlines"
@@ -575,14 +572,21 @@ fi
 } >> "$WORLD/processes"
 {
   printf '6290 %s /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$wrapper_command" "$4"
-  printf '6300 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$4"
+  printf '6300 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 %s\n' "$game_tail"
 } >> "$WORLD/cmdlines"
+[[ $scenario != embedded-launch ]] || printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -userpath "/x -arcadeLaunch $4" > "$WORLD/args-6300"
+[[ $scenario != spaced-wrapper ]] || printf '%s\0' bash '/fixture/a b/beammp-steam' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" > "$WORLD/args-6290"
+[[ $scenario != dir-wrapper ]] || printf '%s\0' bash '/fixture/beammp-steam/other-script' > "$WORLD/args-6290"
 printf 'LISTEN 0      4096       127.0.0.1:4444       0.0.0.0:*    users:(("BeamMP-Launcher",pid=6301,fd=3))\n' >> "$WORLD/listeners"
 printf 'ESTAB 0      0        127.0.0.1:50000    127.0.0.1:4444 users:(("BeamNG.drive.x6",pid=6300,fd=40))\n' >> "$WORLD/connections"
 printf 'ESTAB 0      0        127.0.0.1:4444     127.0.0.1:%s users:(("BeamMP-Launcher",pid=6301,fd=9))\n' "$peer" >> "$WORLD/connections"
 echo 6301 > "$WORLD/pair/6300"
+if [[ -n ${STEAM_TWIN:-} ]]; then
+  printf '6310 1 BeamNG.drive.x6\n' >> "$WORLD/processes"
+  printf '6310 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch %s\n' "$4" >> "$WORLD/cmdlines"
+fi
 STUB
-chmod +x "$tmp/world-bin/pgrep" "$tmp/world-bin/steam"
+chmod +x "$tmp/world-bin/steam"
 world_die() {
   local pid=$1 partner
   sed -i "/^$pid /d" "$WORLD/processes" "$WORLD/cmdlines"
@@ -610,7 +614,19 @@ proc_start() {
   if [[ $1 == "${START_FLIP_PID:-}" ]] && (( count >= ${START_FLIP_CALL:-1000000} )); then echo 2000; return 0; fi
   if [[ -f $WORLD/start-$1 ]]; then cat "$WORLD/start-$1"; else echo 1000; fi
 }
-export -f world_die arcade_signal proc_start
+proc_args() {
+  local line
+  local -a words
+  grep -q "^$1 " "$WORLD/processes" || return 1
+  [[ $1 != "${ARGS_VANISHED_PID:-}" ]] || return 1
+  [[ $1 != "${ARGS_UNREADABLE_PID:-}" ]] || return 2
+  if [[ -f $WORLD/args-$1 ]]; then cat "$WORLD/args-$1"; return 0; fi
+  line=$(grep -m1 "^$1 " "$WORLD/cmdlines") || return 0
+  line=${line#"$1 "}
+  read -ra words <<< "$line"
+  printf '%s\0' "${words[@]}"
+}
+export -f world_die arcade_signal proc_start proc_args
 own=$ARCADE_OWN_USER
 own_settings=$own/settings/settings.json
 own_fast=(ARCADE_OWN_TIMEOUT=1 ARCADE_CLIENTS_POLL=0.05)
@@ -810,8 +826,9 @@ exit_is "$status" 1 'own-stop when the process list fails'
 has 'process listing failed' "$tmp/error"
 no_signals
 status=0
-PGREP_FAILS=1 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
-exit_is "$status" 1 'own-stop when pgrep fails'
+ARGS_UNREADABLE_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop with unreadable process arguments'
+has 'process arguments' "$tmp/error"
 no_signals
 own_start PS_FAILS=1
 exit_is "$start_status" 1 'own-start when the process list fails'
@@ -914,4 +931,72 @@ reset_world
 own_start STEAM_SCENARIO=bad-tuple TERM_REUSES=1
 exit_is "$start_status" 1 'the launched game PID reused after TERM'
 [[ $(cat "$world/signals") == 'TERM 6300' ]]
+reset_world
+mkdir -p "$world/scopes"
+: > "$world/scopes/arcade-own-steam-L9"
+own_start STEAM_SCENARIO=ok
+exit_is "$start_status" 1 'a scope that cannot be started'
+has 'Unit arcade-own-steam-L9.scope was already loaded' "$tmp/error"
+no_signals
+
+reset_world
+own_start STEAM_SCENARIO=split-launch
+exit_is "$start_status" 1 'a launch id that is not right after -arcadeLaunch'
+grep -Fxq 'The game did not start through Steam within 60 seconds.' "$tmp/error"
+no_signals
+
+reset_world
+own_start STEAM_SCENARIO=embedded-launch
+exit_is "$start_status" 1 'a launch id inside another argument'
+grep -Fxq 'The game did not start through Steam within 60 seconds.' "$tmp/error"
+no_signals
+
+reset_world
+own_start STEAM_SCENARIO=spaced-wrapper
+exit_is "$start_status" 0 'a wrapper whose path has a space and whose basename is beammp-steam'
+no_signals
+
+reset_world
+own_start STEAM_SCENARIO=dir-wrapper
+exit_is "$start_status" 1 'a wrapper script that only has beammp-steam as a folder'
+has beammp-steam "$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6300' ]]
+
+reset_world
+own_start STEAM_SCENARIO=bad-tuple STEAM_TWIN=1
+exit_is "$start_status" 1 'a pairing failure next to a second game with the same launch id'
+[[ $(cat "$world/signals") == 'TERM 6300' ]] || fail "more than the selected game was signalled: $(cat "$world/signals")"
+has 6310 "$world/processes"
+
+reset_world
+own_start STEAM_SCENARIO=bad-tuple START_FLIP_PID=6300 START_FLIP_CALL=2
+exit_is "$start_status" 1 'the selected game PID reused before cleanup'
+no_signals
+has 'process identity changed, not sending TERM' "$tmp/error"
+
+reset_world
+bare_game
+status=0
+ARGS_UNREADABLE_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 1 'own-stop with unreadable arguments'
+has 6100 "$tmp/error"
+no_signals
+own_start STEAM_SCENARIO=ok ARGS_UNREADABLE_PID=6100
+exit_is "$start_status" 1 'own-start with unreadable arguments'
+lacks steam "$world/calls"
+no_signals
+status=0
+ARGS_VANISHED_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with a process whose arguments vanished'
+no_signals
+
+real_probe=$(env -u ARCADE_TEST_MODE bash -c 'source probes/playtest/lib/clients-common.sh
+status=0; proc_start 999999999 >/dev/null || status=$?; printf "start-absent=%s\n" "$status"
+status=0; proc_start $$ >/dev/null || status=$?; printf "start-self=%s\n" "$status"
+status=0; proc_args 999999999 >/dev/null || status=$?; printf "args-absent=%s\n" "$status"
+status=0; first=$(proc_args $$ | tr "\\0" " ") || status=$?; printf "args-self=%s\n" "$status"
+case $first in bash*) echo args-own;; esac')
+for expectation in start-absent=1 start-self=0 args-absent=1 args-self=0 args-own; do
+  grep -Fxq -- "$expectation" <<< "$real_probe" || fail "real process probes: expected $expectation in: $real_probe"
+done
 echo 'client manager tests passed'

@@ -113,15 +113,17 @@ local function signalGroup(pid, signal)
   if C.kill(-pid, signal) < 0 and ffi.errno() ~= ESRCH then check(-1, 'kill process group') end
 end
 
-local function runTo(argv, limit, output)
+local function runTo(argv, limit, output, grace)
   if limit ~= nil then assert(limit >= 0 and limit < math.huge, 'invalid time limit') end
+  grace = grace or 5
+  assert(grace >= 0 and grace < math.huge, 'invalid grace')
   local pid = start(argv, check(C.fileno(output), 'fileno'))
   local code
   if limit then
     code = waitUntil(pid, M.mono() + limit)
     if code == nil then
       signalGroup(pid, 15)
-      local exited = waitUntil(pid, M.mono() + 5)
+      local exited = waitUntil(pid, M.mono() + grace)
       signalGroup(pid, 9)
       if exited == nil then M.wait(pid, true) end
       code = 'timeout'
@@ -134,9 +136,9 @@ local function runTo(argv, limit, output)
   return code, assert(output:read('*a'))
 end
 
-function M.run(argv, limit)
+function M.run(argv, limit, grace)
   local output = assert(io.tmpfile())
-  local ok, code, text = pcall(runTo, argv, limit, output)
+  local ok, code, text = pcall(runTo, argv, limit, output, grace)
   assert(output:close())
   if not ok then error(code, 2) end
   return code == 0, text, code
