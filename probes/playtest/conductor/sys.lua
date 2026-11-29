@@ -1,0 +1,143 @@
+local ffi = require('ffi')
+local bit = require('bit')
+ffi.cdef[[
+struct arcade_timespec { long tv_sec; long tv_nsec; };
+int clock_gettime(int clock, struct arcade_timespec *time);
+int nanosleep(const struct arcade_timespec *req, struct arcade_timespec *rem);
+int fork(void);
+int execvp(const char *file, char *const argv[]);
+void _exit(int status);
+int dup2(int oldfd, int newfd);
+int fileno(void *stream);
+int close(int fd);
+int waitpid(int pid, int *status, int options);
+int kill(int pid, int signal);
+char *strerror(int err);
+]]
+
+local M, C = {}, ffi.C
+local EINTR = 4
+
+local function check(result, name)
+  if result < 0 then error(name .. ': ' .. ffi.string(C.strerror(ffi.errno())), 2) end
+  return result
+end
+
+local function clock(id)
+  local time = ffi.new('struct arcade_timespec[1]')
+  check(C.clock_gettime(id, time), 'clock_gettime')
+  return tonumber(time[0].tv_sec), tonumber(time[0].tv_nsec)
+end
+
+function M.now()
+  local seconds, ns = clock(0)
+  return seconds + math.floor(ns / 1e6) / 1000
+end
+
+function M.mono()
+  local seconds, ns = clock(1)
+  return seconds + ns / 1e9
+end
+
+function M.sleep(s)
+  assert(s >= 0 and s < math.huge, 'invalid sleep duration')
+  local t = ffi.new('struct arcade_timespec[1]')
+  t[0].tv_sec = math.floor(s)
+  t[0].tv_nsec = math.floor((s - math.floor(s)) * 1e9)
+  while C.nanosleep(t, t) < 0 do
+    if ffi.errno() ~= EINTR then check(-1, 'nanosleep') end
+  end
+end
+
+local function start(argv, output)
+  assert(type(argv) == 'table' and #argv > 0, 'expected command arguments')
+  local args = ffi.new('char *[?]', #argv + 1)
+  for i = 1, #argv do
+    local word = argv[i]
+    assert(type(word) == 'string' and not word:find('\0', 1, true), 'invalid command argument')
+    args[i - 1] = ffi.cast('char *', word)
+  end
+  local fd = check(C.fileno(output), 'fileno')
+  local pid = check(C.fork(), 'fork')
+  if pid == 0 then
+    if C.dup2(fd, 1) < 0 or C.dup2(fd, 2) < 0 then C._exit(126) end
+    if fd > 2 then C.close(fd) end
+    C.execvp(argv[1], args)
+    C._exit(ffi.errno() == 2 and 127 or 126)
+  end
+  return pid
+end
+
+function M.spawn(argv, outPath)
+  local output = assert(io.open(outPath, 'wb'))
+  local ok, pid = pcall(start, argv, output)
+  assert(output:close())
+  if not ok then error(pid, 2) end
+  return pid
+end
+
+function M.wait(pid, block)
+  assert(type(pid) == 'number' and pid > 0 and pid == math.floor(pid), 'expected a child PID')
+  local status = ffi.new('int[1]')
+  local result
+  repeat
+    result = C.waitpid(pid, status, block and 0 or 1)
+  until result >= 0 or ffi.errno() ~= EINTR
+  check(result, 'waitpid')
+  if result == 0 then return false end
+  local signal = bit.band(status[0], 0x7f)
+  if signal ~= 0 then return true, 128 + signal end
+  return true, bit.band(bit.rshift(status[0], 8), 0xff)
+end
+
+local function waitUntil(pid, deadline)
+  while true do
+    local done, code = M.wait(pid, false)
+    if done then return code end
+    local left = deadline - M.mono()
+    if left <= 0 then return end
+    M.sleep(math.min(left, 0.05))
+  end
+end
+
+local function runTo(argv, limit, output)
+  if limit ~= nil then assert(limit >= 0 and limit < math.huge, 'invalid time limit') end
+  local pid = start(argv, output)
+  local code
+  if limit then
+    code = waitUntil(pid, M.mono() + limit)
+    if code == nil then
+      check(C.kill(pid, 15), 'kill TERM')
+      if waitUntil(pid, M.mono() + 5) == nil then
+        check(C.kill(pid, 9), 'kill KILL')
+        M.wait(pid, true)
+      end
+      code = 'timeout'
+    end
+  else
+    local _, status = M.wait(pid, true)
+    code = status
+  end
+  assert(output:seek('set', 0))
+  return code, assert(output:read('*a'))
+end
+
+function M.run(argv, limit)
+  local output = assert(io.tmpfile())
+  local ok, code, text = pcall(runTo, argv, limit, output)
+  assert(output:close())
+  if not ok then error(code, 2) end
+  return code == 0, text, code
+end
+
+local escapes = {['$'] = '$$', ['%'] = '%%', ['"'] = '\\"', ['\\'] = '\\\\',
+  ['\n'] = '\\n', ['\t'] = '\\t', ['\r'] = '\\r'}
+
+function M.systemdQuote(s)
+  assert(not s:find('\0', 1, true), 'NUL in systemd argument')
+  return '"' .. s:gsub('[%$%%"\\\1-\31\127]', function(c)
+    return escapes[c] or string.format('\\x%02x', c:byte())
+  end) .. '"'
+end
+
+return M
