@@ -2,439 +2,368 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** One command stages the local test server, starts the maintainer's game and up to two extra guest clients on the same machine, joins them all, and runs a suite that drives every client and reports one result; a second command just starts and joins the maintainer's game (cops-and-robbers#137).
+**Goal:** One command stages the local test server, starts the maintainer's game and up to two extra guest clients, runs each client's part of a suite inside that client, carries out the suite's requests and signals between clients, and reports one merged result; another command just starts and joins the maintainer's game (cops-and-robbers#137).
 
-**Architecture:** Game-side Lua in each client (a join kit with an event recorder and the MCP pump) is installed by the existing playtest installer. A bash client manager creates, isolates, starts and stops clients (extra clients in a user and mount namespace, the own client through Steam). A LuaJIT conductor on the PC runs today's `runner.lua` with a host `env`, drives every client over MCP (curl), and writes the report; a bash `run` script takes the machine-wide lock, stages through the game's command and starts the conductor as a transient user service.
+**Architecture:** Game side: today's runner gains roles, outcomes, timestamps and multi-client helpers; a client kit (startup script and extension) validates the join request, joins only on the conductor's go, starts the client's part and talks to the conductor through small JSON files in `settings/arcade-playtest/`. PC side: a bash client manager creates, isolates, starts and stops clients; a LuaJIT conductor runs as a transient user service with a recovery action, takes the lock, stages, starts clients, checks launcher and server ownership, issues gos and heartbeats, answers requests, relays signals and the store, and merges results; a bash `run` entry script validates inputs and starts the service.
 
-**Tech Stack:** LuaJIT (game side and host side), bash 4.4+, jq, curl, util-linux (`unshare`, `flock`, `findmnt`), coreutils `stat`, systemd user services, BeamNG's MCP server, BeamMP client mod `MPCoreNetwork`.
+**Tech Stack:** LuaJIT (game and PC), bash 4.4+, jq, util-linux (`unshare`, `flock`, `findmnt`), iproute2 `ss`, coreutils `stat`/`find`, systemd user services, BeamMP client mod `MPCoreNetwork`, BeamNG GE Lua.
 
-**Spec:** [docs/superpowers/specs/2026-11-29-multi-client-playtests-design.md](../specs/2026-11-29-multi-client-playtests-design.md). Tickets: arcade-base#43, cops-and-robbers#137.
+**Spec:** [docs/superpowers/specs/2026-11-29-multi-client-playtests-design.md](../specs/2026-11-29-multi-client-playtests-design.md) (approved at 8692de6). Tickets: arcade-base#43, cops-and-robbers#137.
 
-**Repos and branches:** Tasks 1 to 14 are in arcade-base on `feature/multi-client-playtests` (PR #59). Tasks 15 to 17 are in cops-and-robbers on a branch made with `gh issue develop 137 --name feature/multi-client-playtests --base develop`, PR into `develop` with `Fixes #137`; they use the arcade-base checkout through `ARCADE_BASE`, as `make start-test PLAYTEST=1` does today.
+**Repos and branches:** Tasks 1 to 13 are in arcade-base on `feature/multi-client-playtests` (PR #59). Tasks 14 and 15 are in cops-and-robbers on a branch from `gh issue develop 137 --name feature/multi-client-playtests --base develop`, PR into `develop` with `Fixes #137`. #110's gap suite moves onto this tooling in #110's own work, not in this plan.
 
 ## Global Constraints
 
-- Follow each repo's `AGENTS.md` (arcade-base's own, and cops-and-robbers' `base/AGENTS.md` then `AGENTS.md`). No source comments unless the maintainer asks.
-- Every game-side Lua file passes `luajit -bl <file> >/dev/null`; host-side Lua runs under `luajit`. Add every new test to `make playtest-check` in arcade-base (Makefile lines 31 to 37), so `make test` runs it.
-- The only server address anywhere is exactly `127.0.0.1`. No hostnames, no other loopback forms.
-- Own client: launcher port `4444`, MCP port `29292`. Extra client `k` (1 or 2): launcher port `4444 + 2k`, MCP port `29400 + 20(k − 1)`. At most three clients in total by default (`ARCADE_PLAYTEST_MAX_EXTRA=2`).
-- Extra clients live in `${ARCADE_CLIENTS_HOME:-~/.local/share/BeamNG-arcade}/<name>/current` (user folder) and `…/<name>/launcher` (launcher folder). The own user folder is `${ARCADE_OWN_USER:-~/.local/share/BeamNG/BeamNG.drive/current}`; the tooling only reads it, apart from installer files, the join request and screenshots moved out at once.
-- Join request: `settings/arcade-playtest/join.json` in the client's user folder (Task 1 defines its fields). The own client's request expires 120 seconds after it is written.
-- Join kit launcher retry window: 120 seconds. Conducted-run defaults: a step without `timeout` gets 120 seconds, an ask without `timeout` 300 seconds. Every MCP call has a 5-second deadline.
-- Log tags: `arcade-join` (join kit), `arcade-pump` (pump), `arcade-playtest` (runner, as today).
-- Extra clients run with `-nosteam -mcpport <port>`; the own client is started with `steam -applaunch 284160 -arcadeLaunch <launch ID>`.
-- The maintainer's game is closed and restarted when `make game` or `make playtest` finds it open (maintainer's decision); the command prints that it does so.
-- Write commits, files and messages as for a public repo: no home paths other than `~`, no IP other than `127.0.0.1`. `make privacy` must pass before each push.
+- Follow each repo's `AGENTS.md`. No source comments unless the maintainer asks.
+- Game-side Lua passes `luajit -bl <file> >/dev/null`. Every new test is added to arcade-base's `make playtest-check` (Makefile lines 31 to 37); finish each arcade-base task with `make test` and `make privacy`, each cops-and-robbers task with `make test` and `make privacy`.
+- The only server address is exactly `127.0.0.1`. No hostnames, no other loopback forms.
+- Ports: own client launcher `4444` (second port `4445`), MCP `29292`. Extra client `k` (1 or 2): launcher `4444 + 2k` (second port `4445 + 2k`), MCP `29400 + 20(k − 1)`. At most two extra clients (`ARCADE_PLAYTEST_MAX_EXTRA=2`).
+- Extra client folders: `${ARCADE_CLIENTS_HOME:-~/.local/share/BeamNG-arcade}/<name>/current` and `…/<name>/launcher`; names `slot1`, `slot2`. Own user folder: `${ARCADE_OWN_USER:-~/.local/share/BeamNG/BeamNG.drive/current}`, overridable for tests only; the namespace check always uses the production path from `/etc/passwd` (Task 8).
+- Timeouts: conducted step default 120 s, ask 300 s, request 240 s; go valid 15 s; lease 10 s (heartbeat every 1 s); launcher retry 180 s; account login wait 30 s; own request expiry 120 s; overall run deadline = sum of the suite's step timeouts + 600 s.
+- Log tags: `arcade-kit` (client kit), `arcade-pump` (pump), `arcade-playtest` (runner, as today).
+- Commands are run with argument vectors (`exec`/`"$@"` in bash, `io.popen` only with arguments quoted by one shared function in Lua, Task 10); no value is pasted into a shell string unquoted.
+- Write for a public repo: no home paths other than `~`, no IP other than `127.0.0.1`.
+
+### Shared file protocol (`settings/arcade-playtest/` in each client's user folder)
+
+All JSON. The conductor writes `join.json` and `mailbox.json` (atomically: write `<name>.tmp`, then rename); the kit writes `status.json`, `outcome.json`, appends lines to `requests.jsonl`, and the runner appends to `<suite>.lines.jsonl` next to today's `<suite>.txt`.
+
+- `join.json`: `{run, role, launch, launcherPort, serverPort, suite (string|null), invocation (string|null), late (bool), start ("synced"|<extension name>), resumeAt (string|null), expires (unix seconds, 0 = run-bound), once (bool), name}`.
+- `mailbox.json`: `{run, launch, heartbeat (unix seconds), go ({attempt, until}|null), joinNow (bool), startNow (bool), over (bool), signals ({<role>: {<name>: true}}), store (object), requests ({<id>: {state: "done"|"failed", error}})}`.
+- `status.json`: `{run, launch, attempt, phase, name, session (bool), server ("127.0.0.1:<port>"|null), part ("none"|"waiting"|"running"|"done"), ready (bool), at}`. Phases: `idle`, `refused`, `waitLauncher`, `login`, `waitGo`, `joining`, `joined`, `failed`, `lost`.
+- `requests.jsonl`: one object per line, `{id, kind, at, …}` with `kind` `leave`/`join`/`rejoin` (+ `role`, `opts`), `signal` (+ `name`), `store` (+ `key`, `value`).
+- `outcome.json`: `{run, launch, invocation, outcome: "completed"|"stopped", reason}`.
+- `<suite>.lines.jsonl`: `{at (unix seconds with milliseconds), kind ("pass"|"fail"|"skip"|"note"|"look"|"summary"), name, detail, shot}` per runner line.
+
+### Client manager CLI (`probes/playtest/clients`)
+
+`ports <k>`, `create <name> <k>`, `check <name>`, `start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>]`, `stop <name> --unit-prefix <p>`, `stop-all`, `own-start --launch <id>`, `own-stop`, `own-check`. Exit 1 with a message on stderr on any refusal. Tasks 7 to 9 define each.
 
 ## Review Focus
 
-1. **Steam doesn't start the game** (Steam closed, or the launch options changed): `own-start` gives up after 60 seconds with a message naming what it waited for, and deletes the join request. Test in Task 6.
-2. **A stale launcher or game from an earlier session holds an extra client's port** (4446/4447 or its MCP range): `start` refuses and names the port and its process, instead of starting a client that talks to the wrong launcher. Test in Task 5.
-3. **An extra client folder is half-made** (missing `settings/` or `launcher/`, or no marker file after a crash during `create`): `create` completes it and `start` refuses a folder without the marker. Test in Task 4.
-4. **The test server isn't running, or its port differs from the one given**: the conductor stops before starting any client, with a message. Test in Task 10.
-5. **The suite name is invalid or the suite is missing from the kept snapshot**: the run fails before any client starts, without touching the maintainer's game. Test in Task 10.
+1. **Steam doesn't start the game within 60 s**: `own-start` exits 1 naming what it waited for. Test in Task 9.
+2. **A stale launcher or game holds an extra client's ports**: `start` refuses and names the port and its process. Test in Task 8.
+3. **A half-made extra client folder** (missing `settings/`, `launcher/` or the marker): `create` repairs it; `start` refuses a folder without the marker. Test in Task 7.
+4. **The test server isn't running, or its listener isn't the staged service's**: the run stops before any client starts. Test in Task 11.
+5. **The suite name is invalid, or the suite or its `.clients.json` is missing from the kept snapshot**: the run fails before any client starts, without touching the maintainer's game. Test in Task 12.
 
 ---
 
-### Task 1: Join request validation
+### Task 1: Runner outcomes, timestamps, context and conducted options
+
+**Files:**
+- Modify: `probes/playtest/client/lua/ge/extensions/arcadePlaytest/runner.lua`, `probes/playtest/client/lua/ge/extensions/arcadePlaytest.lua`
+- Test: `probes/playtest/tests/runner_test.lua`, `probes/playtest/tests/extension_test.lua`
+
+**Interfaces:**
+- Produces in the runner:
+  - `r.outcome` after a run ends: `"completed"` when `advance()` ran past the last step by itself and cleanup finished without error, else `"stopped"`; `r.stopReason` (`"stop"`, `"error"`, a string given to `r:stop(reason)`).
+  - `env.now()` (optional): when present, each `env.line` call receives a second argument `{at=env.now(), kind=…, name=…, detail=…}`.
+  - `env.context(ctx, api)` (optional), called once in `r:start` after `ctx` is built, with `api = {result=function(kind, name, detail)}`.
+  - `r:start(suite, steps, opts)`: `opts.from` (a step name: steps before it are skipped without lines; unknown name → FAIL `resume: no step <name>` and the run ends `stopped`); `opts.defaults = {step=number, ask=number}` fills missing timeouts.
+- Produces in the extension:
+  - `M.run(name, opts) -> started:boolean, err:string|nil`; `opts = {invocation, role, from, defaults}`; without `opts` behaviour and files are exactly today's;
+  - with `opts.invocation`: the results file's first line ends with ` invocation <id>`, every line is also appended to `settings/arcade-playtest/<name>.lines.jsonl`, and at the end `settings/arcade-playtest/outcome.json` gets `{invocation, outcome, reason}` (Task 6 adds `run` and `launch`);
+  - `M.onExtensionUnloaded` ends a running suite with reason `"unloaded"`.
+
+- [ ] **Step 1: Extend `runner_test.lua`**: a suite that reaches its end → `outcome == "completed"`; `r:stop("lease")` mid-run → `"stopped"`, `stopReason == "lease"`; a stop before the first check → `"stopped"`; a cleanup that errors → `"stopped"`; with `env.now` returning 12.5, the second `line` argument is `{at=12.5, kind="pass", name="one", …}`; `env.context` is called once with `ctx` and `api`, and `api.result("fail","x")` counts a fail; `opts.from="second"` skips the first step without lines; `opts.from="nope"` ends `stopped` with the FAIL line; `opts.defaults={step=120, ask=300}` sets 120 on a plain step without timeout and 300 on an ask; the existing assertions stay unchanged.
+- [ ] **Step 2: Extend `extension_test.lua`**: `run('demo', {invocation='i1'})` returns `true`, the first line ends `invocation i1`, `demo.lines.jsonl` gets one JSON line per result, and `outcome.json` says `completed`; `run('missing', {invocation='i2'})` returns `false, <err>` and leaves an existing results file untouched; unloading mid-run writes `stopped` with reason `unloaded`; `run('demo')` without opts writes no `.lines.jsonl` and no `outcome.json`.
+- [ ] **Step 3: Run** `luajit probes/playtest/tests/runner_test.lua && luajit probes/playtest/tests/extension_test.lua`. Expected: the new assertions fail.
+- [ ] **Step 4: Implement** the runner and extension changes.
+- [ ] **Step 5: Run** `make test`. Expected: pass, `app_test.sh` included.
+- [ ] **Step 6: Commit** `Playtest: runner outcomes, timestamps and conducted options`.
+
+### Task 2: Join request validation
 
 **Files:**
 - Create: `probes/playtest/client/lua/ge/extensions/arcadePlaytest/joinkit.lua`
-- Test: `probes/playtest/tests/joinkit_test.lua`
-- Modify: `Makefile` (add `luajit probes/playtest/tests/joinkit_test.lua` to `playtest-check`)
+- Test: `probes/playtest/tests/joinkit_test.lua`; `Makefile`
 
 **Interfaces:**
-- Produces: module `arcadePlaytest/joinkit` with
-  - `M.validate(req, ctx) -> ok:boolean, reason:string|nil`, where `req` is the decoded join request and `ctx = {now=number (unix seconds), args=table (the game's argument list), launcherIp=string|nil, launcherPort=number|nil}`;
-  - `M.argValue(args, flag) -> string|nil` (the value after `flag` in the argument list);
-  - `M.isServerAddress(ip) -> boolean` (true only for the exact string `127.0.0.1`).
-- Join request fields (JSON object): `run` (string), `role` (string), `launch` (string), `launcherPort` (integer), `serverIp` (string), `serverPort` (integer), `expires` (unix seconds; 0 means "valid while its run lasts"), `once` (boolean; true for the own client), `joined` (boolean; false = wait for a join command), `record` (array of event names), `name` (server display name).
+- Produces module `arcadePlaytest/joinkit`:
+  - `validate(req, ctx) -> ok, reason` with `ctx = {now, args (array from Engine.getStartingArgs()), launcherIp, launcherPort}`; reasons in check order: `no request`, `malformed request`, `expired`, `launch mismatch` (no `-arcadeLaunch` or a different value), `mcpremote`, `launcherIp` (set and not exactly `127.0.0.1`), `launcherPort` (an unset setting means 4444; must equal `req.launcherPort`), `server address` (the kit only ever joins `127.0.0.1`; a request field `serverIp`, if present, must be exactly that);
+  - `argValue(args, flag) -> string|nil`.
 
-- [ ] **Step 1: Write the failing test** `joinkit_test.lua` with these cases against a base valid request `{run='r1', role='cop', launch='L1', launcherPort=4446, serverIp='127.0.0.1', serverPort=30814, expires=0, once=false, joined=true, record={}, name='local test'}` and ctx `{now=1000, args={'-nosteam','-arcadeLaunch','L1'}, launcherIp=nil, launcherPort=4446}`:
-  - the base case returns `true`;
-  - `req=nil` → `false, 'no request'`; a missing or wrongly typed field → `false, 'malformed request'`;
-  - `expires=999` with `now=1000` → `false, 'expired'`; `expires=1001` → `true`;
-  - args without `-arcadeLaunch`, or with `-arcadeLaunch L2` → `false, 'launch mismatch'`;
-  - args containing `-mcpremote` → `false, 'mcpremote'`;
-  - `launcherIp='192.0.2.1'` → `false, 'launcherIp'`; `launcherIp='127.0.0.1'` → `true`;
-  - `launcherPort=4444` in ctx (request says 4446) → `false, 'launcherPort'`; `launcherPort=nil` in ctx with request 4444 → `true`, with request 4446 → `false, 'launcherPort'` (an unset setting means 4444);
-  - `serverIp` of `'localhost'`, `'127.0.0.2'`, `'127.example'`, `'::1'` → `false, 'server address'`.
-- [ ] **Step 2: Run** `luajit probes/playtest/tests/joinkit_test.lua`. Expected: fails with `module 'arcadePlaytest/joinkit' not found`.
-- [ ] **Step 3: Implement** `joinkit.lua` with the three functions above; checks run in the order of the reasons listed, and the first failing one is returned.
-- [ ] **Step 4: Run** the test and `luajit -bl probes/playtest/client/lua/ge/extensions/arcadePlaytest/joinkit.lua >/dev/null`. Expected: both pass silently.
+- [ ] **Step 1: Write the test** with a valid base request and ctx (`args = {'-nosteam','-arcadeLaunch','L1'}`), one case per reason, plus: `expires = 0` never expires; `expires = now + 1` valid; `serverIp` values `'localhost'`, `'127.0.0.2'`, `'127.example'`, `'::1'` refused; `launcherPort` unset with request 4444 valid and with 4446 refused.
+- [ ] **Step 2: Run** `luajit probes/playtest/tests/joinkit_test.lua`. Expected: module not found.
+- [ ] **Step 3: Implement** `joinkit.lua`.
+- [ ] **Step 4: Run** `make test`. Expected: pass.
 - [ ] **Step 5: Commit** `Playtest: validate join requests`.
 
-### Task 2: Event recorder and the MCP pump
+### Task 3: Mailbox, go, lease and the requests file
 
 **Files:**
-- Create: `probes/playtest/client/lua/ge/extensions/arcadePlaytest/recorder.lua`
-- Create: `probes/playtest/client/lua/ge/extensions/arcadePlaytestPump.lua`
-- Test: `probes/playtest/tests/recorder_test.lua`, `probes/playtest/tests/pump_test.lua`
-- Modify: `Makefile` (`playtest-check`)
+- Create: `probes/playtest/client/lua/ge/extensions/arcadePlaytest/mailbox.lua`
+- Test: `probes/playtest/tests/mailbox_test.lua`; `Makefile`
+
+**Interfaces:**
+- Produces `require('arcadePlaytest/mailbox').new(fs, ident)` with `fs = {read=function(path)->string|nil, write=function(path, text), now=function()->number}`, `ident = {run, launch}`:
+  - `:poll()` reads `settings/arcade-playtest/mailbox.json` (at most every 0.5 s of `now`), ignoring a mailbox whose `run` or `launch` differs;
+  - `:leaseOk() -> boolean`: a mailbox has been read and its `heartbeat` is less than 10 s old;
+  - `:goFor(attempt) -> boolean`: `go.attempt == attempt` and `now < go.until` and `leaseOk()`;
+  - `:joinNow()`, `:startNow()`, `:over() -> boolean`;
+  - `:signaled(role, name) -> boolean`, `:store() -> table`, `:requestState(id) -> nil|{state, error}`;
+  - `:append(entry)`: appends one JSON line with a fresh `id` (`<launch>-<counter>`) and `at` to `requests.jsonl` and returns the `id`;
+  - `:writeStatus(fields)`, `:writeOutcome(fields)`: write `status.json` / `outcome.json` with `run` and `launch` added.
+
+- [ ] **Step 1: Write the test** with an in-memory `fs`: a mailbox for another run or launch is ignored; `leaseOk` true at heartbeat age 9 s and false at 10 s; `goFor(1)` true for a matching unexpired go, false for attempt 2, after `until`, or with an old heartbeat; `append` twice produces two lines with ids `L1-1`, `L1-2`; `poll` called twice within 0.5 s reads once; `writeStatus({phase='joined'})` includes `run` and `launch`.
+- [ ] **Step 2: Run** `luajit probes/playtest/tests/mailbox_test.lua`. Expected: module not found.
+- [ ] **Step 3: Implement** `mailbox.lua` (JSON with the game's `jsonEncode`/`jsonDecode`, injected through `fs` as `encode`/`decode` for tests).
+- [ ] **Step 4: Run** `make test`. Expected: pass.
+- [ ] **Step 5: Commit** `Playtest: client mailbox, go and lease`.
+
+### Task 4: Multi-client suite helpers
+
+**Files:**
+- Create: `probes/playtest/client/lua/ge/extensions/arcadePlaytest/multi.lua`
+- Modify: `probes/playtest/client/lua/ge/extensions/arcadePlaytest/runner.lua` (`M.helpers` gains the helpers below through `multi.install(helpers)`)
+- Test: `probes/playtest/tests/multi_test.lua`; `Makefile`
+
+**Interfaces:**
+- Consumes: Task 1 `env.context`, `api.result`; Task 3 mailbox.
+- Produces:
+  - `multi.context(mailbox, info)` with `info = {run, role, own}` → a function for `env.context(ctx, api)` that adds: `ctx.run` (string), `ctx.role` (string), `ctx.isOwn` (boolean), `ctx.request(kind, role, opts) -> id` (refuses an unknown `kind`), `ctx.signal(name)`, `ctx.store.get(key)`, `ctx.store.set(key, value)` (set is appended as a `store` request and also kept locally until the mailbox reflects it);
+  - helpers: `h.on(role, step)` (a step whose `enter`/`poll` run only when `ctx.role == role`, otherwise it passes at once without lines); `h.request(name, kind, role, opts, timeout)` (default 240 s; `poll` returns true on `done`, raises the error on `failed`); `h.waitFor(name, role, signal, timeout)` (true once `mailbox:signaled(role, signal)`); `h.ask` in a part whose `ctx.isOwn` is false fails at `enter` with `no person at this client`;
+  - `multi.required(steps, role, lines) -> missing:array`: names in `steps.required[role]` without a `pass` or `fail` line.
+
+- [ ] **Step 1: Write the test** with a fake mailbox and the real runner: `h.on('second', step)` runs only in a run with role `second` and leaves no line elsewhere; `h.request('rj','rejoin','second')` appends `{kind='rejoin', role='second'}` and passes when the fake mailbox reports `done`, fails with the error on `failed`, and times out at 240 s; `h.waitFor('w','second','seated')` passes once `signals.second.seated` appears; `ctx.store.set('k', 1)` appends a store entry and `get('k')` returns 1; an ask in a non-own part fails with `no person at this client`; `required` reports `check 2` when only a note exists for it.
+- [ ] **Step 2: Run** `luajit probes/playtest/tests/multi_test.lua`. Expected: fail.
+- [ ] **Step 3: Implement** `multi.lua` and the helper installation.
+- [ ] **Step 4: Run** `make test`. Expected: pass.
+- [ ] **Step 5: Commit** `Playtest: roles, requests, signals and the store for suites`.
+
+### Task 5: Input and screenshot checks
+
+**Files:**
+- Modify: `probes/playtest/client/lua/ge/extensions/arcadePlaytest/multi.lua`
+- Test: extend `probes/playtest/tests/multi_test.lua`
 
 **Interfaces:**
 - Produces:
-  - `require('arcadePlaytest/recorder').new(env)` with `env = {listen=function(event, fn), now=function() -> number}`; the recorder has `:watch(event)` (idempotent), `:take(event) -> array of {at=number, session=integer, data=any}` (returns and clears), `:newSession()` (increments the session counter; entries carry the counter value at arrival).
-  - Extension `arcadePlaytestPump` with `M.arm(ip:string, port:integer)`, `M.disarm()`, `M.onUpdate(dtReal, dtSim, dtRaw)`. It calls BeamMP's original `mcp_server.onUpdate` only when armed, `MPCoreNetwork.isMPSession()` is true, and `MPCoreNetwork.getCurrentServer()` has `ip == armed ip` and `tonumber(port) == armed port`. The original is found as in the maintainer's `cnrMcpPump.lua`: the upvalue `extensions_mcp_server_onUpdate` of the global wrapper `extensions_mcp_server_onUpdate_overwrite`. Log state changes once each under `arcade-pump`.
+  - `h.input(name, action)`: a step that triggers the input action `action` the way a key press does, through the game's action definitions (find how `core_input_actions` and the action `onDown` handlers are reached; `switch_next_vehicle` is handled in `lua/ge/extensions/core/vehicles.lua`), and fails with `blocked: <action>` when `core_input_actionFilter.isActionBlocked(action)` is true;
+  - `h.look(name, question)`: a step that takes a screenshot into `screenshots/arcade-playtest/<run>/<role>-<name>` with `createScreenshotTracked` (`lua/ge/screenshot.lua` around line 1352), polls `getScreenshotCompletion(id)` until it reports success (then a `look` line with `shot` set to the path relative to the user folder) or failure (a FAIL), with a 15 s limit. The run ID comes from `ctx.run` (Task 4).
 
-- [ ] **Step 1: Write the failing tests.**
-  - `recorder_test.lua`: with a fake `listen` that stores handlers, `watch('a')` twice registers one handler; two `a` events in session 0, then `newSession()`, then one more: `take('a')` returns three entries with sessions `0,0,1` and `at` from `env.now`; a second `take('a')` returns `{}`; an event for an unwatched name is not stored.
-  - `pump_test.lua`: with stubbed globals (`extensions.mcp_server.onUpdate == wrapper`, a wrapper whose upvalue `extensions_mcp_server_onUpdate` is a counting function, a stub `MPCoreNetwork`): not armed → 0 calls; armed `('127.0.0.1', 30814)` in a session on `127.0.0.1:30814` → 1 call per update; current server port `30815`, ip `127.0.0.2`, or not in a session → 0 calls; after `disarm()` → 0 calls.
-- [ ] **Step 2: Run** both tests. Expected: module not found.
-- [ ] **Step 3: Implement** `recorder.lua` and `arcadePlaytestPump.lua` to the interfaces above.
-- [ ] **Step 4: Run** both tests and `luajit -bl` on both files. Expected: pass.
-- [ ] **Step 5: Commit** `Playtest: event recorder and armed MCP pump`.
+- [ ] **Step 1: Extend the test** with stubs: `h.input` on an unblocked action calls the stub action handler once; on a blocked action it fails with `blocked: switch_next_vehicle`; `h.look` stays pending while the stubbed completion reports pending, writes one `look` line with the expected relative path on success, and a FAIL on failure or after 15 s.
+- [ ] **Step 2: Run** the test. Expected: fail.
+- [ ] **Step 3: Implement.** Confirm the input path against the game Lua before writing it, and note in the commit message which function triggers the action.
+- [ ] **Step 4: Run** `make test`. Expected: pass.
+- [ ] **Step 5: Commit** `Playtest: input actions and screenshot checks in suites`.
 
-### Task 3: Join kit extension and installer
+### Task 6: The client kit, the pump and the installer
 
 **Files:**
-- Create: `probes/playtest/client/lua/ge/extensions/arcadePlaytestJoin.lua`
-- Create: `probes/playtest/client/scripts/arcadePlaytest/modScript.lua`
-- Modify: `probes/playtest/install.sh` (`valid()` and `paths`: add `lua/ge/extensions/arcadePlaytestJoin.lua`, `lua/ge/extensions/arcadePlaytestPump.lua`, `lua/ge/extensions/arcadePlaytest/joinkit.lua`, `lua/ge/extensions/arcadePlaytest/recorder.lua`, `scripts/arcadePlaytest/modScript.lua`)
-- Test: `probes/playtest/tests/join_test.lua`; extend `probes/playtest/tests/install_test.sh`
-- Modify: `Makefile` (`playtest-check`)
+- Create: `probes/playtest/client/lua/ge/extensions/arcadePlaytestKit.lua`, `probes/playtest/client/lua/ge/extensions/arcadePlaytestPump.lua`, `probes/playtest/client/scripts/arcadePlaytest/modScript.lua`
+- Modify: `probes/playtest/install.sh` (`valid()` and `paths`: the two extensions, `arcadePlaytest/joinkit.lua`, `arcadePlaytest/mailbox.lua`, `arcadePlaytest/multi.lua`, `scripts/arcadePlaytest/modScript.lua`)
+- Test: `probes/playtest/tests/kit_test.lua`, `probes/playtest/tests/pump_test.lua`; extend `probes/playtest/tests/install_test.sh`; `Makefile`
 
 **Interfaces:**
-- Consumes: Task 1 `validate`, `argValue`; Task 2 recorder and `arcadePlaytestPump.arm`.
-- Produces: extension `arcadePlaytestJoin` with
-  - `M.phase() -> string`, one of `idle`, `refused`, `waitLauncher`, `login`, `waitLogin`, `waiting` (late role), `joining`, `joined`, `failed`;
-  - `M.identity() -> {run, role, launch, userPath, phase, name}` (`name` from `MPConfig.getNickname()`), or `nil` when the phase is `idle` or `refused`;
-  - `M.join()` (starts the join of a late role; ignored in other phases);
-  - `M.watch(event)` and `M.take(event) -> array` (the recorder's, see Task 2);
-  - `M.inSession() -> boolean` (`MPCoreNetwork.isMPSession()` with the requested server);
-  - `M.shot(label) -> token|nil` and `M.shotResult(token) -> 'pending' | {ok=true, path=string} | {ok=false, err=string}` (Task 13 fills these in; here they return `nil` and `{ok=false, err='not implemented'}`).
-- `modScript.lua` contents: load `arcadePlaytestJoin` and set its unload mode to `manual`.
-- Behaviour at extension load: read `/settings/arcade-playtest/join.json` with `jsonReadFile`; call `validate` with `ctx.now = os.time()`, `ctx.args = args`, `ctx.launcherIp = settings.getValue('launcherIp')`, `ctx.launcherPort = settings.getValue('launcherPort')`. On failure log `refused: <reason>` and do nothing else. On success: watch the request's `record` events, arm the pump with `serverIp, serverPort`, then in `onUpdate` follow: wait for `MPCoreNetwork.isLauncherConnected()`, calling `MPCoreNetwork.connectToLauncher(true)` every 5 seconds for at most 120 seconds (then `failed`); when not logged in (`getAuthResult()` lacks `success == true` and `Auth == 1`) call `MPCoreNetwork.login()` once and wait up to 30 seconds; when `joined == false` stop in `waiting` until `M.join()`; then `MPCoreNetwork.connectToServer(serverIp, serverPort, name, true)`; if `once`, delete the request file; `joined` once `isMPSession()` is true. On every MP session start, call the recorder's `newSession()`. Log each phase change under `arcade-join`.
+- Consumes: Tasks 1 to 5.
+- `modScript.lua`: loads `arcadePlaytestKit` with unload mode `manual`.
+- `arcadePlaytestPump`: `M.arm(port)`, `M.disarm()`, `M.onUpdate(…)`. Calls BeamMP's original `mcp_server.onUpdate` (the upvalue `extensions_mcp_server_onUpdate` of the global `extensions_mcp_server_onUpdate_overwrite`, as in the maintainer's `cnrMcpPump.lua`) only when armed, `MPCoreNetwork.isMPSession()` and `getCurrentServer()` is exactly `127.0.0.1` with the armed port.
+- `arcadePlaytestKit` behaviour (an `onUpdate` state machine, phases from the header):
+  1. Read `join.json`; `joinkit.validate` with `Engine.getStartingArgs()`, `os.time()`, `settings.getValue('launcherIp')`, `settings.getValue('launcherPort')`. Failure → phase `refused`, log the reason, nothing else.
+  2. `waitLauncher`: until `MPCoreNetwork.isLauncherConnected()`, call `connectToLauncher(true)` every 5 s, up to 180 s, then `failed`.
+  3. `login`: a request whose `role` is played by a guest (the kit knows from `join.json`: own → account, extra → guest) calls `MPCoreNetwork.login()` once when `getAuthResult()` lacks `success == true` and `Auth == 1`; an account client waits up to 30 s for its saved-key login and never calls `login()`; then `failed`.
+  4. `waitGo`: attempt counter starts at 1; a late role waits for `mailbox:joinNow()` first; then waits for `mailbox:goFor(attempt)`.
+  5. `joining`: `connectToServer('127.0.0.1', serverPort, name, true)`, arm the pump with `serverPort`, delete `join.json` when `once`; phase `joined` when `isMPSession()` and the current server matches.
+  6. Part start: when `suite` is set, `arcadePlaytest.run(suite, {invocation, role, from=resumeAt, defaults={step=120, ask=300}})` with `env.context` from `multi.context(mailbox, {run, role, own = (the request's role is the own role, known from the request field `once`)})`, at the role's start point: `"synced"` → when `mailbox:startNow()`; an extension name → when `extensions.isExtensionLoaded(name)`; `ready = true` in the status once the first step has run.
+  7. Lease: from `waitGo` on, when `mailbox:leaseOk()` turns false, or `mailbox:over()`, stop the part with reason `lease` or `over` (cleanup runs), phase `lost` (on lease) and no further join.
+  8. Status: write `status.json` on every phase or part change; `outcome.json` gets `run` and `launch` added; log stages under `arcade-kit`, including one line `launch <id>` at start.
 
-- [ ] **Step 1: Write the failing test** `join_test.lua`, with stubs for `jsonReadFile`, `FS:removeFile`, `settings.getValue`, `args`, `os.time`, `MPCoreNetwork`, `MPConfig`, `extensions.load`, `log`, and `arcadePlaytestPump`:
-  - no request file → phase `idle`, no `MPCoreNetwork` call, pump not armed;
-  - request with `launch='L1'`, args without `-arcadeLaunch` → phase `refused`, pump not armed;
-  - valid guest request, launcher not connected for 6 simulated seconds → `connectToLauncher` called at 5 s; launcher connects → `login()` called once (auth empty); auth becomes `{success=true}` → `connectToServer('127.0.0.1', 30814, 'local test', true)` called once; `isMPSession` true → phase `joined`;
-  - launcher never connects → after 120 simulated seconds phase `failed` and no more `connectToLauncher` calls;
-  - account request (`auth = {Auth=1}`) → no `login()` call;
-  - `joined=false` → phase `waiting`, no `connectToServer` until `M.join()`, then one call;
-  - `once=true` → the request file is removed after `connectToServer`;
-  - `identity()` returns `run`, `role`, `launch` from the request.
-- [ ] **Step 2: Run** `luajit probes/playtest/tests/join_test.lua`. Expected: fails, module not found.
-- [ ] **Step 3: Implement** `arcadePlaytestJoin.lua` and `modScript.lua` as specified; then the installer changes.
-- [ ] **Step 4: Extend** `install_test.sh`: an install puts `scripts/arcadePlaytest/modScript.lua` and the four new Lua files in the user folder and records them; `--remove` deletes them and removes the empty `scripts/arcadePlaytest` folder; a foreign `scripts/arcadePlaytest/modScript.lua` makes the install refuse.
-- [ ] **Step 5: Run** `make playtest-check`. Expected: pass.
-- [ ] **Step 6: Commit** `Playtest: join kit loaded at game start`.
+- [ ] **Step 1: Write `pump_test.lua`** (armed/unarmed, wrong port, wrong address `127.0.0.2`, no session → no call; matching → one call per update).
+- [ ] **Step 2: Write `kit_test.lua`** with stubs for `jsonReadFile`/`readFile`/`writeFile`, `FS:removeFile`, `Engine.getStartingArgs`, `settings.getValue`, `os.time`, `MPCoreNetwork`, `extensions`, `arcadePlaytest` and a fake clock: no request → `idle` and no `MPCoreNetwork` call; `-mcpremote` → `refused`, pump never armed; guest flow → `connectToLauncher` at 5 s intervals, one `login()`, no join without a go, no join with an expired go or one for attempt 2 or another launch, join within a valid go, pump armed with the server port, `joined` only when the session matches; account flow → `login()` never called, `failed` after 30 s without auth; launcher never connecting → `failed` at 180 s; late role → no join before `joinNow`; `start="synced"` → `arcadePlaytest.run` only after `startNow`; `start="copsAndRobbers"` → run as soon as the stub reports it loaded, before `joined`; heartbeat ageing past 10 s during a part → part stopped with reason `lease`, phase `lost`; `once` → `join.json` removed after connecting.
+- [ ] **Step 3: Extend `install_test.sh`**: the new files are installed and recorded, removed with `--remove` (including the empty `scripts/arcadePlaytest`), and a foreign `scripts/arcadePlaytest/modScript.lua` makes the install refuse.
+- [ ] **Step 4: Run** the three tests. Expected: fail.
+- [ ] **Step 5: Implement** the pump, the kit, `modScript.lua` and the installer changes.
+- [ ] **Step 6: Run** `make test`. Expected: pass.
+- [ ] **Step 7: Commit** `Playtest: client kit that joins on the conductor's go`.
 
-### Task 4: Client manager: ports, folders and isolation
+### Task 7: Client manager: ports, folders and isolation
 
 **Files:**
-- Create: `probes/playtest/clients` (bash, executable)
-- Create: `probes/playtest/lib/clients-common.sh` (sourced helpers)
-- Test: `probes/playtest/tests/clients_test.sh`
-- Modify: `Makefile` (`bash probes/playtest/tests/clients_test.sh` and `bash -n` of both scripts in `playtest-check`)
+- Create: `probes/playtest/clients`, `probes/playtest/lib/clients-common.sh`
+- Test: `probes/playtest/tests/clients_test.sh`; `Makefile` (`bash -n` of both scripts and the test)
 
 **Interfaces:**
-- Produces CLI (all output on stdout, errors on stderr with exit 1):
-  - `clients ports <k>` → prints `launcher=<n> mcp=<n>` for k in 1..`ARCADE_PLAYTEST_MAX_EXTRA`; refuses others;
-  - `clients create <name> <k>` → makes `$ARCADE_CLIENTS_HOME/<name>/{current/settings,launcher}`, writes `launcher/Launcher.cfg` (`Port` = launcher port, `Build` `Default`, `CachingDirectory` `./Resources`), merges into `current/settings/settings.json` with jq: `launcherPort`, `enableMcp: true`, `GraphicDisplayModes: "Window"`, `GraphicDisplayResolutions: "1280 720"`, `GraphicOverallQuality`, `GraphicMeshQuality`, `GraphicLightingQuality`, `GraphicShadowsQuality`, `GraphicTerrainQuality`, `GraphicTextureQuality` all `"Lowest"`, `GraphicAntialias: 0`, `fpsLimitBackgroundEnabled: true`, `fpsLimitBackground: 20`, and deletes `launcherIp`; writes `current/settings/beammp/config.json` with `tos: true`; seeds `current/settings/` from another existing client's `settings/` (excluding `cloud/` and `arcade-playtest/`) before merging, when one exists, and otherwise prints that the first start will show the game's intro; writes the marker `current/.arcade-client` containing `<name>`. Running it again repairs a half-made folder;
-  - `clients check <name>` → runs the isolation checks below; prints `ok` or the offending path.
-- Isolation checks (in `clients-common.sh`, function `check_isolation <client root>`): with `realpath -e`, the client root and each of `current`, `current/mods`, `current/mods/multiplayer`, `current/settings`, `current/lua`, `current/scripts`, `current/screenshots`, `launcher` (each checked when it exists) contains no symlink component and doesn't resolve inside `$ARCADE_OWN_USER/..` (the own `BeamNG.drive` folder); the own folder doesn't resolve inside the client root; `stat -c %d:%i` of each of those paths differs from that of every directory under the own `BeamNG.drive` folder to depth 3; `findmnt -rn -o TARGET` lists no mount point under the client root.
-- Environment for tests: `ARCADE_CLIENTS_HOME`, `ARCADE_OWN_USER`, `ARCADE_PLAYTEST_MAX_EXTRA`, and PATH stubs.
+- `clients ports <k>` → `launcher=<n> second=<n+1> mcp=<m>`.
+- `clients create <name> <k>`: makes `<root>/{current/settings,launcher}`; writes `launcher/Launcher.cfg` (`Port`, `Build: "Default"`, `CachingDirectory: "./Resources"`); seeds `current/settings/` from the other slot's `settings/` (without `cloud/` and `arcade-playtest/`) when it exists, else prints that the first start shows the intro; merges with jq: `launcherPort`, `enableMcp: true`, `GraphicDisplayModes: "Window"`, `GraphicDisplayResolutions: "1280 720"`, `GraphicOverallQuality`/`GraphicMeshQuality`/`GraphicLightingQuality`/`GraphicShadowsQuality`/`GraphicTerrainQuality`/`GraphicTextureQuality: "Lowest"`, `GraphicAntialias: 0`, `fpsLimitBackgroundEnabled: true`, `fpsLimitBackground: 20`, deletes `launcherIp`; writes `current/settings/beammp/config.json` `{"tos": true}`; writes the marker `current/.arcade-client` with `<name>`. Repeating it repairs a half-made folder. Every write goes through `check_destination`.
+- `clients check <name>` → `ok` or the offending path; it runs `check_tree`.
+- `clients-common.sh`:
+  - `check_destination <path>`: no symlink component; resolved path outside the own `BeamNG.drive` folder (`$ARCADE_OWN_USER/..`); its and its parent's `stat -c %d:%i` differ from every directory under the own `BeamNG.drive` folder;
+  - `check_tree <root>`: `find <root> -type l` empty; `find <root> -type f -links +1` empty; `findmnt -rn -o TARGET` lists nothing under `<root>`; `Launcher.cfg`'s `CachingDirectory` is exactly `./Resources`.
 
-- [ ] **Step 1: Write the failing test** `clients_test.sh` with a temporary `HOME`, `ARCADE_OWN_USER=$tmp/own/BeamNG.drive/current` (containing `settings/` and a sentinel `mods/multiplayer/sentinel.zip`), `ARCADE_CLIENTS_HOME=$tmp/arcade`:
-  - `ports 1` prints `launcher=4446 mcp=29400`, `ports 2` prints `launcher=4448 mcp=29420`, `ports 3` exits 1; the MCP ranges `[29292,29311]`, `[29400,29419]`, `[29420,29439]` don't overlap;
-  - `create a 1` writes the settings values above (checked with jq), removes a pre-existing `launcherIp`, and writes the marker; `create b 2` copies `a`'s other settings keys but keeps its own `launcherPort`;
-  - after `rm` of `b`'s marker, `create b 2` restores it (Review Focus 3);
-  - `check a` prints `ok`;
-  - replacing `a/current/mods` with a symlink into the own folder → `check a` exits 1 naming the path, and the sentinel still exists;
-  - a bind mount can't be made in the test without privileges, so `findmnt` is a PATH stub that lists `$ARCADE_CLIENTS_HOME/a/current/mods/multiplayer` → `check a` exits 1 naming it;
-  - `ARCADE_CLIENTS_HOME` inside the own folder → `create` exits 1 before writing anything.
-- [ ] **Step 2: Run** `bash probes/playtest/tests/clients_test.sh`. Expected: fails, `clients` not found.
-- [ ] **Step 3: Implement** `clients` (subcommand dispatch) and `clients-common.sh` (`ports`, `check_isolation`, `create`).
-- [ ] **Step 4: Run** the test and `make playtest-check`. Expected: pass.
+- [ ] **Step 1: Write the test** with a temp `HOME`, `ARCADE_OWN_USER=$tmp/own/BeamNG.drive/current` holding `settings/` and a sentinel `mods/multiplayer/sentinel.zip` with known contents, `ARCADE_CLIENTS_HOME=$tmp/arcade`: port lines for 1 and 2, refusal for 3, non-overlapping MCP ranges `[29292,29311]`, `[29400,29419]`, `[29420,29439]`; `create slot1 1` writes the values (jq), removes a seeded `launcherIp`, writes the marker; `create slot2 2` copies `slot1`'s other keys and keeps its own `launcherPort`; deleting `slot2`'s marker, `launcher/` or `settings/` and running `create` again repairs it (Review Focus 3); `check` refuses, naming the path, for: a symlink anywhere in the tree, a hard link of a regular file (`ln` a file inside the tree to one outside), a `findmnt` PATH stub listing a mount under the tree, `CachingDirectory` set to `/tmp/x`; `ARCADE_CLIENTS_HOME` inside the own folder → `create` exits 1 before writing; after every refusal the sentinel's contents are unchanged.
+- [ ] **Step 2: Run** `bash probes/playtest/tests/clients_test.sh`. Expected: fail.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `make test`. Expected: pass.
 - [ ] **Step 5: Commit** `Playtest: client manager folders, ports and isolation`.
 
-### Task 5: Client manager: start and stop extra clients
+### Task 8: Client manager: extra clients
 
 **Files:**
 - Modify: `probes/playtest/clients`, `probes/playtest/lib/clients-common.sh`
-- Create: `probes/playtest/lib/clients-ns.sh` (runs inside the namespace)
-- Test: extend `probes/playtest/tests/clients_test.sh`
+- Create: `probes/playtest/lib/clients-ns.sh`
+- Test: extend `probes/playtest/tests/clients_test.sh`; create `probes/playtest/tests/clients_ns_test.sh`; `Makefile`
 
 **Interfaces:**
-- Consumes: Task 4 `ports`, `check_isolation`, `create`; Task 1 request fields; the installer.
-- Produces CLI:
-  - `clients start <name> --slot <k> --run <id> --role <role> --launch <id> --server-port <p> [--late] [--record <a,b>] [--bind-to <unit>] [--suites <dir>]` → runs `check_isolation`; refuses when the launcher port, the next port, or any port of the MCP range is in use (`ss -ltnpH`), naming the port and process (Review Focus 2); runs `install.sh [--suites <dir>] <client>/current`; writes the join request (`expires: 0`, `once: false`, `joined` false with `--late`); starts two user services with `systemd-run --user --collect --unit=arcade-client-<name>-launcher` and `--unit=arcade-client-<name>-game`, each with `-p BindsTo=<unit> -p After=<unit>` when `--bind-to` is given, the game service with `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE` passed through `--setenv`; the launcher service runs `clients-ns.sh launcher <client root> <launcher port>` and the game service `clients-ns.sh game <client root> <mcp port> <launch id>`; the game starts only after the launcher's port is listening (wait up to 30 s);
-  - `clients stop <name>` → `systemctl --user stop` both services; succeeds when they're already gone;
-  - `clients stop-all` → stops every `arcade-client-*` service.
-- `clients-ns.sh` behaviour: `unshare --user --map-root-user --mount --propagation private` then `mount --bind <client root>/current <own BeamNG.drive>/current` (the path the launcher hardcodes, from `ARCADE_OWN_USER`), then a nested `unshare --user --map-user=<uid> --map-group=<gid>`; inside, it checks that `<own BeamNG.drive>/current/.arcade-client` exists and contains the client's name, and exits 1 before running anything otherwise; `launcher` mode runs `beammp-launcher --port <p> --no-launch --no-update` with `BEAMMP_DIR=<client root>/launcher` (`beammp-launcher` from `PATH`, overridable with `ARCADE_LAUNCHER`); `game` mode runs `<game dir>/BinLinux/BeamNG.drive.x64 -nosteam -mcpport <port> -arcadeLaunch <id>` (`<game dir>` from `BEAMNG_GAME_DIR`, default `~/.local/share/Steam/steamapps/common/BeamNG.drive`).
+- `clients start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>]`:
+  1. `check_tree`; refuse without the marker;
+  2. refuse when the launcher port, the second port or any port of the MCP range has a listener (`ss -ltnpH`), naming port and process (Review Focus 2);
+  3. start `<p>-<name>-launcher` with `systemd-run --user --collect --unit=… [-p BindsTo=<unit> -p After=<unit>] <clients-ns.sh> launcher <root> <launcher port>`;
+  4. wait up to 90 s until the core port's listener belongs to that unit's main process or its child (`systemctl --user show -p MainPID`, `/proc/<pid>/task/*/children`), else stop the unit and exit 1;
+  5. start `<p>-<name>-game` the same way with `--setenv` for `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE`, running `<clients-ns.sh> game <root> <mcp port> <launch>`;
+  6. print `launcher_pid=<pid> game_unit=<unit>`.
+- `clients stop <name> --unit-prefix <p>`: stops both units; succeeds when they're gone. `clients stop-all`: stops every unit matching `arcade-*-slot*-*`.
+- `clients-ns.sh <mode> <root> <port> [launch]`: `unshare --user --map-root-user --mount --propagation private`, `mount --bind <root>/current <production path>` (the production path is `<home from getent passwd $(id -u)>/.local/share/BeamNG/BeamNG.drive/current`, never `ARCADE_OWN_USER`), then a nested `unshare --user --map-user=<uid> --map-group=<gid>`; inside, require `<production path>/.arcade-client` to contain the client's name, else exit 1 before running anything; `launcher` mode runs `beammp-launcher --port <port> --no-launch --no-update` with `BEAMMP_DIR=<root>/launcher`; `game` mode runs `<game dir>/BinLinux/BeamNG.drive.x64 -nosteam -mcpport <port> -arcadeLaunch <launch>`. Overridable for tests: `ARCADE_UNSHARE`, `ARCADE_MOUNT`, `ARCADE_LAUNCHER`, `ARCADE_GAME` (commands), `BEAMNG_GAME_DIR`.
 
-- [ ] **Step 1: Extend the test** with PATH stubs that record their arguments: `systemd-run`, `systemctl`, `ss` (prints nothing by default), `unshare` and `mount` are not run by `start` itself (they run inside the services), so assert on the recorded `systemd-run` lines:
-  - `start a --slot 1 --run r1 --role cop --launch L1 --server-port 30814 --bind-to arcade-playtest-r1.service` writes `a/current/settings/arcade-playtest/join.json` with the expected fields (jq), and records two `systemd-run` calls with `--unit=arcade-client-a-launcher` / `--unit=arcade-client-a-game`, both with `BindsTo=arcade-playtest-r1.service`;
-  - `--late --record cnr_spectate` writes `joined: false` and `record: ["cnr_spectate"]`;
-  - an `ss` stub that lists `127.0.0.1:4446` with `users:(("BeamMP-Launcher",pid=42,…))` makes `start` exit 1 with a message containing `4446` and `BeamMP-Launcher`, with no `systemd-run` call;
-  - a failing `check_isolation` (the Task 4 symlink case) stops before `install.sh` and `systemd-run`;
-  - `stop a` records `systemctl --user stop arcade-client-a-game.service arcade-client-a-launcher.service`.
-- [ ] **Step 2: Add a namespace test** `probes/playtest/tests/clients_ns_test.sh`, skipped with a printed `SKIP` when `unshare --user --map-root-user true` fails: with `ARCADE_LAUNCHER` a script that prints `ls` of the hardcoded path, `clients-ns.sh launcher` shows the client's files and not the own folder's sentinel; with a client root missing its marker it exits 1 without running the stub.
-- [ ] **Step 3: Run** both tests. Expected: fail.
-- [ ] **Step 4: Implement** `start`, `stop`, `stop-all` and `clients-ns.sh`.
-- [ ] **Step 5: Run** both tests and `make playtest-check`. Expected: pass (the namespace test may print SKIP in CI).
-- [ ] **Step 6: Commit** `Playtest: start and stop extra clients in their own namespace`.
-
-### Task 6: Client manager: the maintainer's own client
-
-**Files:**
-- Modify: `probes/playtest/clients`, `probes/playtest/lib/clients-common.sh`
-- Test: extend `probes/playtest/tests/clients_test.sh`
-
-**Interfaces:**
-- Produces CLI:
-  - `clients own-start --run <id> --launch <id> --server-port <p> [--late] [--record <a,b>]` → reads (never writes) `$ARCADE_OWN_USER/settings/settings.json`: refuses unless `launcherPort` is absent or 4444 and `launcherIp` absent or `127.0.0.1`; if a game process is running (`pgrep -f 'BinLinux/BeamNG.drive.x64'` whose command line lacks `-nosteam`), prints `Closing the running game to restart it for the playtest.` and runs `own-stop`; writes the join request (`once: true`, `expires: now + 120`, `launcherPort: 4444`); runs `steam -applaunch 284160 -arcadeLaunch <id>`; waits up to 60 s for a game process whose command line contains `-arcadeLaunch <id>`, else deletes the request and exits 1 with `The game did not start through Steam within 60 seconds.` (Review Focus 1); if that command line contains `-mcpremote`, runs `own-stop`, deletes the request and exits 1; waits up to 30 s for a listener on 4444 whose process has the same parent process as the game, else `own-stop` and exit 1; prints `pid=<game pid>`;
-  - `clients own-stop` → sends SIGTERM to the own game process, waits up to 20 s, then SIGKILL; then waits up to 10 s for no listener on 4444; succeeds when no game runs;
-  - `clients own-clear` → deletes the own join request if present.
-
-- [ ] **Step 1: Extend the test** with PATH stubs for `steam`, `pgrep`, `ps`, `kill`, `ss`, driven by files in the temp folder:
-  - settings with `launcherPort: 4446` → exit 1 naming `launcherPort`, no `steam` call, settings file unchanged (checksum);
-  - `launcherIp: "192.0.2.1"` → exit 1 naming `launcherIp`;
-  - a running own game (stub `pgrep` lists it, its command line without `-nosteam`) → the message above, a recorded `kill` of its pid, then the `steam -applaunch 284160 -arcadeLaunch L1` call;
-  - a running extra-client game (command line with `-nosteam`) is never killed;
-  - `steam` that starts nothing → exit 1 with the 60-second message, request file gone (use `ARCADE_OWN_TIMEOUT=2` to shorten the wait in tests);
-  - a started game whose command line contains `-mcpremote` → `kill` recorded, exit 1, request gone;
-  - a started game and a 4444 listener with the same parent → prints `pid=`, request present with `once: true` and `expires` between now+115 and now+120.
-- [ ] **Step 2: Run** the test. Expected: fail.
-- [ ] **Step 3: Implement** `own-start`, `own-stop`, `own-clear` (timeouts overridable with `ARCADE_OWN_TIMEOUT` for tests only).
-- [ ] **Step 4: Run** the test and `make playtest-check`. Expected: pass.
-- [ ] **Step 5: Commit** `Playtest: start the maintainer's game through Steam`.
-
-### Task 7: Conductor transport: JSON and the MCP client
-
-**Files:**
-- Create: `probes/playtest/conductor/json.lua`, `probes/playtest/conductor/mcp.lua`
-- Test: `probes/playtest/tests/conductor_mcp_test.lua`, with a fake curl `probes/playtest/tests/fake_curl.sh`
-- Modify: `Makefile` (`playtest-check`)
-
-**Interfaces:**
-- Produces:
-  - `json.encode(value) -> string` and `json.decode(text) -> value|nil, err` (objects, arrays, strings with escapes and `\u` codes, numbers, booleans, null as `json.null`);
-  - `require('mcp').new{port=integer, deadline=number (default 5), curl=string (default 'curl')}` → client with:
-    - `:call(tool, args) -> result|nil, err` (JSON-RPC `tools/call` over HTTP POST to `http://127.0.0.1:<port>/mcp`, after a lazy `initialize` plus `notifications/initialized`; keeps the `Mcp-Session-Id` header; accepts a JSON body or an SSE body with `data:` lines; every curl call uses `--max-time <deadline>`; `err` is `'timeout'`, `'http <code>'` or the JSON-RPC error message; on any error the session is dropped so the next call initializes again);
-    - `:lua(code) -> value|nil, err`: calls the `run_lua` tool with `local __f = function() <code> end; return jsonEncode({v = __f()})` and decodes `.v` (so `false`, numbers, strings and tables arrive as values);
-    - `:shot() -> path|nil, err`: the `screenshot` tool (Task 13 uses the join kit's own call instead; this one is for ad-hoc use).
-- Check the exact tool argument names, the result envelope and SSE use against `~/.local/share/Steam/steamapps/common/BeamNG.drive/lua/ge/extensions/mcp/server.lua` and `tools/system.lua` before writing the fake.
-
-- [ ] **Step 1: Write the failing test.** `fake_curl.sh` reads the request body file, answers from a scenario directory (`FAKE_MCP_DIR`) and records every call. Cases: `json` round trips `{a={1,2,'x'}, b=false, c='é"\n'}`; `:lua('return false')` → `false` (not the string); `:lua('return {x=1}')` → table with `x == 1`; an `initialize` then two calls reuse one session ID; a scenario that sleeps past the deadline → `nil, 'timeout'` and the next call initializes again; an HTTP 500 → `nil, 'http 500'`; an SSE-framed answer decodes like a JSON one; every recorded curl call contains `--max-time 5` and the URL host `127.0.0.1`.
-- [ ] **Step 2: Run** `luajit probes/playtest/tests/conductor_mcp_test.lua`. Expected: fail.
-- [ ] **Step 3: Implement** `json.lua` and `mcp.lua` (curl through `io.popen`, request bodies through a temporary file, never through the shell command line).
-- [ ] **Step 4: Run** the test. Expected: pass.
-- [ ] **Step 5: Commit** `Playtest: conductor MCP client`.
-
-### Task 8: Runner context hook, host env and the report
-
-**Files:**
-- Modify: `probes/playtest/client/lua/ge/extensions/arcadePlaytest/runner.lua` (`r:start`: after `ctx` is built, call `env.context(ctx, api)` when `env.context` exists, with `api = {result=function(kind, name, detail)}` wrapping the local `result`)
-- Create: `probes/playtest/conductor/env.lua`, `probes/playtest/conductor/report.lua`
-- Test: extend `probes/playtest/tests/runner_test.lua`; create `probes/playtest/tests/conductor_env_test.lua`
-- Modify: `Makefile` (`playtest-check`)
-
-**Interfaces:**
-- Consumes: Task 7 client (`:lua`).
-- Produces:
-  - `require('report').new{dir=string, suite=string, commit=string|nil, invocation=string}` → `:line(role, text)` (appends `[<role>] <text>`), `:look(role, name, question, shot)`, `:review()` (the `LOOK` entries), `:finish(counts, fps)` (summary line `Summary: <p> PASS, <f> FAIL, <s> SKIP, <l> LOOK`, the `fps` line, then `For the maintainer to skim:` and one line per LOOK), `:text() -> string`, `:write()` (writes `<dir>/report.txt`), `:mirror() -> string` (the text the own client's results file gets);
-  - `require('env').new{own=mcpClient, report=report, now=function() -> number}` → a runner env with `line`, `status`, `send`, `listen`, `remove`, `decode`, `toast`, `context`, plus `:tick()` (sends throttled status, polls the own client's recorder for listened events, rewrites the mirror) and `:setRole(role|nil)` (role for the next lines; default `you`).
-  - Behaviour of the hooks: `line` → `report:line(currentRole, text)`; `status` → keeps the latest status and sends it on `tick` at most every 0.25 s, or at once when `question` changes, as `own:lua('arcadePlaytest.relayStatus(' .. <quoted JSON> .. ')')`; `send(e, p)` → `own:lua('TriggerServerEvent(...)')` with JSON-quoted arguments; `listen(e, fn)` → `own:lua('arcadePlaytestJoin.watch(...)')` once, then `tick` calls `fn(entry.data)` for each entry from `arcadePlaytestJoin.take(e)`; `toast` → `ui_message` in the own client; the mirror is rewritten in full with `writeFile('settings/arcade-playtest/<suite>.txt', …)` whenever the report has new lines and the own client answers; a failed MCP call leaves the mirror dirty for the next tick.
-
-- [ ] **Step 1: Extend `runner_test.lua`:** an env with `context` receives `ctx` and `api` once per `start`; `api.result('pass', 'x')` counts a pass and produces the line `PASS x`; an env without `context` behaves exactly as before (the existing assertions stay unchanged).
-- [ ] **Step 2: Write `conductor_env_test.lua`** with a fake own client that records `lua` calls and returns scripted values: lines reach the report as `[you] PASS a` and, after `setRole('cop')`, `[cop] FAIL b`; three `status` calls within 0.1 s send one status on `tick`; a status with a new `question` is sent at the next tick even inside 0.25 s; `listen('e', fn)` sends one `watch`, and two recorded entries call `fn` twice in order; a mirror write fails once (fake returns error) and succeeds on the next tick with the full text, so no line is lost or doubled; `report:finish` produces the summary line format above.
-- [ ] **Step 3: Run** both tests. Expected: the new assertions fail.
-- [ ] **Step 4: Implement** the runner hook, `report.lua`, `env.lua`.
-- [ ] **Step 5: Run** `make playtest-check`. Expected: pass, existing runner tests unchanged.
-- [ ] **Step 6: Commit** `Playtest: host env and report for the conductor`.
-
-### Task 9: Roles, handles, identity and default timeouts
-
-**Files:**
-- Create: `probes/playtest/conductor/roles.lua`, `probes/playtest/conductor/manager.lua`
-- Test: `probes/playtest/tests/conductor_roles_test.lua`
-- Modify: `Makefile` (`playtest-check`)
-
-**Interfaces:**
-- Consumes: Task 7 `mcp.new`, `:lua`; Task 8 env (`setRole`, `context`); Tasks 5 and 6 CLI.
-- Produces:
-  - `roles.parse(decl, maxExtra) -> roles|nil, err`. `decl` is `steps.clients`; a value is `'own'`, `'extra'`, or `{'own'|'extra', joined=boolean (default true), record=array}`. Result: array of `{role=string, kind='own'|'extra', joined=boolean, record=array, slot=integer|nil, name=string|nil}`, own first, extras in role-name order with `slot` 1.. and `name` `slot1`, `slot2`. Errors: more than one own role, more extras than `maxExtra`, unknown kind, role names not matching `^[%a][%w_]*$`;
-  - `manager.new{bin=path, exec=function(argv) -> ok, stdout}`: `:create(r)` (`clients create <r.name> <r.slot>`), `:start(r, run, launch, serverPort, bindTo, suitesDir)` (uses `r.name`, `r.slot`, `r.role`, `r.joined` for `--late`, `r.record` for `--record`), `:stop(r)`, `:ownStart(r, run, launch, serverPort)` (`--late` and `--record` from `r`), `:ownStop()`, `:ownClear()`, `:stopAll()`, where `r` is a record from `roles.parse`; each builds the Task 5/6 argument list;
-  - `roles.handles(list, deps) -> map role -> handle`, with `deps = {env, report, manager, mcpFor=function(role) -> client, run=string, launches=table role -> launch ID}`. A handle has `lua(code)`, `send(e, p)`, `listen(e)`, `events(e)`, `check(name, ok, detail)`, `pass`, `fail`, `skip`, `identify() -> ok, err`, `joined() -> boolean`, `name() -> string|nil`, plus the lifecycle and `shot` methods added in Tasks 11 and 13. `check`/`pass`/`fail`/`skip` call `env:setRole(role)`, then the runner's `api.result`, then `env:setRole(nil)`. `lua()` errors and MCP errors raise a Lua error, so the runner fails the step.
-  - `identify()` asks `arcadePlaytestJoin.identity()` and accepts only `run`, `role` and `launch` equal to `deps.run`, the handle's role and `deps.launches[role]`; it reports the mismatch otherwise. `joined()` is `identify()` plus phase `joined` plus `arcadePlaytestJoin.inSession()`.
-  - `roles.defaultTimeouts(steps)`: sets `timeout = 120` on every step without one, `300` on steps with `ask = true`; leaves set timeouts alone.
-
-- [ ] **Step 1: Write the failing test:** `parse` cases from the rules above, including `{runner='extra', cop='extra', you={'own', joined=false, record={'cnr_spectate'}}}` giving `you` first with `joined=false`, and `cop` slot 1, `runner` slot 2; three extras with `maxExtra=2` → error; a handle whose fake client answers identity `{run='r1', role='cop', launch='OLD'}` while `launches.cop='NEW'` → `identify()` false with a message naming `launch`; `cop:check('x', true)` produces `[cop] PASS x` in the report; `lua()` with a fake MCP error raises; `defaultTimeouts` on `{ {name='a'}, h.ask('q','?'), {name='b', timeout=5} }` gives 120, 300, 5; manager calls produce the exact argv of Tasks 5 and 6 for each method.
-- [ ] **Step 2: Run** `luajit probes/playtest/tests/conductor_roles_test.lua`. Expected: fail.
-- [ ] **Step 3: Implement** `roles.lua` and `manager.lua`.
-- [ ] **Step 4: Run** `make playtest-check`. Expected: pass.
-- [ ] **Step 5: Commit** `Playtest: conductor roles and identity`.
-
-### Task 10: Conductor main loop and the `run` command
-
-**Files:**
-- Create: `probes/playtest/conductor/main.lua`, `probes/playtest/run` (bash, executable)
-- Test: `probes/playtest/tests/conductor_main_test.lua`, `probes/playtest/tests/run_test.sh`
-- Modify: `Makefile` (`playtest-check`)
-
-**Interfaces:**
-- Consumes: Tasks 7 to 9; `runner.lua`.
-- Produces:
-  - `luajit conductor/main.lua --run <id> --suite <name> --suites <dir> --report <dir> --server-port <p> --server-unit <unit> --server-log <path> --manager <path to clients> [--commit <sha>] [--game-only]`. Exit code 0 when no step failed, 1 when any step failed or the run couldn't start, 2 on bad arguments.
-  - Start sequence: validate the suite name (`^[%w_]+$`) and that `<suites>/<name>.lua` exists (Review Focus 5), before any client action; `systemctl --user is-active <unit>` and the server port given must match the port in the join requests it writes (it writes them, so it checks the unit is active and that `ss` shows a listener on `<p>`; Review Focus 4); load the suite with `package.path` set to `<suites>/?.lua` first (so helper modules come from the snapshot); `roles.parse`; generate one launch ID per role; `manager:ownStart`, then for each extra `manager:create` (repairs or makes its folder) and `manager:start` with `--bind-to arcade-playtest-<run>.service --suites <suites>`; wait up to 180 s per joined role for `joined()` (a late role: for `phase() == 'waiting'` and identity); record the own client's frame rate through MCP (read how in `mcp/tools/perf.lua`) into the report; `roles.defaultTimeouts`; run the runner, calling `runner:update(dt)` and `env:tick()` every 0.1 s (sleep with LuaJIT `ffi` `nanosleep`).
-  - Finish sequence (also on SIGINT/SIGTERM, which `run` forwards as service stop, and on a Lua error): stop the runner (cleanup runs), `manager:stop` each extra, `manager:ownClear`, copy the last 200 lines of each client's `beamng.log` and launcher log into `<report>/logs/`, `report:finish`, `report:write`, final mirror write.
-  - `--game-only`: no suite; own start and join, wait up to 180 s for `joined()`, print `Joined the local test server.`, exit 0, leaving the game running; on a timeout or error, `manager:ownClear()` and exit 1 with the join kit's last phase (from `identity()`) in the message.
-  - `probes/playtest/run suite --stage <command> --suites-keep <dir> --suite <name> --report <dir> --server-port <p> --server-unit <unit> --server-log <path>` and `probes/playtest/run game --server-port <p> --server-unit <unit> --server-log <path>`: takes `flock -n` on `${XDG_RUNTIME_DIR:-/tmp}/arcade-playtest.lock` (else `Another playtest run is active.` and exit 1) before anything else; `suite` runs the stage command with `PLAYTEST_KEEP=<dir>` in its environment, reads `<dir>/COMMIT` when present, then runs the conductor as `systemd-run --user --collect --pty --wait --unit=arcade-playtest-<run>` and returns its exit code; `game` runs the conductor with `--game-only` the same way; `run stop` runs `clients stop-all` and `clients own-stop`.
-
-- [ ] **Step 1: Write `conductor_main_test.lua`** with fake manager, fake MCP clients and a fake clock: an invalid suite name or a missing suite file → exit 1 and no manager call; inactive server unit → exit 1, no manager call; a two-role suite whose steps pass → exit 0, report contains both roles' lines, the summary, the fps line, and `stop` was called for the extra; a failing step → exit 1; a Lua error inside a step after clients started → extras stopped, `ownClear` called, report written; a snapshot `<suites>/helper.lua` shadows a different `helper.lua` earlier on `package.path`.
-- [ ] **Step 2: Write `run_test.sh`** with stubs for `systemd-run`, `systemctl`, `luajit`: a second `run suite` while the first holds the lock prints the message and exits 1 before the stage command runs; the stage command sees `PLAYTEST_KEEP`; the conductor's exit code is returned.
-- [ ] **Step 3: Run** both tests. Expected: fail.
-- [ ] **Step 4: Implement** `main.lua` and `run`.
-- [ ] **Step 5: Run** `make playtest-check`. Expected: pass.
-- [ ] **Step 6: Commit** `Playtest: conductor run loop and run command`.
-
-### Task 11: Lifecycle steps and late roles
-
-**Files:**
-- Modify: `probes/playtest/conductor/roles.lua`, `probes/playtest/conductor/main.lua`
-- Create: `probes/playtest/conductor/helpers.lua` (host helpers added to the runner's helpers table)
-- Test: extend `probes/playtest/tests/conductor_roles_test.lua`
-
-**Interfaces:**
-- Consumes: Task 9 handles and manager; Task 3 `arcadePlaytestJoin.join()`.
-- Produces handle methods, each returning immediately and completing through `handle:busy() -> 'leaving'|'joining'|nil` and `handle:lastError() -> string|nil`:
-  - `leave()`: extra → `lua('MPCoreNetwork.leaveServer(false)')`; own → same. Done when the server log (`--server-log`) has a line containing `<name> Connection Terminated` after the call, and the client reports `inSession() == false` or is unreachable;
-  - `join()`: when the game is running and `phase() == 'waiting'` (a late role that has never joined) → `lua('arcadePlaytestJoin.join()')`; otherwise (after a `leave`) a restart: new launch ID; extra → `manager:stop(r)` then `manager:start(r, run, newLaunch, serverPort, bindTo, suitesDir)`; own → `manager:ownStop()` then `manager:ownStart(r, run, newLaunch, serverPort)`. Done when `joined()` is true for the new launch ID;
-  - `rejoin()`: `leave()` then `join()`.
-  - helpers: `h.leave(role, timeout)`, `h.join(role, timeout)`, `h.rejoin(role, timeout)` (default timeout 180 s), each a step that calls the method in `enter` and returns `true` from `poll` when `busy()` is nil without error, or raises `lastError()`.
-  - After any restart, the conductor re-sends `watch` for every event the suite listened to on that role, and identity is checked against the new launch ID.
-
-- [ ] **Step 1: Extend the test** with fake clock, fake manager and a fake server log: `h.leave('cop')` passes only after the log line appears and `inSession` is false, and fails with a timeout line after 180 s otherwise; `h.join('you')` on a late own role calls `arcadePlaytestJoin.join()` and no manager method; `h.rejoin('cop')` calls `stop` then `start` with a new launch ID, and an answer from the old launch ID doesn't count as joined; after the rejoin, a listened event is watched again; `h.rejoin('you')` calls `ownStop` then `ownStart`.
-- [ ] **Step 2: Run** the test. Expected: fail.
-- [ ] **Step 3: Implement** the methods, the helpers and the re-watch in `main.lua`.
-- [ ] **Step 4: Run** `make playtest-check`. Expected: pass.
-- [ ] **Step 5: Commit** `Playtest: leave, join and rejoin as suite steps`.
-
-### Task 12: Questions in relay mode and conducted single-client suites
-
-**Files:**
-- Modify: `probes/playtest/client/lua/ge/extensions/arcadePlaytest.lua`, `probes/playtest/conductor/main.lua`, `probes/playtest/conductor/env.lua`
-- Test: extend `probes/playtest/tests/extension_test.lua`, `probes/playtest/tests/conductor_main_test.lua`
-
-**Interfaces:**
-- Produces in the in-game extension:
-  - `M.relayStatus(json)`: switches to relay mode (stops any local run), and triggers `ArcadePlaytestStatus` with the decoded status;
-  - `M.answer(answer, note, index)`: in relay mode stores `{answer, note, index}` (the latest only) instead of calling the local runner;
-  - `M.takeAnswer() -> {answer, note, index}|nil`: returns and clears the stored answer;
-  - `M.relayEnd()`: leaves relay mode;
-  - `M.run(name, opts) -> started:boolean, err:string|nil`: `opts = {invocation=string, askTimeout=number}` optional; with `opts`, every step with `ask = true` and no `timeout` gets `askTimeout`, and the results file's first line becomes `Suite <name> started <date> invocation <id>` and the summary line ends with ` invocation <id>`. Without `opts` the behaviour and file format are exactly today's.
-- In the conductor: each `tick` calls `takeAnswer()` and passes it to `runner:answer`; at the end it calls `relayEnd()`. A suite without `steps.clients` is run in-game: own start and join, `arcadePlaytest.run(name, {invocation=<run id>, askTimeout=300})`; a `false` answer is a FAIL `suite did not start: <err>`; then poll `readFile('settings/arcade-playtest/<name>.txt')` every second for a summary line with ` invocation <run id>`; it ends with a FAIL when the game process is gone, or after the sum of the suite's step timeouts plus 60 s; the in-game lines are copied into the report under role `you`.
-
-- [ ] **Step 1: Extend `extension_test.lua`:** `relayStatus` triggers the hook; `answer('pass','n',3)` in relay mode doesn't reach a runner, and `takeAnswer()` returns it once; `run('demo', {invocation='i1', askTimeout=7})` returns `true`, the file's first line ends with `invocation i1`, an ask without timeout times out after 7 simulated seconds, and the summary ends with ` invocation i1`; `run('missing', {invocation='i2'})` returns `false` and leaves an existing results file with an earlier PASS untouched; today's `run('demo')` output is unchanged.
-- [ ] **Step 2: Extend `conductor_main_test.lua`:** an ask step's answer, stored in the fake own client, reaches the runner and the report; a single-client suite whose fake results file already holds `Summary: 1 PASS, 0 FAIL, 0 SKIP` without the invocation, and whose `run` answers `false`, ends in exit 1 with `suite did not start`; a fake file that gains the matching summary ends in exit 0 with the copied lines.
+- [ ] **Step 1: Extend `clients_test.sh`** with a stateful `ss` stub (reads listener lines from a file the test edits), recording stubs for `systemd-run` and `systemctl`: a successful `start` records the launcher unit with `BindsTo`, waits until the test adds a 4446 listener owned by the stub unit's pid, then records the game unit with the three `--setenv`; a 4446 listener owned by another pid before start → exit 1 naming `4446` and the process, no `systemd-run`; a core listener that never belongs to the unit → launcher unit stopped, exit 1, no game unit; `stop` records `systemctl --user stop` for both units.
+- [ ] **Step 2: Write `clients_ns_test.sh`**, always runnable: with `ARCADE_UNSHARE` a pass-through stub and `ARCADE_MOUNT` a stub that fails, `clients-ns.sh launcher` exits 1 and the `ARCADE_LAUNCHER` stub never runs; with the mount stub succeeding but the marker missing at the production path (point `HOME` resolution at a temp passwd entry through `ARCADE_PASSWD_HOME` for the test), exit 1 and the stub never runs. When `unshare --user --map-root-user true` works, an extra case with real `unshare` and `mount` shows the client's files at the production path and not the sentinel; otherwise it prints `SKIP real namespace`.
 - [ ] **Step 3: Run** both tests. Expected: fail.
 - [ ] **Step 4: Implement.**
-- [ ] **Step 5: Run** `make playtest-check`, including `app_test.sh` (the app still calls `arcadePlaytest.answer` with the index). Expected: pass.
-- [ ] **Step 6: Commit** `Playtest: questions in the app during conducted runs`.
+- [ ] **Step 5: Run** `make test`. Expected: pass.
+- [ ] **Step 6: Commit** `Playtest: start extra clients in their own namespace`.
 
-### Task 13: Screenshots and screenshot checks
+### Task 9: Client manager: the own client
 
 **Files:**
-- Modify: `probes/playtest/client/lua/ge/extensions/arcadePlaytestJoin.lua` (`shot`, `shotResult`)
-- Modify: `probes/playtest/conductor/roles.lua`, `probes/playtest/conductor/helpers.lua`, `probes/playtest/conductor/report.lua`
-- Test: extend `probes/playtest/tests/join_test.lua`, `probes/playtest/tests/conductor_roles_test.lua`
+- Modify: `probes/playtest/clients`, `probes/playtest/lib/clients-common.sh`
+- Test: extend `probes/playtest/tests/clients_test.sh`
 
 **Interfaces:**
-- Join kit: `shot(label)` starts a capture into `screenshots/mcp/` the way `mcp/tools/system.lua` `M.screenshot` does, and tracks that capture's save result from `lua/ge/screenshot.lua` (read around line 1014 for the per-job callback, and use it rather than polling the file); `shotResult(token)` returns `'pending'` until the save result arrives, then `{ok=true, path=<path relative to the user folder>}` or `{ok=false, err=…}`.
-- Conductor: handle `shot(label) -> path` (blocking up to 15 s through repeated `shotResult`): maps the relative path to the client's real folder (own: `ARCADE_OWN_USER`; extra: `$ARCADE_CLIENTS_HOME/<name>/current`), checks the file is complete (PNG ends with the `IEND` chunk, JPEG with `FF D9`), copies it to `<report>/shots/<role>-<label>.<ext>` and removes the original; a failed save, a timeout or an incomplete file raises.
-- Helper `h.look(name, role, question)`: a step whose `enter` takes `shot(name)` and calls `report:look(role, name, question, path)`; it counts as neither pass nor fail.
-- Report: `LOOK` lines print as `[<role>] LOOK <name>: <question> (shots/<file>)`; `finish` lists them under `For the maintainer to skim:` with `not reviewed` until the agent adds a verdict; the exit code ignores LOOK.
+- `clients own-check`: reads only; refuses (naming the setting) unless the own folder and its `settings/` exist, `launcherPort` is absent or 4444, `launcherIp` absent or `127.0.0.1`, and `enableMcp` is true.
+- `clients own-stop`: ends every `BeamNG.drive.x64` process whose command line lacks `-nosteam` (SIGTERM, 20 s, SIGKILL), then waits up to 10 s for no listener on 4444. The signal function is `arcade_signal <sig> <pid>` in `clients-common.sh`, which tests override.
+- `clients own-start --launch <id>`: `own-check`; if a game runs, prints `Closing the running game to restart it for the playtest.` and runs `own-stop`; refuses when 4444 or 4445 has a listener; records the size of `~/.local/share/BeamMP-Launcher/Launcher.log` (or 0); runs `steam -applaunch 284160 -arcadeLaunch <id>`; waits up to 60 s for a game process with `-arcadeLaunch <id>` in its command line, else exits 1 with `The game did not start through Steam within 60 seconds.` (Review Focus 1); then up to 90 s until the 4444 listener's process has the same parent as the game, and the game has an established connection to 4444 whose peer is that process; else `own-stop` and exit 1; prints `game_pid=<pid> launcher_pid=<pid> launcher_log_offset=<n>`. Timeouts overridable with `ARCADE_OWN_TIMEOUT` (tests only).
 
-- [ ] **Step 1: Extend the tests:** the join kit returns `'pending'` until a stubbed save callback fires for its job, and a failure result when the callback reports failure; the conductor moves a complete PNG from a fake extra folder to `shots/cop-sky.png` and the original is gone; two fake clients producing the same file name at once give two correct files; a truncated PNG raises and stays in place; `h.look` adds a LOOK line and a skim entry and leaves the exit code 0.
-- [ ] **Step 2: Run** the tests. Expected: fail.
+- [ ] **Step 1: Extend the test** with stubs for `steam`, `pgrep`, `ps`, the stateful `ss`, and `arcade_signal` recording: each `own-check` refusal (missing `settings/`, `launcherPort: 4446`, `launcherIp: "192.0.2.1"`, `enableMcp: false`) with the settings file's checksum unchanged and no `steam` call; a running own game → the message and a recorded SIGTERM for its pid, while a `-nosteam` game is never signalled; a 4445 listener before start → exit 1; `steam` starting nothing → the 60-second message; a 4444 listener of a process with another parent → `own-stop` and exit 1; a matching launcher and connection → the `game_pid=` line.
+- [ ] **Step 2: Run** the test. Expected: fail.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `make playtest-check`. Expected: pass.
-- [ ] **Step 5: Commit** `Playtest: screenshot checks for the agent to review`.
+- [ ] **Step 4: Run** `make test`. Expected: pass.
+- [ ] **Step 5: Commit** `Playtest: start the maintainer's game through Steam`.
 
-### Task 14: Docs
+### Task 10: Conductor foundations: JSON, commands, state, own-folder files
+
+**Files:**
+- Create: `probes/playtest/conductor/json.lua`, `probes/playtest/conductor/sys.lua`, `probes/playtest/conductor/state.lua`, `probes/playtest/conductor/files.lua`
+- Test: `probes/playtest/tests/conductor_base_test.lua`; `Makefile`
+
+**Interfaces:**
+- `json.encode(v)`, `json.decode(s) -> v|nil, err` (`json.null` for null).
+- `sys.quote(s)` (POSIX single-quote quoting), `sys.run(argv) -> ok, stdout, code` (runs `table.concat(map(quote, argv), ' ')` through `io.popen`, the only place a shell string is built), `sys.now()` (seconds with milliseconds via LuaJIT `ffi` `clock_gettime`), `sys.sleep(s)`.
+- `state.new(path)`: `:record(kind, value)` appends and flushes (kinds `run`, `unit`, `file`, `client`), `:read() -> table`, `:finish()` marks a normal end; the file lives in `${XDG_RUNTIME_DIR}/arcade-playtest/<run>.state`.
+- `files.prepareOwn(ownRoot, run, suite) -> ok, err`: checks `settings/arcade-playtest/` (real directory, no symlink on the way) and each final destination (`join.json`, `mailbox.json`, `status.json`, `requests.jsonl`, `outcome.json`, `<suite>.txt`, `<suite>.lines.jsonl`): absent, or a regular file with one hard link; then creates them empty and creates `screenshots/arcade-playtest/<run>/`. `files.writeAtomic(path, text)`, `files.readLines(path, fromLine) -> lines, nextLine`.
+
+- [ ] **Step 1: Write the test**: JSON round trip with escapes and `\u` codes; `sys.run({'printf', '%s', "a b'$(x)"})` returns exactly `a b'$(x)`; `state` survives a reopen and `:finish()` is readable; `prepareOwn` refuses a symlinked `settings/arcade-playtest`, a hard-linked `mailbox.json`, a `status.json` that is a symlink, and creates all files empty otherwise; `writeAtomic` never leaves a half-written file (the `.tmp` is renamed).
+- [ ] **Step 2: Run** `luajit probes/playtest/tests/conductor_base_test.lua`. Expected: fail.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `make test`. Expected: pass.
+- [ ] **Step 5: Commit** `Playtest: conductor foundations`.
+
+### Task 11: Conductor: roles, ownership, gos, requests, signals and the store
+
+**Files:**
+- Create: `probes/playtest/conductor/roles.lua`, `probes/playtest/conductor/ownership.lua`, `probes/playtest/conductor/clientctl.lua`
+- Test: `probes/playtest/tests/conductor_clients_test.lua`; `Makefile`
+
+**Interfaces:**
+- `roles.parse(jsonText, maxExtra) -> list|nil, err`: entries `{role, kind, late, start, name ('own' or 'slot<k>'), slot}`; exactly one own role; at most `maxExtra` extras (slot order = role-name order); `start` default `"synced"`; names `^[a-z][a-z0-9_]*$`. A missing file means `{ {role='you', kind='own', late=false, start='synced', name='own'} }`.
+- `ownership.new{sys}`: `:listener(port) -> pid|nil`, `:connections(pid) -> {{localPort, peerPort, peerPid}}` (from `ss -tnpH`), `:parent(pid)`, `:serverOk(unit, port) -> bool` (the listener on `port` is the unit's `MainPID` or its descendant).
+- `clientctl.new{sys, files, ownership, roles, run, serverPort, serverUnit, serverLog, suite, invocation, clientsBin}` with, per role:
+  - `:start(r)`: writes `join.json` (new launch ID, `attempt` 1), starts the client (`clients own-start` / `clients start … --bind-to arcade-playtest-<run>.service`), records units and files in the state, records `launcher_pid`;
+  - `:tick(now)`: rewrites every mailbox with `heartbeat = now`, the current `signals`, `store`, `requests`, `startNow` (true once all non-late roles are joined), `joinNow` per late role, `over`; reads each `status.json` and new `requests.jsonl` lines; issues a go (`{attempt, until=now+15}`) for a client in `waitGo` only when `ownership` shows its core connection leads to its launcher, its second port has no other listener, and `serverOk`; after a client is `joined`, checks the second-port listener belongs to its launcher and the game's connection leads there, else requests its leave and marks the run failed;
+  - `:joined(r) -> bool`: the status shows the role's current launch, `joined`, the session on `127.0.0.1:<serverPort>`, and the server log has `<name> is now synced` after this attempt began;
+  - requests: `signal` and `store` update the shared state; `leave` → `MPCoreNetwork.leaveServer` is not available from outside, so a leave stops the client's game (extra: `clients stop`; own: `clients own-stop`) and is done when the server log has `<name> Connection Terminated` after the request; `join` for a late role sets `joinNow`, and for a role whose game a `leave` stopped it starts the client again with a new launch ID (as the second half of `rejoin`); `rejoin` saves the client's `.txt`, `.lines.jsonl` and logs into the run folder, records `restarted` for the old launch, stops and starts the client with a new launch ID (`resumeAt` from `opts`), and is `done` when the new launch is joined and `ready`; a request for an undeclared role, or while one is running for that role, is `failed`; a game process gone without an outcome and without a request records `ended`.
+
+- [ ] **Step 1: Write the test** with a fake `sys` that scripts `ss`, `systemctl`, the clients CLI and files: `parse` cases (two own roles, three extras, bad name, default start); a client in `waitGo` gets no go while its core connection leads to a foreign pid, while its second port has a foreign listener, or while the server listener isn't the unit's; with all three right it gets a go valid 15 s; a joined client whose second-port listener is foreign is left and the run marked failed; `joined` stays false with the session flag but no "synced" line, and an old attempt's line doesn't count; a `rejoin` request records `restarted`, saves files, starts a new launch with `resumeAt`, and is `done` only after "synced" and `ready`; a second request for the same role while one runs is `failed`; a signal from `second` appears in `first`'s mailbox; a store value survives the storing client's rejoin; a killed game without a request records `ended`; `startNow` becomes true only when every non-late role is joined.
+- [ ] **Step 2: Run** `luajit probes/playtest/tests/conductor_clients_test.lua`. Expected: fail.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `make test`. Expected: pass.
+- [ ] **Step 5: Commit** `Playtest: conductor ownership checks, gos and requests`.
+
+### Task 12: Conductor main, report, recovery and the `run` entry
+
+**Files:**
+- Create: `probes/playtest/conductor/main.lua`, `probes/playtest/conductor/report.lua`, `probes/playtest/run`
+- Modify: `probes/playtest/client/lua/ge/extensions/arcadePlaytestKit.lua` (status field `fps`, the game's current frame rate, refreshed every 5 s once joined), with a case in `probes/playtest/tests/kit_test.lua`
+- Test: `probes/playtest/tests/conductor_main_test.lua`, `probes/playtest/tests/run_test.sh`; `Makefile`
+
+**Interfaces:**
+- `probes/playtest/run suite --suite <name> --keep <dir> --report <dir> --server-port <p> --server-unit <u> --server-log <path> --stage <command> [--stage-arg <a>]… [--sha <sha>]`, `run game --server-port … --server-unit … --server-log …`, `run stop`. Before anything: refuse a suite name not matching `^[A-Za-z0-9_]+$`, a `--sha` that isn't 40 hex characters or `v[0-9][0-9A-Za-z.+-]*`, any argument containing `$(`, a report or keep dir outside the current directory, and a `run` whose resolved path isn't `$ARCADE_BASE/probes/playtest/run`. Then `systemd-run --user --collect --pty --wait --unit=arcade-playtest-<run> -p ExecStopPost=<luajit conductor/main.lua --recover <run>> luajit conductor/main.lua <args…>`, and exit with its status.
+- `main.lua` (service flow, spec **The conductor**): `flock` the machine-wide lock (`${XDG_RUNTIME_DIR}/arcade-playtest.lock`; on failure print `Another playtest run is active.` and exit 1 without writing a state file); `state:record('run', …)`; check inputs again; run the stage command with `PLAYTEST_KEEP=<keep>` (argument vector); require `<keep>/<suite>.lua` and read `<keep>/<suite>.clients.json` and `<keep>/COMMIT` (Review Focus 5); `serverOk` (Review Focus 4); `clients own-check`; `files.prepareOwn`; run `install.sh --suites <keep>` into the own folder and each extra folder; `clientctl:start` for each role; tick every 0.5 s; record the own client's frame rate from its status `fps` once all roles are joined; end per spec (all latest launches have outcomes for the invocation, the overall deadline, or a failure without way forward; for `run game`, once the own client is joined and `http://127.0.0.1:29292/mcp` answers a `run_lua` identity query, through `curl --max-time 5`); clean up: `over = true` in every mailbox, wait up to 30 s for outcomes, `clients stop` each extra, remove `join.json` and `mailbox.json` it wrote, `report:write`, `state:finish()`.
+- `main.lua --recover <run>`: reads `<run>.state`; without it, does nothing; with a finished state, does nothing; else stops each recorded unit, removes each recorded file, and writes an `interrupted` report from the saved lines.
+- `report.new{dir, suite, commit, roles}`: `:addLaunch(role, launch, linesJsonl, txt, outcome, logs)`, `:fps(n)`, `:write()` → `report.txt` with every line ordered by `at` and tagged `[<role>/<launch>]`, each launch's outcome, per-role and overall summaries (`PASS`, `FAIL`, `SKIP`, `LOOK`), the commit, the fps line, `For the maintainer to skim:` with each LOOK as `not reviewed`; `:exitCode() -> 0|1` per spec **Exit status**, including required checks (Task 4 `multi.required`); logs copied per launch into `logs/<role>-<launch>/` (own game log from its `launch <id>` line; own launcher log from the recorded offset; extras' whole files after their game stopped); screenshots moved from each client's `screenshots/arcade-playtest/<run>/` into `shots/` only when the resolved source is inside that folder and the destination inside `shots/`.
+
+- [ ] **Step 1: Write `conductor_main_test.lua`** with fake clients and clock: a held lock → exit 1 and no state file, and its `--recover` changes nothing of a fake active run; an invalid suite or missing snapshot file → exit 1 before any client action; inactive server unit or foreign listener → exit 1 before any client action; a two-role run with both parts `completed` → exit 0, report lines ordered by `at` across roles; a part stopped before its first check → exit 1; a FAIL in a restarted launch → exit 1 although the new launch passed; a `restarted` launch followed by a `completed` one → exit 0; an `ended` launch → exit 1; a required check with only a note → exit 1; a `--recover` after a simulated kill stops the recorded units, removes the recorded files and writes `interrupted`; a recover after `finish()` does nothing; the report holds each launch's logs separately after a rejoin that renamed the game log; a LOOK file is moved into `shots/` and a symlink in the capture folder is refused.
+- [ ] **Step 2: Write `run_test.sh`** with stubs for `systemd-run` and `luajit`: `--suite 'a b'`, `--sha main`, an argument with `$(`, and a report dir outside the cwd are each refused before `systemd-run`; a valid call passes every argument unchanged (including spaces) and sets `ExecStopPost` with `--recover`; the exit status of the stub conductor is returned.
+- [ ] **Step 3: Run** both tests. Expected: fail.
+- [ ] **Step 4: Implement.**
+- [ ] **Step 5: Run** `make test`. Expected: pass.
+- [ ] **Step 6: Commit** `Playtest: conductor run, report and recovery`.
+
+### Task 13: Docs
 
 **Files:**
 - Create: `docs/multi-client-playtests.md`
-- Modify: `probes/playtest/README.md`, `docs/README.md` (link the new page), `docs/DEVELOPMENT.md` (prerequisites: `curl`, `flock`, `findmnt`, `unshare` with unprivileged user namespaces, systemd user services)
-- Test: CI's `links` job; `make privacy`
+- Modify: `probes/playtest/README.md`, `docs/README.md`, `docs/DEVELOPMENT.md` (prerequisites: `jq`, `flock`, `findmnt`, `ss`, `unshare` with unprivileged user namespaces, systemd user services, Steam launch options that start a BeamMP launcher on 4444)
 
-**Content:** for a game author: what the tooling does and its safety rules (loopback only, the own folder is only read, one run at a time); one-time setup (`clients create`); `run game` and `run suite`; a suite with `steps.clients`, roles, `ctx.client(role)` methods, `h.leave`/`h.join`/`h.rejoin`/`h.look`, `record`, default timeouts; how the report looks and what "checked by agent" means; the launcher facts that explain the namespace and the one-minute port wait; troubleshooting by the `arcade-join` log tag. The README keeps the single-client instructions and links the new page.
+**Content:** for a game author: what the tooling does and its safety rules; one-time setup (`clients create`); `run game` and `run suite`; the `.clients.json` declaration (`own`/`extra`, `late`, `start`), `ctx.role`, `h.on`, `h.request`, `ctx.signal`/`h.waitFor`, `ctx.store`, `h.input`, `h.look`, `steps.required`, sit-out as the suite's job, questions in the own role, default timeouts; how the report and its exit status read; what "checked by agent" means and that the agent writes the verdict after the run; the launcher facts behind the namespace and the one-minute port wait; troubleshooting by the `arcade-kit` log tag. The README keeps the single-client instructions and links the page.
 
 - [ ] **Step 1: Write** the page and the README changes.
 - [ ] **Step 2: Run** `make privacy` and, when lychee is installed, `lychee --offline --include-fragments AGENTS.md CONTRIBUTING.md README.md SECURITY.md docs`. Expected: no findings.
 - [ ] **Step 3: Commit** `Docs: multi-client playtests`.
 
-### Task 15 (cops-and-robbers): `make game`, `make playtest` and the kept snapshot
+### Task 14 (cops-and-robbers): `make game`, `make playtest` and the kept snapshot
 
 **Files:**
-- Modify: `scripts/server` (`start-test`: when `PLAYTEST_KEEP` is set, copy `$snapshot/probes/playtest/suites` into it and write the resolved commit ID to `$PLAYTEST_KEEP/COMMIT`; requires `PLAYTEST=1`)
+- Modify: `scripts/server` (with `PLAYTEST=1` and `PLAYTEST_KEEP` set: copy `$snapshot/probes/playtest/suites/*.lua` and `*.clients.json` into `$PLAYTEST_KEEP` and write the resolved commit to `$PLAYTEST_KEEP/COMMIT`; `PLAYTEST_KEEP` without `PLAYTEST=1` exits 1)
 - Modify: `Makefile` (targets `game`, `game-stop`, `playtest`, `clients-stop`), `.gitignore` (`.playtest/`)
-- Test: extend `tests/server_test.sh`; create `tests/playtest_targets_test.sh` and add it to `make test`
+- Test: extend `tests/server_test.sh`; create `tests/playtest_targets_test.sh`, added to `make test`
 
 **Interfaces:**
-- Consumes: arcade-base `probes/playtest/run` (Task 10).
-- Produces:
-  - `make game [ARCADE_BASE=…]` → `$(ARCADE_BASE)/probes/playtest/run game --server-port <Port from .testserver/ServerConfig.toml> --server-unit cnr-testserver --server-log .testserver/server-run.out`;
-  - `make game-stop` → `$(ARCADE_BASE)/probes/playtest/run stop`;
-  - `make playtest SUITE=<name> [SHA=…] ARCADE_BASE=…` → `run suite --stage "./scripts/server start-test" --suites-keep .playtest/<run>/suites --suite <name> --report .playtest/<run> --server-port … --server-unit cnr-testserver --server-log .testserver/server-run.out`, with `PLAYTEST=1` and `SHA` passed to the stage command; `<run>` is `<suite>-<YYYYmmdd-HHMMSS>`;
-  - `make clients-stop` → `$(ARCADE_BASE)/probes/playtest/clients stop-all`.
-  - Each target fails with the existing `ARCADE_BASE` message when it is unset.
+- Consumes: arcade-base `probes/playtest/run` and `clients` (Tasks 7 to 12).
+- Targets (recipes reference only exported variables, quoted, never pasted values):
+  - `make playtest SUITE=<name> [SHA=…] ARCADE_BASE=…` → `"$$ARCADE_BASE/probes/playtest/run" suite --suite "$$SUITE" --keep "$$RUN_DIR/suites" --report "$$RUN_DIR" --server-port "$$PORT" --server-unit cnr-testserver --server-log .testserver/server-run.out --stage ./scripts/server --stage-arg start-test [--sha "$$SHA"]`, with `PLAYTEST=1` exported, `PORT` read from `.testserver/ServerConfig.toml`, `RUN_DIR=.playtest/<suite>-<YYYYmmdd-HHMMSS>-<4 random hex>`;
+  - `make game` → `run game --server-port "$$PORT" --server-unit cnr-testserver --server-log .testserver/server-run.out`;
+  - `make game-stop` → `run stop`; `make clients-stop` → `"$$ARCADE_BASE/probes/playtest/clients" stop-all`;
+  - each fails with the existing `ARCADE_BASE` message when it is unset.
 
-- [ ] **Step 1: Extend `tests/server_test.sh`:** with `PLAYTEST=1 PLAYTEST_KEEP=<tmp>` and `SHA=<commit A>` while the checkout's HEAD has a different `probes/playtest/suites/x.lua`, `<tmp>/x.lua` has commit A's content and `<tmp>/COMMIT` contains A; `PLAYTEST_KEEP` without `PLAYTEST=1` exits 1.
-- [ ] **Step 2: Write `tests/playtest_targets_test.sh`** with a stub `ARCADE_BASE` whose `run` and `clients` record their arguments: each target passes the arguments above, the port read from a fake `ServerConfig.toml`, and fails without `ARCADE_BASE`.
+- [ ] **Step 1: Extend `tests/server_test.sh`**: with `PLAYTEST=1 PLAYTEST_KEEP=<tmp> SHA=<commit A>` while HEAD has a different `probes/playtest/suites/x.lua` and `x.clients.json`, `<tmp>` holds commit A's versions and `COMMIT` contains A; `PLAYTEST_KEEP` alone exits 1.
+- [ ] **Step 2: Write `tests/playtest_targets_test.sh`** with a stub `ARCADE_BASE` whose `run` and `clients` record their arguments: each target's argument list as above; `make playtest SUITE='a b'` and `SUITE='$(touch pwned)'` reach the stub as literal values (and no `pwned` file exists); a missing `ARCADE_BASE` fails.
 - [ ] **Step 3: Run** `make test`. Expected: the new cases fail.
-- [ ] **Step 4: Implement** the `scripts/server` change, the targets and the ignore line.
+- [ ] **Step 4: Implement.**
 - [ ] **Step 5: Run** `make test` and `make privacy`. Expected: pass.
 - [ ] **Step 6: Commit** `Playtest: make game, make playtest and kept suites`.
 
-### Task 16 (cops-and-robbers): late-joiner suite (#83)
+### Task 15 (cops-and-robbers): late-joiner suite (#83)
 
 **Files:**
-- Create: `probes/playtest/suites/cnr_83_latejoin.lua`
-- Modify: `tests/playtest_suites_test.lua` (it must accept a suite with `steps.clients` without running its steps in-game)
-
-**Suite:** `steps.clients = { runner = 'extra', cop = 'extra', you = {'own', joined = false, record = {'cnr_spectate'}} }`. Steps:
-1. `cop` and `runner` start a round the way `cnr_lib.lua` starts one (the same server events, sent with `ctx.client(role):send`), and the suite waits for both to receive `cnr_state` with a running round (listen on both roles).
-2. `h.join('you')`.
-3. `you:check('spectates the running round', …)`: a `cnr_spectate` entry recorded in the session of this join, within 30 s of the join completing.
-4. `you:check('no own round car', …)`: `you:lua` finds no own vehicle while the round runs (`be:getPlayerVehicleID(0) == -1` or the vehicle isn't the player's round car; read `client/lua/ge/extensions/copsAndRobbers/spectator.lua` for what spectating sets).
-5. `h.look('spectator view', 'you', 'Does the late joiner see the running round from the spectator camera?')`.
-6. Cleanup: end the round through the same events `cnr_lib.lua` uses.
-
-- [ ] **Step 1: Make `tests/playtest_suites_test.lua`** load `cnr_83_latejoin` and check its declaration (`steps.clients` valid per Task 9's rules) without executing steps; run `make test`. Expected: fail until the suite exists.
-- [ ] **Step 2: Write** the suite.
-- [ ] **Step 3: Run** `make test` and `luajit -bl probes/playtest/suites/cnr_83_latejoin.lua >/dev/null`. Expected: pass.
-- [ ] **Step 4: Verify in game (maintainer, watched):** `make playtest SUITE=cnr_83_latejoin ARCADE_BASE=…`. Expected: the report shows `[you] PASS spectates the running round` and one LOOK entry; the maintainer's game stays on the server; the extra clients are gone afterwards.
-- [ ] **Step 5: Commit** `Playtest: late joiner suite for #83`.
-
-### Task 17 (cops-and-robbers): #110 gap run with real clients
-
-**Blocked by:** the gap suite `cnr_110_gaps` reaching `develop` (it lives on #110's branch `feature/client-split-3b`). Start this task only after that merge, on a branch off the new `develop`.
-
-**Files:**
-- Create: `probes/playtest/suites/cnr_110_gaps_mc.lua`
+- Create: `probes/playtest/suites/cnr_83_latejoin.lua`, `probes/playtest/suites/cnr_83_latejoin.clients.json`
 - Modify: `tests/playtest_suites_test.lua`
 
-**Suite:** `steps.clients = { runner = 'extra', cop = 'extra', you = 'own' }` with `you` sitting out (`copsAndRobbers.ui({action="sitOut", on=true})` through `you:lua`). Reuse `cnr_110_gaps`' checks for the four gaps listed on #110 (a runner's light-bar signal at round end, the seat after camera cycling, `isTraffic` on the own car, the recovery patch on other cars), each driven in the client that has the role the gap concerns and checked with that role's `check`, so every report line names the role that observed it. Arm every event a check needs through `record` on its role.
+**Declaration:** `{"you": {"kind": "own", "late": true, "start": "copsAndRobbers"}, "runner": "extra", "cop": "extra"}`. `steps.required = {you = {'spectates the running round'}}`.
 
-- [ ] **Step 1: Extend `tests/playtest_suites_test.lua`** for `cnr_110_gaps_mc` as in Task 16. Run `make test`. Expected: fail.
-- [ ] **Step 2: Write** the suite.
-- [ ] **Step 3: Run** `make test` and `luajit -bl` on the suite. Expected: pass.
-- [ ] **Step 4: Verify in game (maintainer, watched):** `make playtest SUITE=cnr_110_gaps_mc ARCADE_BASE=…`. Expected: four results, each with its role, and the gap results posted on #110 by the agent.
-- [ ] **Step 5: Commit** `Playtest: #110 gap run with real clients`.
+**Steps:**
+1. `h.on('runner', …)`: open the host panel and subscribe to `cnr_panelState` the way `cnr_lib.lua`'s panel helpers do (read around lines 643 and 692), start a **normal** round with `runner` as runner and `cop` as cop through the panel's `command` actions (`cnr_110_gaps.lua` lines 32 to 34 and 750 show the commands), wait until `cnr_panelState` reports the round running, then `ctx.signal('round-running')`.
+2. `h.on('you', h.waitFor('round running', 'runner', 'round-running', 300))`, then `h.request('join you', 'join', 'you')` issued from the `runner` part after its signal.
+3. `h.on('you', …)`: first step (the role starts at `copsAndRobbers`): listen to `cnr_spectate` and record the first one with its game time.
+4. `h.on('you', …)`: check `spectates the running round`: a `cnr_spectate` arrived within 60 s of the join and the client has no own round car (read `client/lua/ge/extensions/copsAndRobbers/spectator.lua` for what spectating sets).
+5. `h.on('you', h.look('spectator view', 'Does the late joiner see the running round from the spectator camera?'))`.
+6. Cleanup in the `runner` part: end the round with the same panel command `cnr_lib.lua` uses.
 
-## In-game checks (maintainer, after Task 15)
+- [ ] **Step 1: Extend `tests/playtest_suites_test.lua`** to load every suite with a `.clients.json` through `roles.parse` rules (one own role, valid names) and, for `cnr_83_latejoin`, run its `runner` and `you` parts against stubbed events: a `cnr_spectate` before the check passes it; no `cnr_spectate` fails it; the declaration-only case alone is not enough. Run `make test`. Expected: fail.
+- [ ] **Step 2: Write** the suite and its declaration.
+- [ ] **Step 3: Run** `make test` and `luajit -bl probes/playtest/suites/cnr_83_latejoin.lua >/dev/null`. Expected: pass.
+- [ ] **Step 4: Verify in game (maintainer, watched):** `make playtest SUITE=cnr_83_latejoin ARCADE_BASE=…`. Expected: `[you/<launch>] PASS spectates the running round`, one LOOK for the agent, exit 0, the maintainer's game still on the server, the extra clients gone.
+- [ ] **Step 5: Commit** `Playtest: late joiner suite for #83`.
 
-From the spec's **In-game checks**, each run on the local test server:
+## In-game checks (maintainer, after Task 14)
 
-1. `make game` with the game closed: on the server with MCP answering within two minutes. `make game` again with the game open: the message, the game closes and comes back on the server. Then start the game from Steam normally: it doesn't join.
-2. A conducted run with two extra clients (Task 16's suite): the app shows each step; a question's answer reaches the report.
-3. A rejoin of an extra client and of the own client during a round (a two-step test suite using `h.rejoin`): each back within two minutes; the round survives.
-4. Ctrl-C in the middle of a run, and separately `systemctl --user stop arcade-playtest-<run>`: extra clients stop, the maintainer's game keeps running, no join request is used later.
-5. A rejoin while the previous launcher port is still blocked: joined within two minutes.
-6. Tasks 16 and 17's suites pass, or fail with a line naming the role.
+From the spec's **In-game checks**, on the local test server:
 
-Engine assumptions to confirm during these runs (spec, **Engine assumptions to check**): MCP in every client with its own port; `steam -applaunch … -arcadeLaunch <id>` reaching the game's `args`; relay status in the app; background-window screenshots; `BindsTo=` stopping namespaced processes; the own client's frame rate with two extras.
+1. `make game` with the game closed: joined within two minutes. With the game open: the message, the restart and the join. Then start the game from Steam normally: it doesn't join.
+2. A conducted run with two extra clients and a question in the maintainer's client: the answer reaches the report.
+3. A rejoin of an extra client and of the own client during a round: each back within three minutes with its part running; the round survives.
+4. Ctrl-C mid-run, and separately `kill -9` of the conductor's main process: the extra clients stop, the maintainer's game keeps running with its part stopped and its cleanup run, no join later, an `interrupted` report.
+5. A rejoin while the previous launcher port is still blocked: joined within three minutes.
+6. Task 15's suite, and #110's gap suite on its branch, pass or fail with lines naming the role.
+
+Engine assumptions to confirm during these runs (spec, **Engine assumptions to check**): `-arcadeLaunch` reaching `Engine.getStartingArgs()` through Steam and `beammp-steam`; the early part start before the first server event; `h.input` behaving like the key; tracked screenshots in a background window; `BindsTo=` and `ExecStopPost=` on transient user services; `Launcher.log` restarting at each launcher start; the maintainer's frame rate with two extras.
