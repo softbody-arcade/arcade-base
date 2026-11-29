@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+unset CDPATH
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+source "$here/lib/clients-common.sh"
+
+usage() {
+  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>]'
+}
+
+slot_ports() {
+  [[ $1 == 1 || $1 == 2 ]] || refuse "$1" 'expected slot 1 or 2'
+  launcher=$((4444 + 2 * $1))
+  second=$((launcher + 1))
+  mcp=$((29400 + 20 * ($1 - 1)))
+}
+
+ensure_dir() {
+  check_destination "$1"
+  [[ ! -e $1 || -d $1 ]] || refuse "$1" 'expected a directory'
+  mkdir -p -- "$1" || refuse "$1" 'cannot create directory'
+}
+
+check_file() {
+  check_destination "$1"
+  [[ ! -e $1 || -f $1 ]] || refuse "$1" 'expected a regular file'
+}
+
+replace_file() (
+  local file=$1 temp
+  shift
+  check_file "$file"
+  check_destination "${file%/*}/.arcade-write.XXXXXXXX"
+  temp=$(mktemp -- "${file%/*}/.arcade-write.XXXXXXXX") || refuse "$file" 'cannot create temporary file'
+  trap 'rm -f -- "$temp"' EXIT
+  check_destination "$temp"
+  "$@" > "$temp" || refuse "$file" 'cannot write contents'
+  check_file "$file"
+  mv -fT -- "$temp" "$file" || refuse "$file" 'cannot replace file'
+)
+
+seed_settings() {
+  local source=$1 target=$2 entry dest
+  (cd -- "$source" && find . -mindepth 1 \( -path ./cloud -o -path ./arcade-playtest \) -prune -o -printf '%P\0') |
+    while IFS= read -r -d '' entry; do
+      case $entry in game-settings.json|beammp/config.json) continue ;; esac
+      dest=$target/$entry
+      entry=$source/$entry
+      if [[ -d $entry ]]; then
+        ensure_dir "$dest"
+      elif [[ -f $entry ]]; then
+        check_file "$dest"
+        if [[ ! -e $dest ]]; then replace_file "$dest" cat -- "$entry"; fi
+      else
+        refuse "$entry" 'expected a regular settings file'
+      fi
+    done
+}
+
+game_settings() {
+  local game=$1 port=$2 input='{}'
+  if [[ -f $game ]]; then input=$(cat -- "$game") || return 1; fi
+  jq -es --argjson port "$port" '
+    select(length == 1) | .[0] | select(type == "object") | del(.launcherIp) | . + {
+      launcherPort: $port, enableMcp: false,
+      GraphicDisplayModes: "Window", GraphicDisplayResolutions: "1280 720",
+      GraphicOverallQuality: "Lowest", GraphicMeshQuality: "Lowest", GraphicTextureQuality: "Lowest",
+      GraphicLightingQuality: "Lowest", GraphicShaderQuality: "Lowest", GraphicPostfxQuality: "Lowest",
+      GraphicAntialias: 0, fpsLimitBackgroundEnabled: true, fpsLimitBackground: 20
+    }' <<< "$input"
+}
+
+create_client() {
+  local other=$clients_home/slot$((3 - $1)) settings=$root/current/settings
+  local marker=$root/current/.arcade-client game=$settings/game-settings.json seed=false
+  local settings_input=$game
+  if [[ ! -f $marker || ! -f $game ]]; then
+    if [[ -d $other/current/settings ]]; then
+      check_tree "$other" create
+      if [[ ! -e $game ]]; then settings_input=$other/current/settings/game-settings.json; fi
+      check_file "$settings_input"
+      seed=true
+    else
+      printf '%s: first start shows the intro\n' "$name" >&2
+    fi
+  fi
+  ensure_dir "$settings"
+  if $seed; then seed_settings "$other/current/settings" "$settings"; fi
+  ensure_dir "$root/launcher"
+  ensure_dir "$settings/beammp"
+  replace_file "$game" game_settings "$settings_input" "$launcher"
+  replace_file "$settings/beammp/config.json" printf '%s\n' '{"tos":true}'
+  replace_file "$root/launcher/Launcher.cfg" jq -n --argjson port "$launcher" '{Port:$port,Build:"Default",CachingDirectory:"./Resources"}'
+  replace_file "$marker" printf '%s\n' "$name"
+}
+
+prepare_client() {
+  local run=$1 suite=${2-} file protocol=$root/current/settings/arcade-playtest
+  local capture=$root/current/screenshots/arcade-playtest/$run
+  local files=(join.json mailbox.json status.json meta.json requests.jsonl outcome.json)
+  [[ -n $run && $run != */* && $run != . && $run != .. ]] || refuse "$run" 'invalid run directory'
+  if (( $# == 2 )); then
+    [[ $suite =~ ^[A-Za-z0-9_]+$ ]] || refuse "$suite" 'invalid suite name'
+    files+=("$suite.txt" "$suite.lines.jsonl")
+  fi
+  for file in "${files[@]}"; do check_file "$protocol/$file"; done
+  ensure_dir "$capture"
+  ensure_dir "$protocol"
+  for file in "${files[@]}"; do replace_file "$protocol/$file" true; done
+}
+
+command=${1:-}
+case $command in
+  ports)
+    (( $# == 2 )) || usage "$command"
+    slot_ports "$2"
+    printf 'launcher=%d\nsecond=%d\nmcp=%d\n' "$launcher" "$second" "$mcp"
+    exit 0 ;;
+  create) (( $# == 3 )) || usage "$command"; slot_ports "$3" ;;
+  check) (( $# == 2 )) || usage "$command" ;;
+  prepare) (( $# == 3 || $# == 4 )) || usage "$command" ;;
+  *) usage "$command" ;;
+esac
+name=$2
+[[ $name == slot1 || $name == slot2 ]] || refuse "$name" 'expected slot1 or slot2'
+clients_home=${ARCADE_CLIENTS_HOME:-$HOME/.local/share/BeamNG-arcade}
+root=$clients_home/$name
+check_tree "$root" "$command"
+if [[ $command == create ]]; then
+  [[ $name == "slot$3" ]] || refuse "$name" 'name and slot disagree'
+  create_client "$3"
+else
+  if [[ $command == check ]]; then printf 'ok\n'; else prepare_client "${@:3}"; fi
+fi

@@ -40,3 +40,6 @@ playtest-check:
 	for f in $$(find probes/playtest -name '*.lua'); do luajit -bl "$$f" >/dev/null || exit 1; done
 	bash -n probes/playtest/install.sh
 	bash probes/playtest/tests/install_test.sh
+	bash -n probes/playtest/clients
+	bash -n probes/playtest/lib/clients-common.sh
+	bash probes/playtest/tests/clients_test.sh
