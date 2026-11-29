@@ -25,16 +25,21 @@ local function publish()
   end
 end
 
+local function pump(action, port)
+  if action == 'arm' and not extensions.arcadePlaytestPump then extensions.load('arcadePlaytestPump') end
+  if extensions.arcadePlaytestPump then extensions.arcadePlaytestPump[action](port) end
+end
+
 local function phase(name, detail)
   phaseAt = now()
+  if name == 'failed' or name == 'lost' then pump('disarm') end
   set('phase', name)
   publish()
   log((name == 'refused' or name == 'failed') and 'E' or 'I', 'arcade-kit', detail and name .. ': ' .. detail or name)
 end
 
-local function pump(action, port)
-  if action == 'arm' and not extensions.arcadePlaytestPump then extensions.load('arcadePlaytestPump') end
-  if extensions.arcadePlaytestPump then extensions.arcadePlaytestPump[action](port) end
+function M.pumpAllowed()
+  return box ~= nil and not ended and (status.phase == 'joining' or status.phase == 'joined') and box:leaseOk() and not box:over()
 end
 
 function M.identity()
@@ -154,7 +159,6 @@ local function update(dt)
   if not ended then prepare(t, net) end
   if status.phase ~= 'joining' and status.phase ~= 'joined' and status.phase ~= 'left' then return end
   if not ended and not box:leaseOk() then
-    pump('disarm')
     stopPart('lease')
     phase('lost', 'conductor lost')
     return

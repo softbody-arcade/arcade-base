@@ -2,7 +2,7 @@ local M = {}
 local tag = 'arcade-pump'
 local wrapperName = 'extensions_mcp_server_onUpdate_overwrite'
 local originalName = 'extensions_mcp_server_onUpdate'
-local armedPort, lastState
+local armedPort, matched, lastState
 
 local function say(state, msg)
   if state ~= lastState then
@@ -25,6 +25,7 @@ local function original(wrapper)
 end
 
 function M.arm(port)
+  matched = false
   if type(port) == 'number' and port == math.floor(port) and port >= 1 and port <= 65535 then
     armedPort = port
     say('armed', 'armed for 127.0.0.1:' .. port)
@@ -35,26 +36,37 @@ function M.arm(port)
 end
 
 function M.disarm()
-  armedPort = nil
+  armedPort, matched = nil, false
   say('disarmed', 'disarmed')
+end
+
+local function onArmedServer(net)
+  if not (net and net.isMPSession and net.isMPSession()) then return false end
+  local current = net.getCurrentServer and net.getCurrentServer()
+  return type(current) == 'table' and current.ip == '127.0.0.1' and tonumber(current.port) == armedPort
 end
 
 function M.onUpdate(dtReal, dtSim, dtRaw)
   if not armedPort then return end
+  if not onArmedServer(rawget(_G, 'MPCoreNetwork')) then
+    if matched then
+      armedPort, matched = nil, false
+      say('revoked', 'session ended or moved; disarmed until the kit arms again')
+    else
+      say('foreign', 'no session on the armed server; MCP stays blocked')
+    end
+    return
+  end
+  matched = true
+  local kit = extensions.arcadePlaytestKit
+  if not (kit and type(kit.pumpAllowed) == 'function' and kit.pumpAllowed()) then
+    say('denied', 'the kit does not allow pumping; MCP stays blocked')
+    return
+  end
   local server = extensions.mcp_server
   local wrapper = rawget(_G, wrapperName)
   if not server or type(wrapper) ~= 'function' or server.onUpdate ~= wrapper then
     say('unwrapped', 'mcp_server is not wrapped by BeamMP; nothing to drive')
-    return
-  end
-  local net = rawget(_G, 'MPCoreNetwork')
-  if not (net and net.isMPSession and net.isMPSession()) then
-    say('single', 'no BeamMP session; BeamMP stays in charge')
-    return
-  end
-  local current = net.getCurrentServer and net.getCurrentServer()
-  if not (type(current) == 'table' and current.ip == '127.0.0.1' and tonumber(current.port) == armedPort) then
-    say('foreign', 'session is not on the armed server; MCP stays blocked')
     return
   end
   local fn = original(wrapper)
