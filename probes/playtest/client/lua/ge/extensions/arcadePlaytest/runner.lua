@@ -94,7 +94,7 @@ function M.new(env)
     if current.enter then
       local ok,err=pcall(current.enter,ctx)
       if not r.running or step~=current then return end
-      if not ok then result('fail',current.name,err); if current.fatal then finish() else step=nil end end
+      if not ok then result('fail',current.name,err); if current.fatal then finish(false,'fatal') else step=nil end end
     end
   end
   function r:update(dt)
@@ -105,21 +105,21 @@ function M.new(env)
       local limit=tonumber(step.timeout)
       if step.timeout==nil or (limit and limit==limit and limit~=math.huge and limit~=-math.huge) then return true, limit end
       result('fail',step.name,'invalid timeout: '..tostring(step.timeout))
-      if step.fatal then finish() else step=nil; if self.index == #self.steps then finish(true) end end
+      if step.fatal then finish(false,'fatal') else step=nil; if self.index == #self.steps then finish(true) end end
       return false
     end
     if not deadline() then return end
     local current=step
     local ok,value=pcall(current.poll or function() return true end,ctx)
     if not self.running or step~=current then return end
-    if not ok then result('fail',step.name,value); if step.fatal then finish() else step=nil end; return end
+    if not ok then result('fail',step.name,value); if step.fatal then finish(false,'fatal') else step=nil end; return end
     if value=='abort' then finish(false,'abort'); return elseif value==true then self.firstDone=true; step=nil; if self.index == #self.steps then finish(true) end; return end
     local valid,limit=deadline()
     if not valid then return end
     if limit and ctx.elapsed()>=limit then
       if not step.ask then result('fail',step.name,'timed out after '..limit..' s') end
       if step.onTimeout then local good,err=pcall(step.onTimeout,ctx); if not self.running or step~=current then return end; if not good then result('fail',step.name,err) end end
-      if step.fatal then finish() else step=nil; if self.index == #self.steps then finish(true) end end
+      if step.fatal then finish(false,'fatal') else step=nil; if self.index == #self.steps then finish(true) end end
     end
   end
   function r:answer(answer,note,index)

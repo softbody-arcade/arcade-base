@@ -10,7 +10,7 @@ local function publishOutcome()
 end
 local env = {
   line=function(line,record) log('I','arcade-playtest',line); contents=contents..line..'\n'; writeFile(path,contents); if conducted and record then record.run=conducted.run; record.launch=conducted.launch; record.invocation=conducted.invocation; lineContents=lineContents..jsonEncode(record)..'\n'; writeFile(linesPath,lineContents) end end,
-  now=function() return os.time() end,
+  now=function() if type(socket)=='table' and type(socket.gettime)=='function' then return socket.gettime() end; return os.time() end,
   status=function(s) guihooks.trigger('ArcadePlaytestStatus',s) end,
   listen=function(e,fn) AddEventHandler(e,fn,'arcadePlaytest') end,
   remove=function(e) RemoveEventHandler(e,'arcadePlaytest') end,

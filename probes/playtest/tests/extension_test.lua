@@ -52,4 +52,10 @@ local existing=files[prefix..'conducted.txt']; started,err=ext.run('missing',{in
 local before=cleaned; ext.stop('lease'); local outcome=encoded[files[prefix..'outcome.json']]; assert(outcome.run=='r' and outcome.launch=='L' and outcome.invocation=='i1' and outcome.outcome=='stopped' and outcome.reason=='lease' and cleaned==before+1)
 ext.run('conducted',{invocation='i1',run='r',launch='L'}); ext.onExtensionUnloaded(); outcome=encoded[files[prefix..'outcome.json']]; assert(outcome.reason=='unloaded')
 files={}; ext.run('demo'); ext.onUpdate(0); ext.stop(); assert(not files[prefix..'meta.json'] and not files[prefix..'outcome.json'] and not files[prefix..'demo.lines.jsonl'])
+socket={gettime=function() return 1700000000.123 end}
+files={}; ext.run('demo',{invocation='i3',run='r',launch='L'}); ext.onUpdate(0); ext.onUpdate(0); ext.onUpdate(2)
+local timedLine=encoded[files[prefix..'demo.lines.jsonl']:match('([^\n]+)')]
+assert(timedLine.at==1700000000.123)
+socket=nil
+
 print('extension tests passed')

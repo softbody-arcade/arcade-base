@@ -171,4 +171,5 @@ r:start('resume',{h.action('skip',function() error('entered') end),h.action('res
 r:start('resume',{h.action('x',function() end)}, {from='missing'}); assert(r.outcome=='stopped' and lines[#lines-1]=='FAIL resume: no step missing')
 r:start('defaults',{{name='plain',poll=function() end},h.ask('ask','?')},{defaults={step=120,ask=300}}); r:update(0); assert(statuses[#statuses].timeout==120); r:update(120); r:update(0); assert(statuses[#statuses].timeout==300 and r:progress().index==2 and r:progress().firstDone); r:stop()
 env.line=oldLine
+r:start('fatal-reason',{{name='f',fatal=true,enter=function() error('x') end}}); r:update(0); assert(r.outcome=='stopped' and r.stopReason=='fatal')
 print('runner tests passed')
