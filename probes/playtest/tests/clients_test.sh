@@ -98,6 +98,22 @@ rm "$capture"
 ln -s nowhere "$one/dangling"
 refuse_tree "$one/dangling"
 rm "$one/dangling"
+cef=$one/current/temp/html/cef_150
+mkdir -p "$cef"
+for link in SingletonLock SingletonSocket SingletonCookie; do ln -s "/tmp/arcade-test-$link" "$cef/$link"; done
+"$clients" check slot1 >/dev/null
+"$clients" prepare slot1 run-cef >/dev/null
+ln -s nowhere "$cef/Other"
+refuse_tree "$cef/Other"
+rm "$cef/Other"
+mkdir -p "$cef/nested"
+ln -s nowhere "$cef/nested/SingletonLock"
+refuse_tree "$cef/nested/SingletonLock"
+rm -r "$cef/nested"
+ln -s nowhere "$one/current/SingletonLock"
+refuse_tree "$one/current/SingletonLock"
+rm "$one/current/SingletonLock"
+rm -r "$one/current/temp"
 ln "$sentinel" "$one/linked"
 refuse_tree "$one/linked"
 rm "$one/linked"

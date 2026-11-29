@@ -87,7 +87,9 @@ check_tree() {
     return 0
   fi
   [[ -d $root ]] || refuse "$root" 'expected a client directory'
-  bad=$(find "$root" \( -type l -o \( -type f -links +1 \) \) -printf '%p.' -quit) || refuse "$root" 'cannot inspect client tree'
+  local cef
+  cef=$(printf '%s' "$root" | sed 's/[][*?\\]/\\&/g')/current/temp/html/cef_*
+  bad=$(find "$root" \( \( -type l ! \( \( -path "$cef/SingletonLock" -o -path "$cef/SingletonSocket" -o -path "$cef/SingletonCookie" \) ! -path "$cef/*/*" \) \) -o \( -type f -links +1 \) \) -printf '%p.' -quit) || refuse "$root" 'cannot inspect client tree'
   [[ -z $bad ]] || refuse "${bad%.}" 'symbolic link or multiple hard links'
   cfg=$root/launcher/Launcher.cfg
   if [[ ${2:-} == create && ! -e $cfg ]]; then return 0; fi
