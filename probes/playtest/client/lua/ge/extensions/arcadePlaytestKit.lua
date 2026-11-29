@@ -113,7 +113,7 @@ local function prepare(t, net)
 end
 
 local function observe(net)
-  local session = net ~= nil and net.isMPSession()
+  local session = net ~= nil and net.isMPSession ~= nil and net.isMPSession() == true
   local server = session and net.getCurrentServer()
   local matches = server and server.ip == '127.0.0.1' and tonumber(server.port) == req.serverPort
   set('session', session)
