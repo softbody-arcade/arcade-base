@@ -566,6 +566,7 @@ game_tail="-arcadeLaunch $4"
 if [[ -n ${STEAM_STRANGER:-} ]]; then
   printf '6500 1 BeamNG.drive.x6\n' >> "$WORLD/processes"
   printf '6500 /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch OTHER\n' >> "$WORLD/cmdlines"
+  [[ -z ${STEAM_STRANGER_SEP:-} ]] || printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 "-arcadeLaunch"$'\037'"OTHER" > "$WORLD/args-6500"
 fi
 {
   printf '6290 1 beammp-steam\n6999 1 other-wrapper\n6300 6290 BeamNG.drive.x6\n6301 %s BeamMP-Launcher\n' "$launcher_parent"
@@ -1051,6 +1052,24 @@ for variant in us tab nl sep; do
   has 'control character' "$tmp/error"
   lacks '6300' "$world/signals"
 done
+
+reset_world
+own_start STEAM_SCENARIO=ok STEAM_FOREIGN_LAUNCHER=1 STEAM_STRANGER=1 STEAM_STRANGER_SEP=1
+exit_is "$start_status" 1 'a failed pairing next to an unrelated game with a control character'
+if [[ $(cat "$world/signals" 2>/dev/null) != 'TERM 6300' ]]; then
+  echo 'FAIL: cleanup must still stop the selected game when an unrelated game has a control character' >&2
+  exit 1
+fi
+
+reset_world
+own_game
+status=0
+my_uid=99999 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with an inherited my_uid'
+if ! grep -qx 'TERM 6100' "$world/signals" 2>/dev/null; then
+  echo 'FAIL: an inherited my_uid must not replace the account id' >&2
+  exit 1
+fi
 
 reset_world
 own_start STEAM_SCENARIO=ok START_FLIP_PID=6300 START_FLIP_CALL=2

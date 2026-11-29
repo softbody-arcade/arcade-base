@@ -339,8 +339,10 @@ local function checkOwnership(self, c, now, done)
     for pid in pairs(set or {}) do if pid ~= c.launcherPid then return true end end
     return false
   end
-  local bad = (listener and listener ~= c.launcherPid) or (peer and peer ~= c.launcherPid)
-    or foreign(listeners) or foreign(peers)
+  local unclear = listenError == 'incomplete' or listenError == 'cannot list listeners'
+    or peerError == 'incomplete' or peerError == 'cannot list connections'
+  local bad = not unclear and ((listener and listener ~= c.launcherPid) or (peer and peer ~= c.launcherPid)
+    or foreign(listeners) or foreign(peers))
   if bad then
     c.badSamples = (c.badSamples or 0) + 1
     if c.badSamples >= 2 then fail(self,c,'second port ownership failed on port ' .. (c.port+1)) end

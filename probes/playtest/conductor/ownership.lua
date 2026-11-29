@@ -57,8 +57,9 @@ function Ownership:listener(port)
     end
   end
   if not seen then return nil end
+  if unowned then return nil, 'incomplete', pids end
   local owner = sole(pids)
-  if unowned or not owner then return nil, 'listener ownership unclear', pids end
+  if not owner then return nil, 'listener ownership unclear', pids end
   return owner
 end
 

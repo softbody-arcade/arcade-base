@@ -1984,6 +1984,22 @@ local function round4Tests()
     contains(w:output(), 'second port connection timed out on port 4445')
   end)
 
+  case('a later completed role is checked while an earlier role still runs', function()
+    local w = newWorld({clients = '{"driver":"own","guest":"extra"}'})
+    w:at(1, function(self) self.joined.driver, self.joined.guest = true, true end)
+    w:at(2, function(self)
+      self:putMeta('driver', {driver = {'a'}}, 300)
+      self:finish('guest', {{at = 2, kind = 'pass', name = 'b'}}, {guest = {'b'}}, 300)
+      local c = self.ctl.clients.guest
+      c.verified, c.badSamples, c.alive = true, 1, true
+    end)
+    w:at(160, function(self) self.ctl.clients.guest.badSamples = 0 end)
+    w:at(180, function(self) self:finish('driver', {{at = 180, kind = 'pass', name = 'a'}}, {driver = {'a'}}, 300) end)
+    eq(w:go(), 1, 'a pending foreign sample on a later role is not hidden by an unfinished earlier role')
+    assert(w.time < 160, 'failed at the verification limit, not after the earlier role finished: ' .. w.time)
+    contains(w:output(), 'second port ownership failed on port')
+  end)
+
   local function skewing(after)
     return function(self)
       self.reads = 0
@@ -2020,6 +2036,28 @@ local function round4Tests()
     end)
     eq(w:go(), 1, 'the clock crosses the deadline after the evidence was admitted')
     contains(w:output(), 'deadline exceeded')
+  end)
+
+  case('a line first read during cleanup after the deadline', function()
+    local w = newWorld()
+    w:at(1, function(self) self:putMeta('you', {you = {'a'}}, 10) end)
+    w:at(609, function(self)
+      self:putOutcome('you', 'completed')
+      local world = self
+      local tick = self.ctl.tick
+      self.ctl.tick = function(ctl, now)
+        if not world.lateWritten then
+          world.lateWritten = true
+          world.time = 700
+          world:putLines('you', {{at = 700, kind = 'pass', name = 'a'}})
+        end
+        return tick(ctl, now)
+      end
+    end)
+    local code = w:go()
+    absent(w:reportText(), 'PASS a', 'a line first read after the deadline is not counted')
+    eq(code, 1, 'a required check passed only after the deadline')
+    contains(w:reportText(), 'after the deadline')
   end)
 
   case('evidence admitted in time is not late', function()

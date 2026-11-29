@@ -542,11 +542,13 @@ local function finished(ctx, mono)
     end
     return ctx.matched == true
   end
+  local done = true
   for _, role in ipairs(ctx.roles) do
     local c = ctl.clients[role.role]
     local item = c and c.launch and ctx.launches[c.launch]
-    if not item or c.pending or not (item.outcome == 'completed' or item.outcome == 'stopped') then return false end
-    if item.outcome == 'completed' then
+    if not item or c.pending or not (item.outcome == 'completed' or item.outcome == 'stopped') then
+      done = false
+    elseif item.outcome == 'completed' then
       local foreign, unverified = (c.badSamples or 0) > 0, c.verified ~= true
       if foreign or unverified then
         item.verifyFrom = item.verifyFrom or mono
@@ -563,11 +565,11 @@ local function finished(ctx, mono)
           ctl.over = true
           return false
         end
-        if not gone and not expired then return false end
+        if not gone and not expired then done = false end
       end
     end
   end
-  return true
+  return done
 end
 
 local function safeTick(ctx)
@@ -682,6 +684,8 @@ local function launchResult(ctx, role, launch, directory, current)
     return records, item.meta, item.outcome, nil
   end
   local observed, cursor = item and item.lines or {}, item and item.cursor or 0
+  local late = current and ctx.deadline ~= nil and ctx.sys.mono() >= ctx.deadline
+  local lateCount = 0
   local ok, records, meta, outcome, info = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, launch, directory, ctx.suite)
   if not ok then
     ctx.out('could not read ' .. launch .. ': ' .. tostring(records))
@@ -706,7 +710,11 @@ local function launchResult(ctx, role, launch, directory, current)
         .. ' differs between what was read and its archived file (conflicting records)')
     end
     if not observed[index] and not known[text] then
-      merged[#merged + 1] = archive[index]
+      if late then
+        lateCount = lateCount + 1
+      else
+        merged[#merged + 1] = archive[index]
+      end
       known[text] = true
     end
   end
@@ -722,6 +730,13 @@ local function launchResult(ctx, role, launch, directory, current)
         end
       end
     end
+  end
+  if late then
+    if lateCount > 0 then
+      ctx.rep:addNote(role .. ': ' .. lateCount .. ' line(s) of ' .. launch
+        .. ' first appeared after the deadline and are not counted')
+    end
+    return merged, item and item.meta, item and item.outcome, info
   end
   return merged, meta or (item and item.meta), outcome, info
 end

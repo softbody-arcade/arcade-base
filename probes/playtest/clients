@@ -3,6 +3,7 @@ set -Eeuo pipefail
 unset CDPATH
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$here/lib/clients-common.sh"
+my_uid=$(id -u) || refuse id 'cannot read the account id'
 
 usage() {
   refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all | own-check | own-start --launch <id> | own-stop'
@@ -349,7 +350,6 @@ read_args() {
 
 owned_by_me() {
   local status=0 owner
-  [[ -n ${my_uid:-} ]] || my_uid=$(id -u) || refuse id 'cannot read the account id'
   owner=$(proc_uid "$1") || status=$?
   if (( status == 1 )); then return 1; fi
   if (( status != 0 )); then printf 'pid %s: cannot read the process owner\n' "$1" >&2; return 2; fi
@@ -378,7 +378,10 @@ own_games() {
     status=0
     read_args "$pid" || status=$?
     if (( status == 1 )); then continue; fi
-    if (( status == 3 )); then return 1; fi
+    if (( status == 3 )); then
+      [[ ${1:-} == lenient ]] || return 1
+      continue
+    fi
     if (( status != 0 )); then printf 'pid %s: cannot read the process arguments\n' "$pid" >&2; return 1; fi
     [[ ${#read_args_words[@]} -gt 0 ]] || continue
     skip=false
@@ -397,7 +400,7 @@ own_games() {
 
 own_launched() {
   local games pid parent start cmd
-  games=$(own_games) || exit 2
+  games=$(own_games lenient) || exit 2
   while IFS=$'\t' read -r pid parent start cmd; do
     [[ -n $pid ]] && launch_args "$cmd" "$1" || continue
     printf '%s\t%s\t%s\t%s\n' "$pid" "$parent" "$start" "$cmd"
@@ -416,7 +419,7 @@ parent_of() {
 
 own_survivors() {
   local games pid parent start cmd
-  games=$(own_games) || return 1
+  games=$(own_games lenient) || return 1
   while IFS=$'\t' read -r pid parent start cmd; do
     if [[ -n $pid && ${own_target_start[$pid]-} == "$start" && ${own_target_cmd[$pid]-} == "$cmd" ]]; then
       printf '%s\n' "$pid"
@@ -427,7 +430,7 @@ own_survivors() {
 
 own_signal() {
   local signal=$1 target=$2 games pid parent start cmd
-  games=$(own_games) || return 1
+  games=$(own_games lenient) || return 1
   while IFS=$'\t' read -r pid parent start cmd; do
     [[ $pid == "$target" ]] || continue
     if [[ ${own_target_start[$pid]-} == "$start" && ${own_target_cmd[$pid]-} == "$cmd" ]]; then
@@ -497,7 +500,7 @@ own_stop_launched() {
   local games pid parent start cmd
   own_target_start=()
   own_target_cmd=()
-  games=$(own_games) || return 1
+  games=$(own_games lenient) || return 1
   while IFS=$'\t' read -r pid parent start cmd; do
     [[ -n $pid ]] && launch_args "$cmd" "$1" || continue
     own_target_start[$pid]=$start
