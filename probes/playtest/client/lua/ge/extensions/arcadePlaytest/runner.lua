@@ -9,6 +9,7 @@ end
 function helpers.ask(name, question, timeout)
   return {name=name, timeout=timeout, question=question, poll=function(c) if c.answer then return true end end, onTimeout=function(c) c.skip(name, 'no answer') end, ask=true}
 end
+require('arcadePlaytest/multi').install(helpers)
 M.helpers = helpers
 function M.new(env)
   local r = {counts={pass=0,fail=0,skip=0}, running=false}
