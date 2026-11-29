@@ -9,6 +9,7 @@ end
 function helpers.ask(name, question, timeout)
   return {name=name, timeout=timeout, question=question, poll=function(c) if c.answer then return true end end, onTimeout=function(c) c.skip(name, 'no answer') end, ask=true}
 end
+require('arcadePlaytest/multi').install(helpers)
 M.helpers = helpers
 function M.new(env)
   local r = {counts={pass=0,fail=0,skip=0}, running=false}
@@ -18,31 +19,36 @@ function M.new(env)
     if limit and (limit~=limit or limit==math.huge or limit==-math.huge) then limit=nil end
     env.status({description=step and step.description, say=r.say, timeout=limit, remaining=limit and math.max(0,limit-(r.t-started)), reason=r.reason, reasonLine=r.reasonLine, suite=r.suite, step=step and step.name, index=r.index, total=#r.steps, counts=r.counts, question=step and not ctx.answer and step.question, last=r.last, running=r.running})
   end
-  local function result(kind, name, detail)
+  local function result(kind, name, detail, extra)
     if not r.running and not cleaning then return end
     r.last = kind:upper() .. ' ' .. tostring(name or '') .. (detail and detail ~= '' and ': ' .. tostring(detail) or '')
-    if kind ~= 'note' then
+    if step and r.index==r.firstIndex and (kind=='pass' or kind=='fail' or kind=='skip' or kind=='look') then r.firstResult=true end
+    if kind == 'pass' or kind == 'fail' or kind == 'skip' then
       r.counts[kind] = r.counts[kind] + 1
       local failed = kind=='fail' or kind=='skip'
       r.reason = failed and detail or nil; r.reasonLine = failed and r.last or nil
     end
-    env.line(r.last); status()
+    env.line(r.last, env.now and {at=env.now(),kind=kind,name=name,detail=detail,shot=extra and extra.shot} or nil); status()
   end
-  local function finish()
+  local function finish(completed, reason)
     if not r.running then return end
     r.running=false; cleaning=true
-    if r.steps.cleanup then local ok,err=pcall(r.steps.cleanup,ctx); if not ok then result('fail','suite cleanup',err) end end
+    r.outcome=completed and 'completed' or 'stopped'; r.stopReason=reason
+    if r.steps.cleanup then local ok,err=pcall(r.steps.cleanup,ctx); if not ok then r.outcome='stopped'; r.stopReason='cleanup'; result('fail','suite cleanup',err) end end
     cleaning=false
     for e in pairs(listeners) do env.remove(e) end
     step=nil; r.say=nil
     r.last=string.format('Summary: %d PASS, %d FAIL, %d SKIP',r.counts.pass,r.counts.fail,r.counts.skip)
-    env.line(r.last); env.toast(r.last); status()
+    env.line(r.last, env.now and {at=env.now(),kind='summary',name=r.last} or nil); env.toast(r.last); status()
   end
-  function r:start(suite, steps)
+  function r:start(suite, steps, opts)
+    opts=opts or {}
     if cleaning then return false end
-    if self.running then finish() end
+    if self.running then finish(false,'stop') end
     self.suite=suite; self.steps=steps; self.index=0; self.t=0; self.counts={pass=0,fail=0,skip=0}; self.running=true; self.last=nil; self.say=nil; self.reason=nil; self.reasonLine=nil
+    self.outcome=nil; self.stopReason=nil; self.firstDone=false; self.firstIndex=nil; self.firstResult=false
     eventData={}; listeners={}; step=nil; started=0
+    if opts.defaults then for _,s in ipairs(steps) do if type(s)=='table' and s.timeout==nil then s.timeout=s.ask and opts.defaults.ask or opts.defaults.step end end end
     ctx={state={},t=0}; local runCtx=ctx; activeRun=runCtx
     local function args(a,b,c) if a == runCtx then return b,c end return a,b end
     for _, kind in ipairs({'pass','fail','skip'}) do ctx[kind]=function(a,b,c) local n,d=args(a,b,c); if activeRun==runCtx then result(kind,n,d) end end end
@@ -70,18 +76,26 @@ function M.new(env)
         end
       end)
     end
+    if opts.context then opts.context(ctx,{result=function(kind,name,detail,extra) if activeRun==runCtx then result(kind,name,detail,extra) end end}) end
+    if opts.from then
+      local found
+      for i,s in ipairs(steps) do if type(s)=='table' and s.name==opts.from then found=i; break end end
+      if found then self.index=found-1 else result('fail','resume','no step '..opts.from); finish(false,'resume'); return false end
+    end
     status()
+    return true
   end
   local function advance()
-    if r.index >= #r.steps then finish(); return end
-    r.index=r.index+1; step=r.steps[r.index]; ctx.answer=nil; r.say=nil
-    if type(step)~='table' then step=nil; result('fail','step '..r.index,'invalid step'); if r.index==#r.steps then finish() end; return end
+    if r.firstResult and not step then r.firstDone=true end
+    if r.index >= #r.steps then finish(true); return end
+    r.index=r.index+1; r.firstIndex=r.firstIndex or r.index; step=r.steps[r.index]; ctx.answer=nil; r.say=nil
+    if type(step)~='table' then step=nil; result('fail','step '..r.index,'invalid step'); if r.index==#r.steps then finish(true) end; return end
     started=r.t; status()
     local current=step
     if current.enter then
       local ok,err=pcall(current.enter,ctx)
       if not r.running or step~=current then return end
-      if not ok then result('fail',current.name,err); if current.fatal then finish() else step=nil end end
+      if not ok then result('fail',current.name,err); if current.fatal then finish(false,'fatal') else step=nil end end
     end
   end
   function r:update(dt)
@@ -92,28 +106,29 @@ function M.new(env)
       local limit=tonumber(step.timeout)
       if step.timeout==nil or (limit and limit==limit and limit~=math.huge and limit~=-math.huge) then return true, limit end
       result('fail',step.name,'invalid timeout: '..tostring(step.timeout))
-      if step.fatal then finish() else step=nil; if self.index == #self.steps then finish() end end
+      if step.fatal then finish(false,'fatal') else step=nil; if self.index == #self.steps then finish(true) end end
       return false
     end
     if not deadline() then return end
     local current=step
     local ok,value=pcall(current.poll or function() return true end,ctx)
     if not self.running or step~=current then return end
-    if not ok then result('fail',step.name,value); if step.fatal then finish() else step=nil end; return end
-    if value=='abort' then finish(); return elseif value==true then step=nil; if self.index == #self.steps then finish() end; return end
+    if not ok then result('fail',step.name,value); if step.fatal then finish(false,'fatal') else step=nil end; return end
+    if value=='abort' then finish(false,'abort'); return elseif value==true then self.firstDone=true; step=nil; if self.index == #self.steps then finish(true) end; return end
     local valid,limit=deadline()
     if not valid then return end
     if limit and ctx.elapsed()>=limit then
       if not step.ask then result('fail',step.name,'timed out after '..limit..' s') end
       if step.onTimeout then local good,err=pcall(step.onTimeout,ctx); if not self.running or step~=current then return end; if not good then result('fail',step.name,err) end end
-      if step.fatal then finish() else step=nil; if self.index == #self.steps then finish() end end
+      if step.fatal then finish(false,'fatal') else step=nil; if self.index == #self.steps then finish(true) end end
     end
   end
   function r:answer(answer,note,index)
     if not self.running or not step or not step.ask or ctx.answer or (index~=nil and index~=self.index) or not ({pass=true,fail=true,skip=true})[answer] then return end
     ctx.answer=answer; result(answer,step.name,note); status()
   end
-  function r:stop() finish() end
+  function r:stop(reason) finish(false,reason or 'stop') end
+  function r:progress() return {index=self.index or 0,total=self.steps and #self.steps or 0,running=self.running,outcome=self.outcome,firstDone=self.firstDone or (self.firstResult and not step) or false} end
   function r:finishing() return cleaning==true end
   function r:status() status() end
   return r

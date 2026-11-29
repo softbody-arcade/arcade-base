@@ -8,6 +8,24 @@ installer=probes/playtest/install.sh
 bash "$installer" --suites "$root/suites" "$root/user"
 test -f "$root/user/lua/ge/extensions/arcadePlaytest/suites/demo.lua"
 bash "$installer" --suites "$root/suites" "$root/user"
+files=(lua/ge/extensions/arcadePlaytestKit.lua lua/ge/extensions/arcadePlaytestPump.lua lua/ge/extensions/arcadePlaytest/{joinkit,mailbox,multi}.lua scripts/arcadePlaytest/modScript.lua)
+record=$root/user/arcade-playtest-installed
+for p in "${files[@]}"; do
+  test -f "$root/user/$p"
+  grep -Fxq "$p" "$record"
+done
+(cd "$root/user" && luajit -e "package.path='lua/ge/extensions/?.lua'; assert(require('arcadePlaytest/runner').new)")
+inode=$(stat -c %i "$record")
+bash "$installer" --suites "$root/suites" "$root/user"
+test "$(stat -c %i "$record")" != "$inode"
+cp "$record" "$root/record-before"
+ln "$record" "$root/linked-record"
+for args in '--remove' ''; do
+  if bash "$installer" $args "$root/user" 2>"$root/error"; then exit 1; fi
+  grep -Fq 'bad install record' "$root/error"
+  cmp "$root/record-before" "$root/linked-record"
+done
+rm "$root/linked-record"
 mkdir -p "$root/outside"
 printf victim > "$root/outside/victim.lua"
 printf '%s\n' 'lua/ge/extensions/arcadePlaytest/suites/../../../../../../outside/victim.lua' > "$root/user/arcade-playtest-installed"
@@ -16,7 +34,7 @@ for args in '--remove' ''; do
  test -s "$root/error"; test "$(cat "$root/outside/victim.lua")" = victim
 done
 rm "$root/user/arcade-playtest-installed"
-rm -rf "$root/user/lua" "$root/user/ui"
+rm -rf "$root/user/lua" "$root/user/ui" "$root/user/scripts"
 printf 'return {}\n' > "$root/suites/zzz.lua"
 bash "$installer" --suites "$root/suites" "$root/user"
 cp -a "$root/user" "$root/before"
@@ -45,6 +63,14 @@ test -z "$(find "$root/user" -maxdepth 1 -name '.arcade-playtest.*' -print)"
 bash "$installer" --remove "$root/user"
 test ! -e "$root/user/lua/ge/extensions/arcadePlaytest"
 test ! -e "$root/user/ui/modules/apps/ArcadePlaytest"
+for p in "${files[@]}"; do test ! -e "$root/user/$p"; done
+test ! -e "$root/user/scripts/arcadePlaytest"
+mkdir -p "$root/user/scripts/arcadePlaytest"
+printf foreign > "$root/user/scripts/arcadePlaytest/modScript.lua"
+if bash "$installer" "$root/user" 2>"$root/error"; then exit 1; fi
+grep -Fq 'foreign file' "$root/error"
+test "$(cat "$root/user/scripts/arcadePlaytest/modScript.lua")" = foreign
+rm "$root/user/scripts/arcadePlaytest/modScript.lua"
 mkdir -p "$root/user/lua/ge/extensions"
 printf foreign > "$root/user/lua/ge/extensions/arcadePlaytest.lua"
 if bash "$installer" "$root/user" 2>"$root/error"; then exit 1; fi
