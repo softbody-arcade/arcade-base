@@ -42,4 +42,6 @@ playtest-check:
 	bash probes/playtest/tests/install_test.sh
 	bash -n probes/playtest/clients
 	bash -n probes/playtest/lib/clients-common.sh
+	bash -n probes/playtest/lib/clients-ns.sh
 	bash probes/playtest/tests/clients_test.sh
+	bash probes/playtest/tests/clients_ns_test.sh

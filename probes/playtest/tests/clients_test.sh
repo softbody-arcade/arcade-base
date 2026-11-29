@@ -10,6 +10,78 @@ mkdir -p "$production/current/settings" "${sentinel%/*}" "$ARCADE_OWN_USER" "$HO
 printf 'original contents\n' > "$tmp/expected"
 cp "$tmp/expected" "$sentinel"
 clients=probes/playtest/clients
+ns_script=$(pwd -P)/probes/playtest/lib/clients-ns.sh
+world=$tmp/world
+mkdir -p "$world/units" "$tmp/world-bin"
+export WORLD=$world
+cat > "$tmp/world-bin/ss" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  -ltnpH) cat -- "$WORLD/listeners" ;;
+  -tnpH) cat -- "$WORLD/connections" ;;
+  *) echo "unexpected ss $*" >&2; exit 2 ;;
+esac
+STUB
+cat > "$tmp/world-bin/ps" <<'STUB'
+#!/usr/bin/env bash
+[[ $* == '-eo pid=,ppid=,comm=' ]] || { echo "unexpected ps $*" >&2; exit 2; }
+cat -- "$WORLD/processes"
+STUB
+cat > "$tmp/world-bin/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+(IFS=$'\t'; printf 'systemd-run\t%s\n' "$*") >> "$WORLD/calls"
+unit=
+for argument in "$@"; do [[ $argument != --unit=* ]] || unit=${argument#--unit=}; done
+[[ -n $unit ]] || exit 2
+[[ ! -e $WORLD/units/$unit ]] || { echo "Unit $unit.service was already loaded" >&2; exit 1; }
+pid=$(<"$WORLD/nextpid")
+echo $((pid + 1000)) > "$WORLD/nextpid"
+echo "$pid" > "$WORLD/units/$unit"
+printf '%s 1 unshare\n' "$pid" >> "$WORLD/processes"
+echo "Running as unit: $unit.service"
+STUB
+cat > "$tmp/world-bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+(IFS=$'\t'; printf 'systemctl\t%s\n' "$*") >> "$WORLD/calls"
+[[ $1 == --user ]] || exit 2
+shift
+command=$1
+shift
+case $command in
+  show)
+    [[ $* == '-p MainPID --value '* ]] || exit 2
+    unit=${4%.service}
+    if [[ -e $WORLD/units/$unit ]]; then cat -- "$WORLD/units/$unit"; else echo 0; fi ;;
+  is-active)
+    [[ $1 == --quiet ]] || exit 2
+    [[ -e $WORLD/units/${2%.service} ]] ;;
+  stop)
+    status=0
+    for unit; do
+      unit=${unit%.service}
+      if [[ ! -e $WORLD/units/$unit ]]; then
+        echo "Failed to stop $unit.service: Unit $unit.service not loaded." >&2
+        status=5
+      elif [[ -n ${STOP_FAILS:-} ]]; then
+        echo "Failed to stop $unit.service: Interactive authentication required." >&2
+        status=1
+      else
+        rm -f -- "$WORLD/units/$unit"
+      fi
+    done
+    exit $status ;;
+  list-units)
+    [[ $* == '--plain --no-legend --all --type=service '* ]] || exit 2
+    for file in "$WORLD"/units/*; do
+      [[ -e $file ]] || continue
+      unit=${file##*/}.service
+      [[ $unit != ${@: -1} ]] || printf '%s loaded active running Arcade test unit\n' "$unit"
+    done ;;
+  *) exit 2 ;;
+esac
+STUB
+chmod +x "$tmp/world-bin/"*
+export PATH="$tmp/world-bin:$PATH"
 one=$ARCADE_CLIENTS_HOME/slot1
 two=$ARCADE_CLIENTS_HOME/slot2
 settings=$one/current/settings
@@ -30,6 +102,8 @@ refuse_tree() {
   refused "$1" create slot1 1
   refused "$1" prepare slot1 run1
   refused "$1" check slot1
+  refused "$1" start slot1 --slot 1 --launch L1 --unit-prefix arcade-t
+  [[ ! -s $world/calls ]]
 }
 ports1=$("$clients" ports 1)
 ports2=$("$clients" ports 2)
@@ -161,4 +235,189 @@ refused "$fifo" prepare slot1 run1 my_suite
 printf 'broken json' > "$game"
 refused "$game" create slot1 1
 [[ $(cat "$game") == 'broken json' ]]
+reset_world() {
+  rm -f -- "$world/units/"*
+  : > "$world/listeners"
+  : > "$world/connections"
+  : > "$world/processes"
+  : > "$world/calls"
+  echo 5000 > "$world/nextpid"
+}
+listen() {
+  printf 'LISTEN 0      4096       %s:%s       0.0.0.0:*    users:(("%s",pid=%s,fd=3))\n' "$1" "$2" "$3" "$4" >> "$world/listeners"
+}
+process() { printf '%s %s %s\n' "$1" "$2" "$3" >> "$world/processes"; }
+await_call() {
+  local tries=0
+  until grep -Eq -- "$1" "$world/calls"; do
+    (( ++tries < 200 )) || { echo "no call matching $1" >&2; cat "$world/calls" >&2; exit 1; }
+    sleep 0.05
+  done
+}
+start_args=(start slot1 --slot 1 --launch L1 --unit-prefix arcade-t)
+fast=(ARCADE_CLIENTS_POLL=0.05 ARCADE_CLIENTS_LAUNCHER_WAIT=1 ARCADE_CLIENTS_GAME_WAIT=1)
+no_calls() { [[ ! -s $world/calls ]]; }
+start_refused() {
+  local text=$1 status=0
+  shift
+  env "${fast[@]}" "$clients" "$@" >"$tmp/output" 2>"$tmp/error" || status=$?
+  cmp "$tmp/expected" "$sentinel"
+  if [[ $status != 1 ]] || ! grep -Fq -- "$text" "$tmp/error"; then
+    printf 'expected refusal containing %s from %s (exit %s): ' "$text" "$*" "$status" >&2
+    cat "$tmp/error" >&2
+    exit 1
+  fi
+}
+
+reset_world
+start_refused 'slot' start slot3 --slot 1 --launch L1 --unit-prefix arcade-t
+start_refused 'disagree' start slot2 --slot 1 --launch L1 --unit-prefix arcade-t
+start_refused 'launch' start slot1 --slot 1 --launch '../x' --unit-prefix arcade-t
+start_refused 'unit prefix' start slot1 --slot 1 --launch L1 --unit-prefix 'bad prefix'
+start_refused 'unit prefix' start slot1 --slot 1 --launch L1 --unit-prefix other-t
+start_refused 'usage' start slot1 --slot 1 --launch L1
+start_refused 'usage' start slot1 --slot 1 --launch L1 --unit-prefix arcade-t --bogus x
+no_calls
+cp "$one/current/.arcade-client" "$tmp/marker"
+rm "$one/current/.arcade-client"
+start_refused '.arcade-client' "${start_args[@]}"
+no_calls
+printf 'slot2\n' > "$one/current/.arcade-client"
+start_refused '.arcade-client' "${start_args[@]}"
+no_calls
+cp "$tmp/marker" "$one/current/.arcade-client"
+for row in '127.0.0.1 4446 stale-launcher 777' '0.0.0.0 4447 second-holder 778' '[::] 29400 old-game 779' '* 29419 last-mcp 780' '127.0.0.1%lo 29400 scoped 781'; do
+  read -r address port holder pid <<< "$row"
+  reset_world
+  listen 192.0.2.1 80 unrelated 1
+  listen "$address" "$port" "$holder" "$pid"
+  start_refused "$port" "${start_args[@]}"
+  grep -Fq "$holder" "$tmp/error"
+  grep -Fq "$pid" "$tmp/error"
+  no_calls
+done
+reset_world
+printf 'LISTEN 0      4096       127.0.0.1:4446       0.0.0.0:*\n' >> "$world/listeners"
+start_refused 4446 "${start_args[@]}"
+no_calls
+reset_world
+printf 'ESTAB 0      0        127.0.0.1:4446     127.0.0.1:50000  users:(("peer",pid=888,fd=4))\n' >> "$world/connections"
+listen 127.0.0.1 29439 outside-range 782
+listen 127.0.0.1 29399 below-range 783
+listen 127.0.0.1 4445 own-client 784
+listen 127.0.0.1 29292 own-mcp 785
+(
+  env "${fast[@]}" "$clients" "${start_args[@]}" >"$tmp/output" 2>"$tmp/error" && exit 1
+  grep -Eq 'systemd-run.*--unit=arcade-t-slot1-launcher' "$world/calls"
+)
+
+start_bg() {
+  reset_world
+  env DISPLAY=:7 WAYLAND_DISPLAY=wayland-7 XDG_SESSION_TYPE=wayland ARCADE_CLIENTS_POLL=0.05 "$@" \
+    "$clients" "${start_args[@]}" --bind-to arcade-conductor >"$tmp/output" 2>"$tmp/error" &
+  spid=$!
+}
+finish_start() {
+  start_status=0
+  wait "$spid" || start_status=$?
+}
+launcher_call=$'systemd-run\t--user\t--collect\t--unit=arcade-t-slot1-launcher\t-p\tBindsTo=arcade-conductor\t-p\tAfter=arcade-conductor\t'$ns_script$'\tlauncher\t'$one$'\t4446'
+game_call=$'systemd-run\t--user\t--collect\t--unit=arcade-t-slot1-game\t-p\tBindsTo=arcade-conductor\t-p\tAfter=arcade-conductor\t--setenv=DISPLAY=:7\t--setenv=WAYLAND_DISPLAY=wayland-7\t--setenv=XDG_SESSION_TYPE=wayland\t'$ns_script$'\tgame\t'$one$'\t29400\tL1'
+start_bg
+await_call 'slot1-launcher'
+listen 127.0.0.1 4446 BeamMP-Launcher 5001
+process 5001 5000 BeamMP-Launcher
+await_call 'slot1-game'
+process 7777 1 BeamNG.drive.x6
+process 6001 6000 BeamNG.drive.x6
+finish_start
+[[ $start_status == 0 && $(cat "$tmp/output") == $'launcher_pid=5001\ngame_pid=6001' ]]
+grep -Fxq -- "$launcher_call" "$world/calls"
+grep -Fxq -- "$game_call" "$world/calls"
+[[ $(grep -c '^systemd-run' "$world/calls") == 2 ]]
+! grep -q $'^systemctl\t--user\tstop' "$world/calls"
+cmp "$tmp/expected" "$sentinel"
+"$clients" stop slot1 --unit-prefix arcade-t
+grep -Fxq $'systemctl\t--user\tstop\tarcade-t-slot1-game' "$world/calls"
+grep -Fxq $'systemctl\t--user\tstop\tarcade-t-slot1-launcher' "$world/calls"
+[[ ! -e $world/units/arcade-t-slot1-game && ! -e $world/units/arcade-t-slot1-launcher ]]
+"$clients" stop slot1 --unit-prefix arcade-t
+STOP_FAILS=1 "$clients" stop slot1 --unit-prefix arcade-t
+reset_world
+echo 1 > "$world/units/arcade-t-slot1-game"
+status=0
+STOP_FAILS=1 "$clients" stop slot1 --unit-prefix arcade-t >"$tmp/output" 2>"$tmp/error" || status=$?
+[[ $status == 1 ]] && grep -Fq arcade-t-slot1-game "$tmp/error"
+refused 'unit prefix' stop slot1 --unit-prefix 'bad prefix'
+refused slot3 stop slot3 --unit-prefix arcade-t
+
+start_bg env "${fast[@]}"
+await_call 'slot1-launcher'
+listen 127.0.0.1 4446 BeamMP-Launcher 5001
+process 5001 5000 BeamMP-Launcher
+await_call 'slot1-game'
+finish_start
+[[ $start_status == 1 ]] && grep -Fq BeamNG.drive.x64 "$tmp/error"
+grep -Fxq $'systemctl\t--user\tstop\tarcade-t-slot1-game' "$world/calls"
+grep -Fxq $'systemctl\t--user\tstop\tarcade-t-slot1-launcher' "$world/calls"
+[[ ! -s $tmp/output ]]
+
+start_bg env "${fast[@]}"
+await_call 'slot1-launcher'
+listen 127.0.0.1 4446 BeamMP-Launcher 5900
+process 5900 1 BeamMP-Launcher
+finish_start
+[[ $start_status == 1 ]] && grep -Fq 4446 "$tmp/error" && grep -Fq 5900 "$tmp/error"
+grep -Fxq $'systemctl\t--user\tstop\tarcade-t-slot1-launcher' "$world/calls"
+! grep -q 'slot1-game' "$world/calls"
+
+start_bg env "${fast[@]}"
+await_call 'slot1-launcher'
+finish_start
+[[ $start_status == 1 ]] && grep -Fq 4446 "$tmp/error"
+grep -Fxq $'systemctl\t--user\tstop\tarcade-t-slot1-launcher' "$world/calls"
+! grep -q 'slot1-game' "$world/calls"
+
+start_bg env "${fast[@]}"
+await_call 'slot1-launcher'
+rm "$world/units/arcade-t-slot1-launcher"
+finish_start
+[[ $start_status == 1 ]] && grep -Fq arcade-t-slot1-launcher "$tmp/error"
+! grep -q 'slot1-game' "$world/calls"
+
+start_bg env "${fast[@]}"
+await_call 'slot1-launcher'
+listen 127.0.0.1 4446 BeamMP-Launcher 5001
+process 5001 5000 BeamMP-Launcher
+await_call 'slot1-game'
+rm "$world/units/arcade-t-slot1-game"
+finish_start
+[[ $start_status == 1 ]] && grep -Fq arcade-t-slot1-game "$tmp/error"
+grep -Fxq $'systemctl\t--user\tstop\tarcade-t-slot1-launcher' "$world/calls"
+
+start_bg env "${fast[@]}" BEAMNG_GAME_DIR="$tmp/game dir"
+await_call 'slot1-launcher'
+listen 127.0.0.1 4446 BeamMP-Launcher 5000
+await_call 'slot1-game'
+process 6000 1 BeamNG.drive.x6
+finish_start
+[[ $start_status == 0 && $(cat "$tmp/output") == $'launcher_pid=5000\ngame_pid=6000' ]]
+grep -Fq -- $'--setenv=XDG_SESSION_TYPE=wayland\t--setenv=BEAMNG_GAME_DIR='"$tmp/game dir"$'\t' "$world/calls"
+
+reset_world
+dollar=$tmp/dollar\$home%x
+ARCADE_CLIENTS_HOME=$dollar "$clients" create slot2 2 >/dev/null 2>&1
+status=0
+ARCADE_CLIENTS_HOME=$dollar env "${fast[@]}" "$clients" start slot2 --slot 2 --launch L2 --unit-prefix arcade-t >"$tmp/output" 2>"$tmp/error" || status=$?
+[[ $status == 1 ]]
+doubled=${dollar//\$/\$\$}
+grep -Fq -- "${doubled//%/%%}/slot2" "$world/calls"
+
+reset_world
+for unit in arcade-t-slot1-game arcade-t-slot1-launcher arcade-run9-slot2-game arcade-run9-slot2-launcher arcade-t-other-game other-slot1-game arcade-conductor-run1; do echo 1 > "$world/units/$unit"; done
+"$clients" stop-all
+for unit in arcade-t-slot1-game arcade-t-slot1-launcher arcade-run9-slot2-game arcade-run9-slot2-launcher; do [[ ! -e $world/units/$unit ]]; done
+for unit in arcade-t-other-game other-slot1-game arcade-conductor-run1; do [[ -e $world/units/$unit ]]; done
+refused usage stop-all extra
+reset_world
 echo 'client manager tests passed'

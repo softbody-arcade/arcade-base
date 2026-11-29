@@ -5,7 +5,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$here/lib/clients-common.sh"
 
 usage() {
-  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>]'
+  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all'
 }
 
 slot_ports() {
@@ -109,6 +109,181 @@ prepare_client() {
   for file in "${files[@]}"; do replace_file "$protocol/$file" true; done
 }
 
+unit_arg() {
+  local value=${1//\$/\$\$}
+  printf '%s' "${value//%/%%}"
+}
+
+poll_interval=${ARCADE_CLIENTS_POLL:-0.5}
+launcher_wait=${ARCADE_CLIENTS_LAUNCHER_WAIT:-90}
+game_wait=${ARCADE_CLIENTS_GAME_WAIT:-60}
+for value in "$poll_interval" "$launcher_wait" "$game_wait"; do
+  [[ $value =~ ^[0-9]+(\.[0-9]+)?$ ]] || refuse "$value" 'invalid wait setting'
+done
+
+now_ms() { date +%s%3N; }
+
+wait_ms() { awk -v seconds="$1" 'BEGIN { printf "%d", seconds * 1000 }'; }
+
+listener_owners() {
+  local port=$1 line rest
+  local -a fields
+  while IFS= read -r line; do
+    read -ra fields <<< "$line"
+    (( ${#fields[@]} >= 5 )) && [[ ${fields[3]##*:} == "$port" ]] || continue
+    if [[ $line == *'users:(('* ]]; then
+      rest=${line#*users:(}
+      while [[ $rest =~ \(\"([^\"]*)\",pid=([0-9]+) ]]; do
+        printf '%s\t%s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
+        rest=${rest#*"${BASH_REMATCH[0]}"}
+      done
+    else
+      printf '0\tunknown process\n'
+    fi
+  done <<< "$2"
+}
+
+process_table() {
+  ps -eo pid=,ppid=,comm= || refuse ps 'cannot list processes'
+}
+
+in_tree() {
+  local pid=$1 top=$2 table=$3 child parent rest steps=0
+  local -A parents=()
+  while read -r child parent rest; do parents[$child]=$parent; done <<< "$table"
+  while (( pid > 1 && steps++ < 512 )); do
+    (( pid != top )) || return 0
+    pid=${parents[$pid]:-0}
+  done
+  return 1
+}
+
+main_pid() {
+  local pid
+  pid=$(systemctl --user show -p MainPID --value "$1") || return 1
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+unit_active() { systemctl --user is-active --quiet "$1"; }
+
+stop_unit() {
+  local unit=$1 output
+  if output=$(systemctl --user stop "$unit" 2>&1); then return 0; fi
+  if unit_active "$unit"; then
+    printf '%s: %s\n' "$unit" "${output:-cannot stop unit}" >&2
+    return 1
+  fi
+  return 0
+}
+
+started_units=()
+start_ok=false
+cleanup_start() {
+  local i
+  $start_ok && return 0
+  trap - EXIT
+  for ((i = ${#started_units[@]} - 1; i >= 0; i--)); do stop_unit "${started_units[i]}" || true; done
+}
+
+start_unit() {
+  local unit=$1
+  shift
+  systemd-run --user --collect --unit="$unit" "${bind_args[@]}" "$@" >&2 ||
+    refuse "$unit" 'cannot start unit'
+  started_units+=("$unit")
+}
+
+check_ports_free() {
+  local listeners port owners pid holder
+  listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
+  for port in "$launcher" "$second" $(seq "$mcp" $((mcp + 19))); do
+    owners=$(listener_owners "$port" "$listeners")
+    [[ -z $owners ]] && continue
+    IFS=$'\t' read -r pid holder <<< "${owners%%$'\n'*}"
+    refuse "port $port" "already in use by $holder (pid $pid)"
+  done
+}
+
+start_client() {
+  local marker=$root/current/.arcade-client ns_script=$here/lib/clients-ns.sh
+  local launcher_unit=$prefix-$name-launcher game_unit=$prefix-$name-game
+  local deadline listeners owners table main listener_pid holder pid comm parent
+  [[ -f $marker && ! -L $marker && $(cat -- "$marker") == "$name" ]] || refuse "$marker" 'missing client marker'
+  check_ports_free
+  bind_args=()
+  if [[ -n $bind_to ]]; then bind_args=(-p "BindsTo=$bind_to" -p "After=$bind_to"); fi
+  trap cleanup_start EXIT
+  trap 'exit 130' INT TERM
+  start_unit "$launcher_unit" "$(unit_arg "$ns_script")" launcher "$(unit_arg "$root")" "$launcher"
+  deadline=$(( $(now_ms) + $(wait_ms "$launcher_wait") ))
+  listener_pid=
+  while :; do
+    unit_active "$launcher_unit" || refuse "$launcher_unit" 'unit stopped before the launcher port opened'
+    listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
+    owners=$(listener_owners "$launcher" "$listeners")
+    if main=$(main_pid "$launcher_unit") && (( main > 0 )) && [[ -n $owners ]]; then
+      table=$(process_table)
+      while IFS=$'\t' read -r pid holder; do
+        if (( pid > 0 )) && in_tree "$pid" "$main" "$table"; then listener_pid=$pid; break; fi
+      done <<< "$owners"
+      [[ -z $listener_pid ]] || break
+    fi
+    if (( $(now_ms) >= deadline )); then
+      if [[ -z $owners ]]; then
+        refuse "port $launcher" "no launcher listener within ${launcher_wait}s"
+      fi
+      IFS=$'\t' read -r pid holder <<< "${owners%%$'\n'*}"
+      refuse "port $launcher" "listener $holder (pid $pid) does not belong to $launcher_unit"
+    fi
+    sleep "$poll_interval"
+  done
+  local -a env_args=()
+  local variable
+  for variable in DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE BEAMNG_GAME_DIR; do
+    [[ -n ${!variable:-} ]] || continue
+    if [[ $variable == BEAMNG_GAME_DIR && ${!variable} == *[%\$]* ]]; then refuse "${!variable}" 'unsupported character in BEAMNG_GAME_DIR'; fi
+    env_args+=("--setenv=$variable=${!variable}")
+  done
+  start_unit "$game_unit" "${env_args[@]}" "$(unit_arg "$ns_script")" game "$(unit_arg "$root")" "$mcp" "$(unit_arg "$launch")"
+  deadline=$(( $(now_ms) + $(wait_ms "$game_wait") ))
+  game_pid=
+  while :; do
+    unit_active "$game_unit" || refuse "$game_unit" 'unit stopped before the game started'
+    if main=$(main_pid "$game_unit") && (( main > 0 )); then
+      table=$(process_table)
+      while read -r pid parent comm; do
+        [[ $comm == BeamNG.drive.x6* ]] || continue
+        if in_tree "$pid" "$main" "$table"; then game_pid=$pid; break; fi
+      done <<< "$table"
+      [[ -z $game_pid ]] || break
+    fi
+    (( $(now_ms) < deadline )) || refuse BeamNG.drive.x64 "no game process in $game_unit within ${game_wait}s"
+    sleep "$poll_interval"
+  done
+  start_ok=true
+  printf 'launcher_pid=%s\ngame_pid=%s\n' "$listener_pid" "$game_pid"
+}
+
+stop_client() {
+  local failed=0 kind
+  for kind in game launcher; do stop_unit "$prefix-$name-$kind" || failed=1; done
+  (( failed == 0 )) || exit 1
+}
+
+stop_all() {
+  local listing unit failed=0 kind
+  listing=$(systemctl --user list-units --plain --no-legend --all --type=service 'arcade-*-slot*-*') ||
+    refuse systemctl 'cannot list units'
+  for kind in game launcher; do
+    while read -r unit _; do
+      [[ $unit =~ ^arcade-[A-Za-z0-9_-]+-slot[12]-$kind\.service$ ]] || continue
+      stop_unit "$unit" || failed=1
+    done <<< "$listing"
+  done
+  (( failed == 0 )) || exit 1
+}
+
 command=${1:-}
 case $command in
   ports)
@@ -119,14 +294,48 @@ case $command in
   create) (( $# == 3 )) || usage "$command"; slot_ports "$3" ;;
   check) (( $# == 2 )) || usage "$command" ;;
   prepare) (( $# == 3 || $# == 4 )) || usage "$command" ;;
+  start|stop|stop-all) ;;
   *) usage "$command" ;;
 esac
+if [[ $command == stop-all ]]; then
+  (( $# == 1 )) || usage "$command"
+  stop_all
+  exit 0
+fi
 name=$2
 [[ $name == slot1 || $name == slot2 ]] || refuse "$name" 'expected slot1 or slot2'
 clients_home=${ARCADE_CLIENTS_HOME:-$HOME/.local/share/BeamNG-arcade}
 root=$clients_home/$name
+if [[ $command == stop ]]; then
+  (( $# == 4 )) && [[ $3 == --unit-prefix ]] || usage "$command"
+  prefix=$4
+  [[ $prefix =~ ^arcade-[A-Za-z0-9_-]+$ ]] || refuse "$prefix" 'invalid unit prefix'
+  stop_client
+  exit 0
+fi
 check_tree "$root" "$command"
-if [[ $command == create ]]; then
+if [[ $command == start ]]; then
+  slot= launch= prefix= bind_to=
+  shift 2
+  while (( $# > 0 )); do
+    (( $# >= 2 )) || usage "$command"
+    case $1 in
+      --slot) slot=$2 ;;
+      --launch) launch=$2 ;;
+      --unit-prefix) prefix=$2 ;;
+      --bind-to) bind_to=$2 ;;
+      *) usage "$command" ;;
+    esac
+    shift 2
+  done
+  [[ -n $slot && -n $launch && -n $prefix ]] || usage "$command"
+  slot_ports "$slot"
+  [[ $name == "slot$slot" ]] || refuse "$name" 'name and slot disagree'
+  [[ $launch =~ ^[A-Za-z0-9_.-]+$ && $launch != . && $launch != .. ]] || refuse "$launch" 'invalid launch id'
+  [[ $prefix =~ ^arcade-[A-Za-z0-9_-]+$ ]] || refuse "$prefix" 'invalid unit prefix'
+  [[ -z $bind_to || $bind_to =~ ^[A-Za-z0-9_.@:-]+$ ]] || refuse "$bind_to" 'invalid unit to bind to'
+  start_client
+elif [[ $command == create ]]; then
   [[ $name == "slot$3" ]] || refuse "$name" 'name and slot disagree'
   create_client "$3"
 else

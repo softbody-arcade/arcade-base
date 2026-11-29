@@ -6,7 +6,7 @@ refuse() {
   exit 1
 }
 
-protected_root() {
+account_home() {
   local account home
   if [[ ${ARCADE_TEST_MODE:-} == 1 && -n ${ARCADE_PASSWD_HOME:-} ]]; then
     home=$ARCADE_PASSWD_HOME
@@ -15,7 +15,13 @@ protected_root() {
     IFS=: read -r _ _ _ _ _ home _ <<< "$account"
   fi
   [[ $home == /* ]] || refuse "${home:-passwd}" 'invalid account home'
-  printf '%s/.local/share/BeamNG/BeamNG.drive\n' "${home%/}"
+  printf '%s\n' "${home%/}"
+}
+
+protected_root() {
+  local home
+  home=$(account_home) || exit 1
+  printf '%s/.local/share/BeamNG/BeamNG.drive\n' "$home"
 }
 
 declare -a protected_dirs=()
