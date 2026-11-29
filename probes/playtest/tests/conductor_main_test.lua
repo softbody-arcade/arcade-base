@@ -100,7 +100,14 @@ local function newWorld(o)
   local sys = {systemdQuote = realSys.systemdQuote}
   function sys.now() return w.epoch + w.time end
   function sys.mono() return w.time end
-  function sys.sleep(s) w.time = w.time + s end
+  function sys.sleep(s)
+    w.time = w.time + s
+    if w.realCtl and w.ctl then
+      for _, item in ipairs(w.timed) do
+        if not item.done and w.time >= item.at then item.done = true; item.fn(w, w.ctl) end
+      end
+    end
+  end
   function sys.run(argv, limit)
     local call = {}
     for i, v in ipairs(argv) do call[i] = v end
@@ -229,6 +236,10 @@ local function newWorld(o)
     sh('mkdir', '-p', c.dir, c.protocol)
     for _, name in ipairs({'join.json', 'mailbox.json', 'status.json', 'meta.json', 'requests.jsonl', 'outcome.json',
       'demo.lines.jsonl'}) do write(c.protocol .. '/' .. name, '') end
+    for _, name in ipairs({'mailbox.json', 'join.json'}) do w.ctlOpts.state:record('created', c.protocol .. '/' .. name) end
+    for _, name in ipairs({'join.json', 'mailbox.json'}) do
+      write(c.protocol .. '/' .. name, json.encode({run = w.run, launch = c.launch}))
+    end
     c.prepared = true
     w.pids = w.pids + 1
     c.gamePid = 7000 + w.pids
@@ -254,6 +265,7 @@ local function newWorld(o)
     function ctl:tick(now)
       w.ticks = (w.ticks or 0) + 1
       if w.tickFailsOnceOver and self.over then error('late boom') end
+      if w.failOnOver and self.over and not self.failed then self.failed = 'you: second port ownership failed' end
       if w.tickError and (w.ticks == w.tickError or w.tickErrorAlways and w.ticks > w.tickError) then error('boom') end
       for _, item in ipairs(w.timed) do
         if not item.done and w.time >= item.at then item.done = true; item.fn(w, self) end
@@ -261,7 +273,12 @@ local function newWorld(o)
       if w.script then w.script(w, self, now) end
       if not self.over then
         for role, c in pairs(self.clients) do
-          if c.prepared and c.gamePid and not c.ended and not (opts.sys.run({'kill', '-0', '--', tostring(c.gamePid)})) then
+          local done = read(c.protocol .. '/outcome.json')
+          done = done and json.decode(done)
+          done = type(done) == 'table' and done.run == w.run and done.launch == c.launch
+            and done.invocation == opts.invocation and done.outcome == 'completed'
+          if c.prepared and c.gamePid and not c.ended and not done
+            and not (opts.sys.run({'kill', '-0', '--', tostring(c.gamePid)})) then
             c.ended = true
             table.insert(self.history, {role = role, launch = c.launch, dir = c.dir, outcome = 'ended'})
             self.failed, self.over = self.failed or role .. ': game process ended', true
@@ -879,10 +896,11 @@ local function recoveryTests()
     local rootA, rootB = w.dir .. '/own', w.dir .. '/clients/slot1/current'
     local pA, pB = rootA .. '/settings/arcade-playtest', rootB .. '/settings/arcade-playtest'
     sh('mkdir', '-p', pA, pB, w.dir .. '/old-launch-dir')
-    write(pA .. '/join.json', '{}')
-    write(pA .. '/mailbox.json', '{}')
-    write(pB .. '/join.json', '{}')
-    write(pB .. '/mailbox.json', '{}')
+    local ours = function(launch) return json.encode({run = run, launch = launch}) end
+    write(pA .. '/join.json', ours(run .. '-driver-1'))
+    write(pA .. '/mailbox.json', ours(run .. '-driver-1'))
+    write(pB .. '/join.json', ours(run .. '-guest-1'))
+    write(pB .. '/mailbox.json', ours(run .. '-guest-1'))
     write(w.dir .. '/keepme.txt', 'must survive')
     local line = function(role, launch, name, kind, at)
       return json.encode({run = run, launch = launch, invocation = run, at = w.epoch + at, kind = kind, name = name}) .. '\n'
@@ -1172,8 +1190,9 @@ local function ownFileTests()
   local function journal(world, kind, run)
     local dir = world.ownRoot .. '/settings/arcade-playtest'
     sh('mkdir', '-p', dir)
-    write(dir .. '/join.json', 'precious join')
-    write(dir .. '/mailbox.json', 'precious box')
+    local mine = kind == 'created' and json.encode({run = run, launch = run .. '-you-1'})
+    write(dir .. '/join.json', mine or 'precious join')
+    write(dir .. '/mailbox.json', mine or 'precious box')
     local st = state.new(world.stateDir, run)
     st:record('run', {mode = 'suite', suite = 'demo', report = world.dir .. '/rr-' .. run})
     st:record('client', {role = 'you', name = 'own', launch = run .. '-you-1', dir = world.dir .. '/d', root = world.ownRoot})
@@ -1432,6 +1451,150 @@ local function createTests()
   eq(#w.installs, 2)
 end
 
+local function round2Tests()
+  local realClientctl = require('clientctl')
+  local function finishYou(w)
+    w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  end
+
+  local w = newWorld()
+  w:at(2, function(self)
+    self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}})
+    sh('rm', '-f', self:protocol('you') .. '/join.json')
+  end)
+  eq(w:go(), 0, 'a join request the kit already consumed is simply gone')
+  assert(not exists(w:protocol('you') .. '/mailbox.json'))
+  eq(#state.unfinished(w.stateDir), 0)
+
+  w = newWorld({mode = 'game'})
+  w:at(2, function(self)
+    self.joined.you = true
+    self:status('you', {phase = 'joined', session = true})
+    sh('rm', '-f', self:protocol('you') .. '/join.json')
+  end)
+  w.curl = function(self)
+    return true, json.encode({jsonrpc = '2.0', id = 1, result = {content = {{type = 'text', text = self:launch('you')}}, isError = false}}), 0
+  end
+  eq(w:go(), 0, 'a game run passes although the kit consumed its request')
+  eq(assert(json.decode(read(w:protocol('you') .. '/mailbox.json'))).handoff, true)
+
+  for _, foreign in ipairs({{run = 'later-run', launch = 'later-run-you-1'}, {run = '__RUN__', launch = 'unissued-launch'}, {run = 'later-run'}}) do
+    w = newWorld()
+    foreign = {run = foreign.run == '__RUN__' and w.run or foreign.run, launch = foreign.launch}
+    w:at(2, function(self)
+      self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}})
+      write(self:protocol('you') .. '/join.json', json.encode(foreign))
+    end)
+    eq(w:go(), 0)
+    eq(read(w.ownRoot .. '/settings/arcade-playtest/join.json'), json.encode(foreign), 'a later request survives cleanup')
+    assert(not exists(w:protocol('you') .. '/mailbox.json'))
+  end
+
+  w = newWorld()
+  local dir = w.ownRoot .. '/settings/arcade-playtest'
+  sh('mkdir', '-p', dir)
+  write(dir .. '/join.json', json.encode({run = 'newer', launch = 'newer-you-1'}))
+  write(dir .. '/mailbox.json', json.encode({run = 'older', launch = 'someone-elses'}))
+  local st = state.new(w.stateDir, 'older')
+  st:record('run', {mode = 'suite', suite = 'demo', report = w.dir .. '/rr-older'})
+  st:record('client', {role = 'you', name = 'own', launch = 'older-you-1', dir = w.dir .. '/d', root = w.ownRoot})
+  st:record('created', dir .. '/join.json')
+  st:record('created', dir .. '/mailbox.json')
+  eq(w:go({'--recover', 'older'}), 0)
+  eq(read(dir .. '/join.json'), json.encode({run = 'newer', launch = 'newer-you-1'}), 'recovery leaves a later run alone')
+  assert(exists(dir .. '/mailbox.json'), 'recovery leaves a request of an unissued launch alone')
+
+  w = newWorld()
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  w.failOnOver = true
+  eq(w:go(), 1, 'clientctl:tick returning false during cleanup fails the verdict')
+  contains(w:reportText(), 'second port ownership failed')
+
+  w = newWorld()
+  w:at(2, function(self, ctl) ctl.failed, ctl.over = 'you: kit phase failed', true end)
+  w.failOnOver = true
+  eq(w:go(), 1)
+  local count = select(2, w:reportText():gsub('conductor error', ''))
+  eq(count, 0, 'an already known failure is not reported twice')
+
+  w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  w.onStart = function(self, ctl, c) if c.role == 'a' then self.time = self.time + 950 end end
+  eq(w:go(), 1)
+  eq(w:count('start:a'), 1)
+  eq(w:count('start:b'), 0, 'no further role starts after the startup budget')
+  contains(w:output(), 'startup deadline')
+
+  w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  w.installCost = 950
+  eq(w:go(), 1)
+  eq(#w.installs, 1, 'no further install after the startup budget')
+  eq(w:count('start:a'), 0)
+
+  if realSys.run({'id', '-u'}) and select(2, realSys.run({'id', '-u'})) ~= '0\n' then
+    w = newWorld()
+    local locked = w.dir .. '/locked'
+    sh('mkdir', '-p', locked .. '/proto')
+    write(locked .. '/proto/join.json', json.encode({run = 'lk', launch = 'lk-you-1'}))
+    local lk = state.new(w.stateDir, 'lk')
+    lk:record('run', {mode = 'suite', suite = 'demo', report = w.dir .. '/rr-lk'})
+    lk:record('client', {role = 'you', name = 'own', launch = 'lk-you-1', dir = w.dir .. '/d', root = w.ownRoot})
+    lk:record('created', locked .. '/proto/join.json')
+    sh('chmod', '000', locked)
+    local code = w:go({'--recover', 'lk'})
+    sh('chmod', '755', locked)
+    eq(code, 1, 'an unreadable parent is a failed removal')
+    assert(not assert(state.open(w.stateDir, 'lk')):isFinished())
+    eq(w:go({'--recover', 'lk'}), 0, 'it recovers once the parent is readable')
+    assert(not exists(locked .. '/proto/join.json'))
+  end
+
+  w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  w.realCtl = true
+  w.clientctl = {new = function(opts)
+    w.ctlOpts = opts
+    local ctl = realClientctl.new(opts)
+    w.ctl = ctl
+    return ctl
+  end}
+  w.ownership.listener = function() return nil end
+  w.ownership.connection = function() return nil end
+  local jobs = {}
+  function w.sys.spawn(argv, path)
+    w.pids = w.pids + 1
+    local command = argv[2]
+    jobs[w.pids] = {command = command, path = path, at = w.time + (command:match('start$') and 30 or 3)}
+    return w.pids
+  end
+  function w.sys.wait(pid, block)
+    local job = assert(jobs[pid])
+    if w.time < job.at then return false end
+    jobs[pid] = nil
+    local out = ''
+    local own = job.command:match('^own%-') ~= nil
+    if job.command == 'prepare' then
+      files.prepareOwn(w.clientsHome .. '/slot1/current', w.run, 'demo')
+    elseif job.command:match('start$') then
+      local game = own and 10 or 20
+      w.alive[game] = true
+      out = 'game_pid=' .. game .. '\nlauncher_pid=' .. (game + 1) .. '\nlauncher_log_offset=0\n'
+    else
+      w.alive[own and 10 or 20] = nil
+    end
+    write(job.path, out)
+    return true, 0
+  end
+  w:at(45, function(self)
+    self:finish('a', {{at = 45, kind = 'pass', name = 'x'}}, {a = {'x'}, b = {'y'}})
+    self.alive[10] = false
+  end)
+  w:at(70, function(self) self:finish('b', {{at = 70, kind = 'pass', name = 'y'}}, {a = {'x'}, b = {'y'}}) end)
+  eq(w:go(), 0, 'role A completes and exits, role B keeps running and completes (real clientctl)')
+  absent(w:reportText(), 'ended')
+  contains(w:reportText(), 'PASS y')
+  assert(w.time >= 70)
+  eq(#w.ctl.history, 0)
+end
+
 lockTests()
 local ok, err = xpcall(function()
   validationTests()
@@ -1454,6 +1617,7 @@ local ok, err = xpcall(function()
   recoveryFailureTests()
   markerTests()
   createTests()
+  round2Tests()
 end, debug.traceback)
 sh('rm', '-rf', '--', tmp)
 assert(ok, err)

@@ -134,6 +134,9 @@ local function fixture(declaration)
   local wrappedFiles = {readJsonl=files.readJsonl, prepareOwn=function() prepare('first') end}
   function wrappedFiles.writeAtomic(path, text)
     for role in pairs(f.roots) do
+      if path == protocol(role, 'mailbox.json') or path == protocol(role, 'join.json') then
+        assert(journalled('created', path), 'creation is journalled before the file is published')
+      end
       if path == protocol(role, 'mailbox.json') then
         assert(f.prepared[role], 'mailbox before preparation')
         local box = assert(json.decode(text))
@@ -518,6 +521,62 @@ local function leaveAndAttemptTests()
   eq(f:box('first').requests[id].state,'done')
 end
 
+local function completedRoleTests()
+  local function outcome(f, role, value, invocation)
+    write(f.protocol(role,'outcome.json'),json.encode({run='run1',launch=f:join(role).launch,
+      invocation=invocation or 'i1',outcome=value}))
+  end
+  local function twoRoles()
+    local f = fixture('{"first":"own","second":"extra"}')
+    f:boot('first')
+    f:boot('second')
+    f:joined('first','Ann')
+    f:joined('second','Guest')
+    f.listeners = f.listeners .. listener(4447,21)
+    f.connections = f.connections .. pair(20,21,4447,52120)
+    return f
+  end
+  local f = twoRoles()
+  outcome(f,'first','completed')
+  f.alive[10] = false
+  f:tick(130)
+  assert(not f.ctl.failed,f.ctl.failed)
+  eq(#f.ctl.history,0)
+  eq(f.ctl.over,false)
+  eq(f:box('second').over,false)
+  eq(f.ctl.clients.first.ended,false)
+  eq(f.ctl:joined('second'),true)
+  f:tick(1)
+  assert(not f.ctl.failed)
+
+  f = twoRoles()
+  outcome(f,'first','completed','another-invocation')
+  f.alive[10] = false
+  f:tick()
+  assert(f.ctl.failed and f.ctl.failed:find('game process ended',1,true))
+  eq(f.ctl.history[1].outcome,'ended')
+
+  f = twoRoles()
+  outcome(f,'first','stopped')
+  f.alive[10] = false
+  f:tick()
+  assert(f.ctl.failed and f.ctl.history[1].outcome == 'ended', 'only completed is a normal exit')
+
+  f = twoRoles()
+  write(f.protocol('first','outcome.json'),json.encode({run='run1',launch='another-launch',invocation='i1',outcome='completed'}))
+  f.alive[10] = false
+  f:tick()
+  assert(f.ctl.failed, 'an outcome of another launch does not count')
+
+  f = twoRoles()
+  outcome(f,'first','completed')
+  f:tick(130)
+  f.connections = f.connections .. pair(10,99,4445,52601)
+  f.listeners = f.listeners .. listener(4445,99)
+  f:tick()
+  assert(not f.ctl.failed, 'no second-port checks for a completed role')
+end
+
 roleTests()
 tmp = fsCommand({'mktemp','-d'}):match('^([^\n]+)')
 local ok, err = xpcall(function()
@@ -528,6 +587,7 @@ local ok, err = xpcall(function()
   ownRestartTest()
   failOutstandingRequests()
   testAccountLauncherLog()
+  completedRoleTests()
 end,debug.traceback)
 fsCommand({'rm','-rf','--',tmp})
 assert(ok,err)

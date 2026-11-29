@@ -9,7 +9,7 @@ local req, box, null
 local initialized, dirty, ended = false, false, false
 local phaseAt, nextRetry, lastFps, frameCount, frameTime
 local triedLogin, joinRequested = false, false
-local handoff, handoffPoll = false, nil
+local handoff, handoffPoll, handoffRevoked = false, nil, false
 
 local function now()
   if type(socket) == 'table' and type(socket.gettime) == 'function' then return socket.gettime() end
@@ -42,7 +42,7 @@ end
 
 function M.pumpAllowed()
   return box ~= nil and not ended and (status.phase == 'joining' or status.phase == 'joined')
-    and (handoff or box:leaseOk()) and not box:over()
+    and not handoffRevoked and (handoff or box:leaseOk()) and not box:over()
 end
 
 function M.identity()
@@ -165,13 +165,13 @@ end
 
 local function endHandoff(reason)
   if not handoff then return end
-  handoff = false
+  handoff, handoffRevoked = false, true
   pump('disarm')
   log('I', 'arcade-kit', 'handoff ended: ' .. reason)
 end
 
 local function updateHandoff(t)
-  if ended or status.phase ~= 'joined' then return end
+  if ended or handoffRevoked or status.phase ~= 'joined' then return end
   if handoffPoll and t - handoffPoll < 0.5 then return end
   handoffPoll = t
   local offered = handoffOffered()

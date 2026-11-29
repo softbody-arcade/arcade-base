@@ -40,6 +40,18 @@ local function statusOf(c, run)
   end
 end
 
+local function completed(self, c)
+  if c.completed then return true end
+  if self.invocation == nil or self.invocation == json.null then return false end
+  local text = read(c.protocol .. '/outcome.json')
+  local outcome = text and json.decode(text)
+  if type(outcome) == 'table' and outcome.run == self.run and outcome.launch == c.launch
+    and outcome.invocation == self.invocation and outcome.outcome == 'completed' then
+    c.completed = true
+  end
+  return c.completed == true
+end
+
 local function resetEvidence(self, c)
   c.logOffset, c.skipPartial = logEnd(self.serverLog)
   c.synced = {}
@@ -113,6 +125,14 @@ end
 
 local function prepared(self, c)
   local now = self.sys.now()
+  self.created = self.created or {}
+  for _, name in ipairs({'mailbox.json','join.json'}) do
+    local path = c.protocol .. '/' .. name
+    if not self.created[path] then
+      self.state:record('created',path)
+      self.created[path] = true
+    end
+  end
   c.prepared = true
   publish(self, c, now)
   local own = c.spec.kind == 'own'
@@ -153,7 +173,7 @@ local function beginLaunch(self, c, resumeAt, joinNow)
   assert(ok,out)
   c.attempt, c.cursor, c.prepared = 1, 0, false
   c.joinNow, c.startNow, c.leaveNow = joinNow, false, false
-  c.left, c.stopped, c.ended, c.verified = false, false, false, false
+  c.left, c.stopped, c.ended, c.verified, c.completed = false, false, false, false, false
   c.go, c.granted, c.status, c.joinedAt = nil, nil, nil, nil
   c.gamePid, c.launcherPid, c.launcherOffset = nil, nil, nil
   self.state:record('client',{role=c.role,name=c.spec.name,launch=c.launch,dir=c.dir,root=c.root})
@@ -373,7 +393,9 @@ local function advance(self, c, now)
     c.go = nil
     return
   end
-  if not alive then
+  if completed(self,c) then
+    c.go = nil
+  elseif not alive then
     c.ended = true
     record(self,c,'ended')
     fail(self,c,'game process ended')

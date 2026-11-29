@@ -47,7 +47,7 @@ if arg[1] == '--recover' or mode == 'hold' then
   journal:record('unit', 'arcade-playtest-' .. run .. '-slot1-game.service')
   journal:record('client', {role = 'guest', name = 'slot1', launch = run .. '-guest-1', dir = root .. '/launch', root = root})
   for _, name in ipairs({'join.json', 'mailbox.json'}) do
-    files.writeAtomic(protocol .. '/' .. name, '{}')
+    files.writeAtomic(protocol .. '/' .. name, require('json').encode({run = run, launch = run .. '-guest-1'}))
     journal:record('file', protocol .. '/' .. name)
     journal:record('created', protocol .. '/' .. name)
   end
