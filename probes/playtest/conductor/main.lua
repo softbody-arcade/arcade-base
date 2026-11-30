@@ -24,6 +24,7 @@ local EWOULDBLOCK = 11
 local MCP_URL = 'http://127.0.0.1:29292/mcp'
 local IDENTITY_CODE = 'return arcadePlaytestKit.identity().launch'
 local STARTUP_SECONDS, STAGE_SECONDS, TAIL_SECONDS = 900, 900, 600
+local SERVER_WAIT_SECONDS = 60
 local VERIFY_SECONDS = 125
 local TICK_SECONDS = 0.5
 local jobLimits = {prepare = 120, start = 180, ['own-start'] = 180, stop = 120, ['own-stop'] = 120}
@@ -913,9 +914,21 @@ local function runLocked(a, deps, out)
   ctx.rep:setRoles(ctx.roles)
   for _, role in ipairs(ctx.roles) do if role.kind == 'own' then ctx.ownRole = role end end
 
-  if not deps.ownership:serverOk(a.serverUnit, tonumber(a.serverPort)) then
+  local serverDeadline = sys.mono() + SERVER_WAIT_SECONDS
+  local deadline = math.min(serverDeadline, ctx.deadline)
+  local serverPort = tonumber(a.serverPort)
+  local serverReady
+  while sys.mono() < deadline do
+    serverReady = deps.ownership:serverOk(a.serverUnit, serverPort)
+    local remaining = deadline - sys.mono()
+    if serverReady or remaining <= 0 then break end
+    sys.sleep(math.min(TICK_SECONDS, remaining))
+  end
+  if not serverReady or sys.mono() >= deadline then
+    local waited = ctx.deadline < serverDeadline and ' (startup deadline reached)'
+      or ' after waiting ' .. SERVER_WAIT_SECONDS .. ' s'
     return finishEarly(ctx, 'the test server unit ' .. a.serverUnit .. ' is not active, or the listener on port '
-      .. a.serverPort .. ' is not that unit\'s')
+      .. a.serverPort .. ' is not that unit\'s' .. waited)
   end
   local ok, text = sys.run({ctx.clientsBin, 'own-check'}, limited(ctx, 120))
   if not ok then return finishEarly(ctx, 'own client check failed: ' .. tail(tostring(text), 1000)) end
