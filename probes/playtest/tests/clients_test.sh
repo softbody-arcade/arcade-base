@@ -1094,6 +1094,12 @@ status=0
 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
 exit_is "$status" 0 'own-stop with a rewritten game whose executable is unreadable'
 no_signals || fail "own-stop signalled a process without a recognized main game: $(cat "$world/signals")"
+printf '%s\n' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 > "$world/exe-6100"
+printf '%s\n' /games2/BeamNG.drive/BinLinux/BeamNG.drive.x64 > "$world/exe-6200"
+status=0
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with a rewritten game, its helpers and a rewritten extra client'
+[[ $(cat "$world/signals") == 'TERM 6100' ]] || fail "own-stop must stop only the main own game: $(cat "$world/signals")"
 
 reset_world
 bare_game
