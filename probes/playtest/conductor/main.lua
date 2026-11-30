@@ -924,7 +924,7 @@ local function runLocked(a, deps, out)
     if serverReady or remaining <= 0 then break end
     sys.sleep(math.min(TICK_SECONDS, remaining))
   end
-  if not serverReady or sys.mono() >= deadline then
+  if not serverReady then
     local waited = ctx.deadline < serverDeadline and ' (startup deadline reached)'
       or ' after waiting ' .. SERVER_WAIT_SECONDS .. ' s'
     return finishEarly(ctx, 'the test server unit ' .. a.serverUnit .. ' is not active, or the listener on port '
