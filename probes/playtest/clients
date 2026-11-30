@@ -359,7 +359,7 @@ if [[ ${ARCADE_TEST_MODE:-} != 1 ]] || ! declare -F proc_exe >/dev/null; then
 fi
 
 main_game() {
-  local first=${read_args_words[0]-} prefix rest word exe
+  local first=${read_args_words[0]-} word exe
   local -a words=("${read_args_words[@]}")
   local flattened=false count=${#words[@]}
   while (( count > 1 )) && [[ -z ${words[count - 1]} ]]; do
@@ -373,20 +373,7 @@ main_game() {
     case ${word,,} in --type=*|-nosteam) return 1 ;; esac
   done
 
-  if $flattened; then
-    if exe=$(proc_exe "$1"); then
-      [[ ${exe##*/} == BeamNG.drive.x64 ]]
-      return
-    fi
-    if [[ $first == *BeamNG.drive.x64* ]]; then
-      prefix=${first%%BeamNG.drive.x64*}
-      rest=${first#"$prefix"BeamNG.drive.x64}
-      if [[ ( -z $prefix || $prefix == */ ) && $prefix != *' -'* && ( -z $rest || $rest == ' '* ) ]]; then
-        return 0
-      fi
-    fi
-    return 1
-  elif [[ ${first##*/} == BeamNG.drive.x64 ]]; then
+  if ! $flattened && [[ ${first##*/} == BeamNG.drive.x64 ]]; then
     return 0
   fi
   exe=$(proc_exe "$1") || return 1

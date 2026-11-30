@@ -616,7 +616,10 @@ case ${STEAM_ARG:-} in
   nl) printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" $'-x\ny' > "$WORLD/args-6300" ;;
   sep) printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" $'-x\037y' > "$WORLD/args-6300" ;;
 esac
-[[ -z ${STEAM_REWRITE:-} ]] || printf '%s\0' "$game_exe -forcecloud -arcadelaunch on ${4,,}" > "$WORLD/args-6300"
+if [[ -n ${STEAM_REWRITE:-} ]]; then
+  printf '%s\n' "$game_exe" > "$WORLD/exe-6300"
+  printf '%s\0' "$game_exe -forcecloud -arcadelaunch on ${4,,}" > "$WORLD/args-6300"
+fi
 [[ $scenario != embedded-launch ]] || printf '%s\0' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -userpath "/x -arcadeLaunch $4" > "$WORLD/args-6300"
 [[ $scenario != embedded-launch ]] || printf '%s\0' bash /fixture/bin/beammp-steam /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -userpath "/x -arcadeLaunch $4" > "$WORLD/args-6290"
 [[ $scenario != spaced-wrapper ]] || printf '%s\0' bash '/fixture/a b/beammp-steam' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -arcadeLaunch "$4" > "$WORLD/args-6290"
@@ -1087,12 +1090,10 @@ printf '%s\0' '/games/BeamNG.drive/BinLinux/BeamNG.drive.x64 --TYPE=gpu-process'
 printf '%s\n' /games/BeamNG.drive/BinLinux/BeamNG.drive.x64 > "$world/exe-6105"
 printf '%s\0' '/games/BeamNG.drive/BinLinux/BeamNG.drive.x64 -forcecloud -arcadelaunch on old' > "$world/args-6100"
 printf '%s\0' '/games2/BeamNG.drive/BinLinux/BeamNG.drive.x64 -NoSteam -mcpport 4447 -arcadelaunch on x' > "$world/args-6200"
-listen 127.0.0.1 4444 BeamMP-Launcher 6101
-echo 6101 > "$world/pair/6100"
 status=0
 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
-exit_is "$status" 0 'own-stop with a rewritten game, its helpers and a rewritten extra client'
-[[ $(cat "$world/signals") == 'TERM 6100' ]] || fail "own-stop must stop only the main own game: $(cat "$world/signals")"
+exit_is "$status" 0 'own-stop with a rewritten game whose executable is unreadable'
+no_signals || fail "own-stop signalled a process without a recognized main game: $(cat "$world/signals")"
 
 reset_world
 bare_game
@@ -1112,6 +1113,12 @@ printf '%s\0' 'indexing /games/BeamNG.drive.x64' > "$world/args-6400"
 printf '%s\n' /usr/bin/indexer > "$world/exe-6400"
 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error"
 [[ ! -s $world/signals ]] || fail "own-stop signalled the indexer: $(cat "$world/signals")"
+
+reset_world
+process 6400 1 indexer
+printf '%s\0' 'indexing /games/BeamNG.drive.x64' > "$world/args-6400"
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error"
+no_signals || fail "own-stop signalled the indexer with an unreadable executable: $(cat "$world/signals")"
 
 reset_world
 process 6400 1 indexer
