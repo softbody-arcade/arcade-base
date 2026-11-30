@@ -309,7 +309,7 @@ local function newWorld(o)
     w:event('server-ok')
     eq(unit, 'test-server')
     eq(port, 30814)
-    return w.serverOk
+    return w.serverOk and w:count('server-ok') > (w.serverUnreadyChecks or 0)
   end}
 
   function w:argv(extra)
@@ -463,17 +463,36 @@ local function stageTests()
 end
 
 local function gateTests()
+  local delayed = newWorld()
+  delayed.serverUnreadyChecks = 3
+  delayed.ownCheckFails = true
+  eq(delayed:go(), 1)
+  eq(delayed:count('own-check'), 1, 'proceed once the server is ready')
+  eq(delayed:count('server-ok'), 4)
+  eq(delayed.time, 1.5, 'poll at half-second intervals without a final sleep')
+
   for _, mode in ipairs({'suite', 'game'}) do
     local w = newWorld({mode = mode})
     w.serverOk = false
     eq(w:go(), 1)
-    eq(w:count('server-ok'), 1)
+    assert(w:count('server-ok') >= 2, 'retry an unavailable server')
+    eq(w.time, 60, 'stop polling after the server wait budget')
+    contains(w:output(), "the test server unit test-server is not active, or the listener on port 30814 is not that unit's after waiting 60 s")
     eq(w:count('own-check'), 0, mode .. ' own-check')
     eq(#w.installs, 0)
     assert(w.ctl == nil, 'no client action for an unavailable server')
     assert(w:unlocked())
     eq(#state.unfinished(w.stateDir), 0)
   end
+  local deadline = newWorld()
+  deadline.stageCost = 899.25
+  deadline.serverOk = false
+  eq(deadline:go(), 1)
+  eq(deadline:count('server-ok'), 2)
+  eq(deadline.time, 900, 'cap the last sleep at the startup deadline')
+  eq(deadline:count('own-check'), 0)
+  contains(deadline:output(), 'startup deadline')
+
   local w = newWorld()
   w.ownCheckFails = true
   eq(w:go(), 1)
