@@ -1095,6 +1095,37 @@ exit_is "$status" 0 'own-stop with a rewritten game, its helpers and a rewritten
 [[ $(cat "$world/signals") == 'TERM 6100' ]] || fail "own-stop must stop only the main own game: $(cat "$world/signals")"
 
 reset_world
+bare_game
+process 6105 6100 BeamNG.drive.x6
+process 6200 1 BeamNG.drive.x6
+game_exe=/games/BeamNG.drive/BinLinux/BeamNG.drive.x64
+printf '%s\0' "$game_exe -forcecloud -arcadelaunch on old" '' '' > "$world/args-6100"
+printf '%s\0' "$game_exe --type=zygote" '' '' > "$world/args-6105"
+printf '%s\0' "$game_exe -NoSteam -mcpport 4447" '' '' > "$world/args-6200"
+for pid in 6100 6105 6200; do printf '%s\n' "$game_exe" > "$world/exe-$pid"; done
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error"
+[[ $(cat "$world/signals") == 'TERM 6100' ]] || fail "own-stop with NUL-padded titles must stop only the main game: $(cat "$world/signals")"
+
+reset_world
+process 6400 1 indexer
+printf '%s\0' 'indexing /games/BeamNG.drive.x64' > "$world/args-6400"
+printf '%s\n' /usr/bin/indexer > "$world/exe-6400"
+env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error"
+[[ ! -s $world/signals ]] || fail "own-stop signalled the indexer: $(cat "$world/signals")"
+
+reset_world
+process 6400 1 indexer
+printf '%s\n' /usr/bin/indexer > "$world/exe-6400"
+own_start STEAM_SCENARIO=ok ARGS_UNREADABLE_PID=6400
+exit_is "$start_status" 0 'own-start with unreadable arguments for an unrelated executable'
+has 'game_pid=6300' "$tmp/output"
+no_signals
+status=0
+ARGS_UNREADABLE_PID=6400 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 0 'own-stop with unreadable arguments for an unrelated executable'
+[[ $(cat "$world/signals") == 'TERM 6300' ]] || fail "own-stop must stop only the launched game: $(cat "$world/signals")"
+
+reset_world
 own_start STEAM_SCENARIO=bad-tuple START_FLIP_PID=6300 START_FLIP_CALL=2
 exit_is "$start_status" 1 'the selected game PID reused before cleanup'
 no_signals
@@ -1102,6 +1133,7 @@ has 'process identity changed, not sending TERM' "$tmp/error"
 
 reset_world
 bare_game
+printf '%s\n' "$game_exe" > "$world/exe-6100"
 status=0
 ARGS_UNREADABLE_PID=6100 env "${own_fast[@]}" "$clients" own-stop >"$tmp/output" 2>"$tmp/error" || status=$?
 exit_is "$status" 1 'own-stop with unreadable arguments'

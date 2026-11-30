@@ -361,8 +361,11 @@ fi
 main_game() {
   local first=${read_args_words[0]-} prefix rest word exe
   local -a words=("${read_args_words[@]}")
-  local flattened=false
-  if (( ${#words[@]} == 1 )) && [[ $first == *' '* ]]; then
+  local flattened=false count=${#words[@]}
+  while (( count > 1 )) && [[ -z ${words[count - 1]} ]]; do
+    (( count -= 1 ))
+  done
+  if (( count == 1 )) && [[ $first == *' '* ]]; then
     flattened=true
     IFS=' ' read -ra words <<< "$first"
   fi
@@ -371,6 +374,10 @@ main_game() {
   done
 
   if $flattened; then
+    if exe=$(proc_exe "$1"); then
+      [[ ${exe##*/} == BeamNG.drive.x64 ]]
+      return
+    fi
     if [[ $first == *BeamNG.drive.x64* ]]; then
       prefix=${first%%BeamNG.drive.x64*}
       rest=${first#"$prefix"BeamNG.drive.x64}
@@ -378,6 +385,7 @@ main_game() {
         return 0
       fi
     fi
+    return 1
   elif [[ ${first##*/} == BeamNG.drive.x64 ]]; then
     return 0
   fi
@@ -428,7 +436,7 @@ wrapper_of() {
 }
 
 own_games() {
-  local table pid parent comm start status child
+  local table pid parent comm start status child exe
   local -A parents=()
   table=$(process_table) || return 1
   while read -r child parent comm; do [[ -z $child ]] || parents[$child]=$parent; done <<< "$table"
@@ -441,7 +449,11 @@ own_games() {
     status=0
     read_args "$pid" || status=$?
     if (( status == 1 )); then continue; fi
-    if (( status != 0 )); then printf 'pid %s: cannot read the process arguments\n' "$pid" >&2; return 1; fi
+    if (( status != 0 )); then
+      if exe=$(proc_exe "$pid") && [[ ${exe##*/} != BeamNG.drive.x64 ]]; then continue; fi
+      printf 'pid %s: cannot read the process arguments\n' "$pid" >&2
+      return 1
+    fi
     [[ ${#read_args_words[@]} -gt 0 ]] || continue
     main_game "$pid" || continue
     if ! valid_args "$pid"; then
