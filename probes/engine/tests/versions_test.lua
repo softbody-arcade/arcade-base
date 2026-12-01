@@ -51,6 +51,7 @@ report = run({
 })
 check("a record without activation evidence is not reported as installed", report.game ~= "0.0.2" and report.game:find("unconfirmed", 1, true) ~= nil)
 check("an active base is still reported", report.base == "0.0.1")
+check("unconfirmed readings name their getter", report.game_source == "getModList")
 
 report = run({
   arcadeprobe = { modname = "arcadeprobe", mounted = true, modData = { version_string = "0.0.1" } },
@@ -59,7 +60,8 @@ report = run({
 check("a mounted record counts as installed", report.base == "0.0.1")
 check("an inactive record reports missing", report.game == "missing")
 
-local _, calledWithArg = run({})
+local empty, calledWithArg = run({})
+check("absent mods have no source", empty.base_source == "none" and empty.game_source == "none" and empty.source == "none")
 check("getters that take parameters are not called", not calledWithArg)
 
 local varargCalled = false
@@ -92,6 +94,22 @@ report = run({
   myarcadeprobegame = { modname = "myarcadeprobegame", active = true, modData = { version_string = "0.0.2" } },
 })
 check("an unrelated mod whose name ends like a probe is ignored", report.game == "missing")
+
+report = run({
+  arcadeprobe = { active = true, version_string = "" },
+  arcadeprobegame = { mounted = true, version_string = "0.0.2" },
+}, {
+  getZList = function()
+    return {
+      arcadeprobe = { active = true, version_string = "0.0.1" },
+      arcadeprobegame = { mounted = true, version_string = "0.0.3" },
+    }
+  end,
+})
+check("a later confirmed version replaces an empty version", report.base == "0.0.1")
+check("the report identifies each version's getter", report.base_source == "getZList" and report.game_source == "getModList")
+check("the first confirmed game reading wins", report.game == "0.0.2")
+check("the summary distinguishes mixed getters", report.source == "multiple")
 
 if failures > 0 then
   print(failures .. " version checks failed")
