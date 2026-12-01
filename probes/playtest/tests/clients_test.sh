@@ -853,6 +853,7 @@ mkdir -p "$tmp/scaled-time"
 cat > "$tmp/scaled-time/awk" <<'STUB'
 #!/usr/bin/env bash
 if [[ $1 == -v && $2 =~ ^seconds=([0-9]+)$ && $3 == *'seconds * 1000'* ]]; then
+  printf '%s\n' "${BASH_REMATCH[1]}" >> "$WORLD/scaled-waits"
   printf '%d' "$((BASH_REMATCH[1] * 20))"
 else
   exec "$REAL_AWK" "$@"
@@ -861,6 +862,7 @@ STUB
 chmod +x "$tmp/scaled-time/awk"
 own_start ARCADE_OWN_TIMEOUT= STEAM_SCENARIO=shaders REAL_AWK="$(command -v awk)" PATH="$tmp/scaled-time:$PATH"
 exit_is "$start_status" 0 'own client paired after delayed Steam shader startup'
+grep -Fxq 150 "$world/scaled-waits"
 has 'game_pid=6300' "$tmp/output"
 
 reset_world

@@ -458,7 +458,7 @@ local function guard(ctx, mono)
     local c = ctl.clients[role.role]
     local job = c and c.job
     if job then
-      local first = ctx.jobSeen[job]
+      local first = job.startedMono or ctx.jobSeen[job]
       if not first then
         ctx.jobSeen[job] = mono
       elseif mono - first > (jobLimits[job.command] or 180) and not ctx.jobKilled[job] then
