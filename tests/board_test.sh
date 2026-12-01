@@ -1125,5 +1125,16 @@ git -C "$game" rm -q --cached base
 git -C "$game" -c commit.gpgsign=false -c user.name=Tester -c user.email=tester@users.noreply.github.com commit -qm "no base"
 if (cd "$game/base" && scripts/board show 1) >"$tmp/out" 2>&1; then exit 1; fi
 grep -qx "This base/ isn't part of a game checkout any more; run the board script from arcade-base or from a game whose branch pins base/" "$tmp/out" || { cat "$tmp/out" >&2; exit 1; }
+base_git_dir=$(git -C "$game/base" rev-parse --absolute-git-dir)
+mv "$base_git_dir" "$tmp/separate-base.git"
+printf 'gitdir: %s\n' "$tmp/separate-base.git" > "$game/base/.git"
+git config --file "$tmp/separate-base.git/config" core.worktree "$game/base"
+: > "$LOG"
+if (cd "$game/base" && scripts/board labels) >"$tmp/out" 2>&1; then exit 1; fi
+grep -q "isn't part of a game checkout" "$tmp/out" || { cat "$tmp/out" >&2; exit 1; }
+[[ ! -s $LOG ]] || exit 1
 git clone -q "$tmp/repo" "$tmp/modules/standalone"
 (cd "$tmp/modules/standalone" && scripts/board list) >"$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
+modules=$(git -C "$tmp/repo" rev-parse --path-format=absolute --git-path modules)
+git clone -q "$tmp/repo" "$modules/standalone"
+(cd "$modules/standalone" && scripts/board list) >"$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
