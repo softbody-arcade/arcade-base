@@ -351,7 +351,7 @@ local function checkOwnership(self, c, now, done)
     return
   end
   if not listenError and not peerError and listener == c.launcherPid and peer == c.launcherPid then
-    if (c.badSamples or 0) > 0 then c.clearedAt = mono end
+    if (c.badSamples or 0) > 0 then c.clearedAt = self.sys.mono() end
     c.badSamples = 0
     c.verified = true
   elseif not c.verified and mono - c.joinedAt >= 120 then
