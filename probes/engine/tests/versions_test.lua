@@ -93,6 +93,18 @@ report = run({
 })
 check("an unrelated mod whose name ends like a probe is ignored", report.game == "missing")
 
+report = run({
+  arcadeprobe = { active = true, version_string = "" },
+  arcadeprobegame = { mounted = true, version_string = "0.0.2" },
+}, {
+  getZList = function()
+    return { arcadeprobe = { active = true, version_string = "0.0.1" } }
+  end,
+})
+check("a later confirmed version replaces an empty version", report.base == "0.0.1")
+check("the report identifies each version's getter", report.base_source == "getZList" and report.game_source == "getModList")
+check("the summary distinguishes mixed getters", report.source == "multiple")
+
 if failures > 0 then
   print(failures .. " version checks failed")
   os.exit(1)

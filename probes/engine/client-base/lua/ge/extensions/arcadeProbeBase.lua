@@ -55,7 +55,7 @@ local function findVersions(list)
         local evidence = (mod.active == true and "active") or (mod.mounted == true and "mounted") or ((mod.active == false or mod.mounted == false) and "inactive") or "unknown"
         say("mod " .. name .. " as=" .. which .. " evidence=" .. evidence .. " version=" .. tostring(version) .. " fields=" .. table.concat(sortedKeys(mod), ","))
         if evidence ~= "inactive" then
-          local confirmed = (evidence == "active" or evidence == "mounted") and version ~= nil
+          local confirmed = (evidence == "active" or evidence == "mounted") and version ~= nil and version ~= ""
           if confirmed or found[which] == nil then
             found[which] = { version = tostring(version), confirmed = confirmed }
           end
@@ -74,7 +74,7 @@ local function fileVersion(path)
 end
 
 function M.versions()
-  local report = { base = "missing", game = "missing", source = "none" }
+  local report = { base = "missing", game = "missing", source = "none", base_source = "none", game_source = "none" }
   local confirmed = {}
   local mm = core_modmanager
   if type(mm) ~= "table" then
@@ -93,9 +93,15 @@ function M.versions()
             if entry.confirmed and not confirmed[which] then
               confirmed[which] = true
               report[which] = entry.version
-              if report.source == "none" then report.source = key end
+              report[which .. "_source"] = key
+              if report.source == "none" then
+                report.source = key
+              elseif report.source ~= key then
+                report.source = "multiple"
+              end
             elseif not confirmed[which] and report[which] == "missing" then
               report[which] = "unconfirmed " .. entry.version
+              report[which .. "_source"] = key
             end
           end
         end
