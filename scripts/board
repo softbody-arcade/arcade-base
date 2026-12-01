@@ -168,12 +168,12 @@ next_minor() {
   printf '%s.%s.0\n' "$major" "$result"
 }
 repo_milestones() {
-  gh api --paginate "repos/$repo/milestones?state=all&per_page=100" --jq '.[] | [.number,.title,.state] | @tsv'
+  gh api --paginate "repos/$repo/milestones?state=all&per_page=100" --jq '.[] | [.number,.title,.state,.open_issues] | @tsv'
 }
 ensure_milestone() {
   local version=$1 rows number ms_title state output
   rows=$(repo_milestones)
-  while IFS=$'\t' read -r number ms_title state; do
+  while IFS=$'\t' read -r number ms_title state _; do
     [[ $ms_title == "$version" ]] || continue
     [[ $state == open ]] || refuse "Milestone $version is already released"
     return
@@ -181,7 +181,7 @@ ensure_milestone() {
   if output=$(command gh api -X POST "repos/$repo/milestones" -f "title=$version" 2>&1); then return; fi
   if [[ $output == *already_exists* || $output == *'already exists'* ]]; then
     rows=$(repo_milestones)
-    while IFS=$'\t' read -r number ms_title state; do
+    while IFS=$'\t' read -r number ms_title state _; do
       [[ $ms_title == "$version" ]] || continue
       [[ $state == open ]] || refuse "Milestone $version is already released"
       return
@@ -212,7 +212,7 @@ resolve_version() {
     return
   fi
   rows=$(repo_milestones)
-  while IFS=$'\t' read -r _ ms_title ms_state; do
+  while IFS=$'\t' read -r _ ms_title ms_state _; do
     if [[ -n $explicit ]]; then
       [[ $ms_title == "$explicit" && $ms_state != open ]] && refuse "Milestone $explicit is already released"
       continue
@@ -348,17 +348,17 @@ release_action() {
   if [[ -n $shipped ]]; then echo move; else echo "$action"; fi
 }
 rollover_plan() {
-  local rows number source state highest= issues candidate target
+  local rows number source state open_issues highest= issues candidate target
   local -a open_versions=() sources=()
   local -A source_issues=()
   roll_create= roll_moves=
   rows=$(repo_milestones)
-  while IFS=$'\t' read -r number source state; do
+  while IFS=$'\t' read -r number source state open_issues; do
     valid_version "$source" || continue
     if [[ -z $highest ]] || version_greater "$source" "$highest"; then highest=$source; fi
     if [[ $state == open ]]; then
       open_versions+=("$source")
-    elif [[ $state == closed ]]; then
+    elif [[ $state == closed && $open_issues != 0 ]]; then
       issues=$(gh api --paginate "repos/$repo/issues?milestone=$number&state=open&per_page=100" --jq '.[] | select(has("pull_request") | not) | .number')
       if [[ -n $issues ]]; then
         sources+=("$source")

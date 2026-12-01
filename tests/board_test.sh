@@ -944,7 +944,8 @@ MOVE_FAIL=1 expect 2 'move failed' release
     {"number":1,"title":"1.0.0","state":"closed"},{"number":2,"title":"1.2.0","state":"open"},
     {"number":3,"title":"1.10.0","state":"open"},{"number":4,"title":"1.1.0","state":"open"},
     {"number":5,"title":"01.0.1","state":"open"},{"number":6,"title":"Later","state":"closed"},
-    {"number":7,"title":"0.9.0","state":"closed"},{"number":8,"title":"0.10.0","state":"open"}],
+    {"number":9,"title":"0.8.0","state":"closed","open_issues":0},
+    {"number":7,"title":"0.9.0","state":"closed","open_issues":1},{"number":8,"title":"0.10.0","state":"open"}],
     "softbody-arcade/other":[{"number":1,"title":"1.0.0","state":"closed"},{"number":4,"title":"1.1.0","state":"open"}]}'
   export MS_ISSUES='{"softbody-arcade/arcade-base#1":[[{"number":7},{"number":33,"pull_request":{}}],[{"number":8},{"number":9},{"number":10},{"number":11},{"number":15}]],
     "softbody-arcade/arcade-base#6":[[{"number":13}]],"softbody-arcade/arcade-base#7":[[{"number":14}]],
@@ -964,6 +965,7 @@ MOVE_FAIL=1 expect 2 'move failed' release
   absent 'api -X POST'
   absent "repos/$OTHER_REPO/"
   absent 'issues?milestone=6&'
+  absent 'issues?milestone=9&'
   absent 'issue edit 20'
   ordered 'issues?milestone=7&state=open&per_page=100' 'issue edit 7'
   ordered 'archiveProjectV2Item' 'issue edit 7'
@@ -1017,7 +1019,7 @@ MOVE_FAIL=1 expect 2 'move failed' release
     read -r highest target <<< "$pair"
     fresh
     MILESTONES=$(jq -nc --arg repo "$repo" --arg highest "$highest" '{($repo):[
-      {number:1,title:"1.0.0",state:"closed"},{number:2,title:$highest,state:"closed"}]}')
+      {number:1,title:"1.0.0",state:"closed"},{number:2,title:$highest,state:"closed",open_issues:0}]}')
     expect 0 "Milestone $target created" release
     grep -Fxq "issue edit 7 --milestone $target --repo $repo" "$LOG"
   done
