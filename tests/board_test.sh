@@ -1129,6 +1129,7 @@ base_git_dir=$(git -C "$game/base" rev-parse --absolute-git-dir)
 mv "$base_git_dir" "$tmp/separate-base.git"
 printf 'gitdir: %s\n' "$tmp/separate-base.git" > "$game/base/.git"
 git config --file "$tmp/separate-base.git/config" core.worktree "$game/base"
+git -C "$game" config diff.ignoreSubmodules all
 : > "$LOG"
 if (cd "$game/base" && scripts/board labels) >"$tmp/out" 2>&1; then exit 1; fi
 grep -q "isn't part of a game checkout" "$tmp/out" || { cat "$tmp/out" >&2; exit 1; }
