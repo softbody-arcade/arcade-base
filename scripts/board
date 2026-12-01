@@ -6,7 +6,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) ))
 fi
 shopt -s inherit_errexit
 usage() {
-  echo 'Usage: board list [--all] [lane] | waiting [--all] | show N | new TYPE [PRIORITY [EFFORT]] TITLE [--body-file F] [--milestone x.y.z] | triage N TYPE PRIORITY [EFFORT] [--milestone x.y.z] | effort N High|Medium|Low | priority N Urgent|High|Medium|Low | start N design|build | move N LANE [--staged SHA] | result N pass|fail|defer [--checks-file F] | release [vX.Y.Z] [--dry-run] | check | parent N PARENT | unparent N | milestone N x.y.z|none | block|unblock N --by M | decide N --file F | labels'
+  echo 'Usage: board list [--all] [lane] | waiting [--all] | show N | new TYPE [PRIORITY [EFFORT]] TITLE [--body-file F] [--milestone x.y.z] | triage N TYPE PRIORITY [EFFORT] [--milestone x.y.z] | effort N High|Medium|Low | priority N Urgent|High|Medium|Low | start N design|build | move N LANE [--staged SHA] | result N pass|fail|defer [--review] [--checks-file F] | release [vX.Y.Z] [--dry-run] | check | parent N PARENT | unparent N | milestone N x.y.z|none | block|unblock N --by M | decide N --file F | labels'
   echo 'Quote multiword titles. Triage moves Inbox cards to Backlog and updates fields in place in other lanes except Done. Omitted effort keeps its value or defaults to Medium.'
   echo 'Triage keeps an open version or chooses the earliest open version. New issues with a priority also default to the earliest open version. Set --milestone x.y.z to choose one explicitly.'
   echo 'Start work from Next with start. Move from Design to Build after plan approval or from Review or Playtest to Build for rework. To rework merged work in Accepted, reopen the issue: the board returns it to Inbox for triage.'
@@ -731,6 +731,12 @@ LABELS
       edit_field Status "$dest"
       ;;
      result)
+      final_review=false
+      if [[ ${2:-} == --review ]]; then
+        [[ $type != 'In-game check' && ( $1 == pass || $1 == defer ) ]] || bad 'Review requires a pass or defer on a work card'
+        final_review=true
+        set -- "$1" "${@:3}"
+      fi
       [[ $# == 1 || ( $# == 3 && $2 == --checks-file ) ]] || bad 'Expected result [--checks-file F]'
       outcome=$1
       [[ $outcome =~ ^(pass|fail|defer)$ ]] || bad 'Unknown result'
@@ -825,7 +831,12 @@ LABELS
         body="$report"$'\n'"$notes"
         comment_once pr "$pull" "$body"
         comment_once issue "$original" "$body"
-        if [[ $outcome == fail ]]; then edit_field Status Build; fi
+        n=$original
+        if [[ $outcome == fail ]]; then
+          edit_field Status Build
+        elif [[ $final_review == true ]]; then
+          edit_field Status Review
+        fi
       fi
       ;;
     esac

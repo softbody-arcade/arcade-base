@@ -629,6 +629,16 @@ MERGED_PRS=$merged_history expect 0 '' move 1 playtest --staged "$HEAD_SHA"
 wrote "pr comment 42 --body Staged for playtest (#1): $HEAD_SHA"
 MERGED_PRS=$PRS PRS= guard 'Requires one linked open PR in this repository' move 1 playtest --staged "$HEAD_SHA"
 recovery='Use board move 1 build for rework, or board move 1 playtest --staged <full sha> after staging the current linked PR head.'
+LANE=Build expect 0 '' move 1 playtest --staged "$HEAD_SHA"
+wrote "pr comment 42 --body Staged for playtest (#1): $HEAD_SHA"
+LANE=Playtest expect 0 '' result 1 pass --review
+ordered "issue comment 1 --body Playtest pass" '/issues/1 --field Status --value Review'
+NEW_ISSUE=22 LANE=Playtest expect 0 '' result 1 defer --review --checks-file "$tmp/note"
+wrote '/issues/22 --field Status --value Playtest'
+ordered "issue comment 1 --body Playtest defer" '/issues/1 --field Status --value Review'
+STAGED=other LANE=Playtest guard "PR head differs from staged SHA. $recovery" result 1 pass --review
+TYPE='In-game check' LANE=Playtest expect 2 'Review requires a pass or defer on a work card' result 1 pass --review
+LANE=Playtest expect 2 'Review requires a pass or defer on a work card' result 1 fail --review
 STAGED="$HEAD_SHA,other" LANE=Playtest guard "PR head differs from staged SHA. $recovery" result 1 pass
 NEW_ISSUE=22 STAGED="other,$HEAD_SHA" MERGED_PRS=${PRS%/*}/41 LANE=Playtest expect 0 '' result 1 defer --checks-file "$tmp/note"
 wrote "Build: $HEAD_SHA ($PRS), work card #1"
