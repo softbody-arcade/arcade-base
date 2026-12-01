@@ -75,6 +75,7 @@ case "$*" in
   'api repos/'*'/releases/tags/'*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   'api graphql '*projectV2*)
     if [[ -n ${DELAY_RECOVERY:-} && -f $LOG.added && ! -f $LOG.slept ]]; then CARD_COUNT=1; fi
+    if [[ ${DELAY_RECOVERY:-} == closed && -f $LOG.added && -f $LOG.slept ]]; then STATE=CLOSED; fi
     status=$LANE
     if [[ -n ${DELAY_INBOX:-} ]]; then
       status=-
@@ -217,7 +218,7 @@ ordered() {
   [[ $a -lt $b ]] || exit 1
 }
 wrote_line() { grep -Eq -- "$1" "$LOG" || exit 1; }
-fresh() { : > "$LOG"; : > "$LOG.all"; : > "$LOG.state"; }
+fresh() { rm -f "$LOG.added"; : > "$LOG"; : > "$LOG.all"; : > "$LOG.state"; }
 # Stub self-checks: failure injection must fire, a failed edit must not change the modelled milestone,
 # a removed milestone must read back as none, and one repo's edit must not touch another repo's issue.
 fresh
@@ -779,6 +780,11 @@ fresh
 DELAY_RECOVERY=1 FIELD=Urgent SIZE=High recovered_check Inbox "$valid_check" expect 0 ''
 absent 'setIssueFieldValue'
 wrote '/issues/22 --field Status --value Playtest'
+fresh
+DELAY_RECOVERY=closed FIELD=- SIZE=- recovered_check Accepted "$valid_check" expect 0 ''
+absent 'setIssueFieldValue'
+absent '/issues/22 --field Status'
+wrote "issue comment 1 --body $deferred_report"
 fresh
 EXISTING_COMMENT="$deferred_report"$'\n'"$(<"$tmp/note")" recovered_check Playtest "$valid_check" expect 0 ''
 absent 'issue edit'

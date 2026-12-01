@@ -795,7 +795,7 @@ LABELS
                   [[ $SECONDS -lt $deadline ]] || refuse "Issue #$n did not appear on the board"
                   sleep 1
                 done
-                if [[ $lane != Playtest ]]; then
+                if [[ $state == OPEN && $lane != Playtest ]]; then
                   if [[ ${field:--} == - ]]; then set_select Priority "$p"; fi
                   if [[ ${size:--} == - ]]; then set_select Effort Medium; fi
                   edit_field Status Playtest
