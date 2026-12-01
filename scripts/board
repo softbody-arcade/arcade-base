@@ -788,7 +788,13 @@ LABELS
               if [[ $version_skipped != closed ]]; then
                 n=$check_number
                 gh project item-add "$project_number" --owner "$owner" --url "https://github.com/$repo/issues/$n"
-                load
+                deadline=$((SECONDS+30))
+                while :; do
+                  load
+                  [[ ${num:-} == "$n" ]] && break
+                  [[ $SECONDS -lt $deadline ]] || refuse "Issue #$n did not appear on the board"
+                  sleep 1
+                done
                 if [[ $lane != Playtest ]]; then
                   if [[ ${field:--} == - ]]; then set_select Priority "$p"; fi
                   if [[ ${size:--} == - ]]; then set_select Effort Medium; fi

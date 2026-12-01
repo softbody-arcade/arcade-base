@@ -74,6 +74,7 @@ case "$*" in
     ;;
   'api repos/'*'/releases/tags/'*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   'api graphql '*projectV2*)
+    if [[ -n ${DELAY_RECOVERY:-} && -f $LOG.added && ! -f $LOG.slept ]]; then CARD_COUNT=1; fi
     status=$LANE
     if [[ -n ${DELAY_INBOX:-} ]]; then
       status=-
@@ -179,6 +180,7 @@ case "$*" in
     echo '{}'
     ;;
   'project item-add '*/issues/22)
+    if [[ -n ${DELAY_RECOVERY:-} ]]; then touch "$LOG.added"; rm -f "$LOG.slept"; fi
     if [[ ${ADD_FAIL:-} ]]; then echo 'add failed' >&2; exit 7; fi
     echo '{}'
     ;;
@@ -188,7 +190,7 @@ esac
 STUB
 cat > "$tmp/sleep" <<'STUB'
 #!/usr/bin/env bash
-[[ -n ${DELAY_INBOX:-} ]] || exit 99
+[[ -n ${DELAY_INBOX:-} || -n ${DELAY_RECOVERY:-} ]] || exit 99
 touch "$LOG.slept"
 STUB
 chmod +x "$tmp/gh" "$tmp/sleep"
@@ -692,7 +694,7 @@ expect 2 'Expected priority-prefixed check' result 1 defer --checks-file "$tmp/i
 ! wrote 'issue create' || exit 1
 expect 2 'Defer requires --checks-file F' result 1 defer
 fresh
-EXISTING=22 expect 0 '' result 1 defer --checks-file "$tmp/note"
+CARD_COUNT=22 LANES='{"22":"Inbox"}' SIZE=- EXISTING=22 expect 0 '' result 1 defer --checks-file "$tmp/note"
 wrote '-f issue=NODE-22 -f field=SIZEFIELD -f option=SIZEOPTION'
 wrote 'select(.name=="Medium")'
 ! wrote 'issue create' || exit 1
@@ -774,7 +776,7 @@ for lane in Inbox Backlog; do
   ordered 'setIssueFieldValue' '/issues/22 --field Status --value Playtest'
 done
 fresh
-FIELD=Urgent recovered_check Inbox "$valid_check" expect 0 ''
+DELAY_RECOVERY=1 FIELD=Urgent SIZE=High recovered_check Inbox "$valid_check" expect 0 ''
 absent 'setIssueFieldValue'
 wrote '/issues/22 --field Status --value Playtest'
 fresh
