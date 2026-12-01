@@ -117,7 +117,7 @@ launcher_wait=90
 game_wait=60
 own_term_wait=20
 own_port_wait=10
-own_steam_wait=60
+own_steam_wait=150
 own_join_wait=90
 
 load_timing() {
@@ -676,7 +676,7 @@ own_start() {
       break
     fi
     if (( $(now_ms) >= deadline )); then
-      printf 'The game did not start through Steam within 60 seconds.\n' >&2
+      printf 'The game did not start through Steam within %ss (launch %s). Check Steam shader processing before retrying.\n' "$own_steam_wait" "$launch" >&2
       exit 1
     fi
     sleep "$poll_interval"

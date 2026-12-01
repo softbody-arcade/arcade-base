@@ -554,6 +554,7 @@ cat > "$tmp/world-bin/steam" <<'STUB'
 [[ -n ${WORLD_SCOPE:-} ]] || { echo "$*" >> "$WORLD/direct-steam"; exit 2; }
 [[ $1 == -applaunch && $2 == 284160 && $3 == -arcadeLaunch && $# == 4 ]] || exit 2
 scenario=${STEAM_SCENARIO:-ok}
+if [[ $scenario == shaders ]]; then sleep 2.18; fi
 [[ $scenario != none ]] || exit 0
 launcher_parent=6290
 [[ $scenario != other-parent ]] || launcher_parent=6999
@@ -848,9 +849,26 @@ has 4445 "$tmp/error"
 lacks steam "$world/calls"
 
 reset_world
+mkdir -p "$tmp/scaled-time"
+cat > "$tmp/scaled-time/awk" <<'STUB'
+#!/usr/bin/env bash
+if [[ $1 == -v && $2 =~ ^seconds=([0-9]+)$ && $3 == *'seconds * 1000'* ]]; then
+  printf '%s\n' "${BASH_REMATCH[1]}" >> "$WORLD/scaled-waits"
+  printf '%d' "$((BASH_REMATCH[1] * 20))"
+else
+  exec "$REAL_AWK" "$@"
+fi
+STUB
+chmod +x "$tmp/scaled-time/awk"
+own_start ARCADE_OWN_TIMEOUT= STEAM_SCENARIO=shaders REAL_AWK="$(command -v awk)" PATH="$tmp/scaled-time:$PATH"
+exit_is "$start_status" 0 'own client paired after delayed Steam shader startup'
+grep -Fxq 150 "$world/scaled-waits"
+has 'game_pid=6300' "$tmp/output"
+
+reset_world
 own_start STEAM_SCENARIO=none
 exit_is "$start_status" 1 'steam starting nothing'
-grep -Fxq 'The game did not start through Steam within 60 seconds.' "$tmp/error"
+grep -Fxq 'The game did not start through Steam within 1s (launch L9). Check Steam shader processing before retrying.' "$tmp/error"
 grep -Fxq $'steam\t-applaunch\t284160\t-arcadeLaunch\tL9' "$world/calls"
 [[ ! -s $tmp/output ]]
 no_signals
@@ -995,13 +1013,13 @@ no_signals
 reset_world
 own_start STEAM_SCENARIO=split-launch
 exit_is "$start_status" 1 'a launch id that is not right after -arcadeLaunch'
-grep -Fxq 'The game did not start through Steam within 60 seconds.' "$tmp/error"
+grep -Fxq 'The game did not start through Steam within 1s (launch L9). Check Steam shader processing before retrying.' "$tmp/error"
 no_signals
 
 reset_world
 own_start STEAM_SCENARIO=embedded-launch
 exit_is "$start_status" 1 'a launch id inside another argument'
-grep -Fxq 'The game did not start through Steam within 60 seconds.' "$tmp/error"
+grep -Fxq 'The game did not start through Steam within 1s (launch L9). Check Steam shader processing before retrying.' "$tmp/error"
 no_signals
 
 reset_world

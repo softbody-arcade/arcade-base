@@ -124,6 +124,7 @@ local function spawn(self, c, args)
 end
 
 local function prepared(self, c)
+  local leaseStart = self.sys.mono()
   local now = self.sys.now()
   self.created = self.created or {}
   for _, name in ipairs({'mailbox.json','join.json'}) do
@@ -144,6 +145,7 @@ local function prepared(self, c)
   resetEvidence(self,c)
   if own then
     spawn(self,c,{'own-start','--launch',c.launch})
+    c.job.startedMono = leaseStart
   else
     local unit = self.prefix .. '-' .. c.spec.name
     self.state:record('unit',unit .. '-game.service')

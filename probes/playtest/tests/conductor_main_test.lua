@@ -785,22 +785,29 @@ local function gameTests()
 end
 
 local function ownerDeadlineTests()
-  local w = newWorld()
+  local w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  local started, elapsed
   w.onStart = function(self, ctl, c)
-    if c.role == 'you' then c.job = {pid = 4242, command = 'own-start', path = self.dir .. '/job.log'} end
+    if c.role == 'a' then
+      started = self.time
+      c.job = {pid = 4242, command = 'own-start', path = self.dir .. '/job.log', startedMono = started}
+    else
+      self.time = self.time + 11
+    end
   end
   w.onKill = function(self, argv)
+    elapsed = self.time - started
     eq(argv[2], '-s')
     eq(argv[3], 'KILL')
     eq(argv[4], '--')
     eq(argv[5], '-4242')
-    self.ctl.clients.you.job = nil
+    self.ctl.clients.a.job = nil
     self.ctl.failed = 'you: own-start failed: killed'
     self.ctl.over = true
   end
   eq(w:go(), 1)
   eq(w:count('kill'), 1)
-  assert(w.time >= 180 and w.time < 250, 'hung own-start killed at its limit: ' .. w.time)
+  assert(elapsed >= 290 and elapsed < 300, 'hung own-start killed at its limit: ' .. elapsed)
   contains(w:output(), 'own-start failed')
 
   w = newWorld({clients = '{"a":"own","b":"extra"}'})
