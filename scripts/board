@@ -39,8 +39,12 @@ if [[ -n $super ]]; then
   [[ $(git -C "$root" ls-tree HEAD -- scripts/board.conf | cut -d' ' -f1) =~ ^100(644|755)$ ]] || refuse 'The game has no committed scripts/board.conf'
   conf_text=$(git -C "$root" show HEAD:scripts/board.conf)
 else
-  script_git_dir=$(git -C "$script_root" rev-parse --absolute-git-dir 2>/dev/null || true)
-  [[ $script_git_dir != */.git/modules/* && $script_git_dir != */.git/worktrees/*/modules/* ]] || refuse "This base/ isn't part of a game checkout any more; run the board script from arcade-base or from a game whose branch pins base/"
+  parent_root=$(git -C "$script_root/.." rev-parse --show-toplevel 2>/dev/null || true)
+  if [[ -n $parent_root && $script_root == "$parent_root/base" ]]; then
+    prior_pin=$(git -C "$parent_root" log --all --reflog --full-history --format= --raw --no-renames --ignore-submodules=none -- base |
+      awk '/\tbase$/ && ($1 == ":160000" || $2 == "160000") { pinned = 1 } END { print pinned + 0 }')
+    [[ $prior_pin == 0 ]] || refuse "This base/ isn't part of a game checkout any more; run the board script from arcade-base or from a game whose branch pins base/"
+  fi
   [[ $caller_root == "$script_root" ]] || refuse 'Run the board script from its own checkout'
   root=$script_root as_base=false
   conf_text=$(<"$script_root/scripts/board.conf")
