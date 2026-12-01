@@ -27,7 +27,7 @@ local STARTUP_SECONDS, STAGE_SECONDS, TAIL_SECONDS = 900, 900, 600
 local SERVER_WAIT_SECONDS = 60
 local VERIFY_SECONDS = 125
 local TICK_SECONDS = 0.5
-local jobLimits = {prepare = 120, start = 180, ['own-start'] = 180, stop = 120, ['own-stop'] = 120}
+local jobLimits = {prepare = 120, start = 180, ['own-start'] = 290, stop = 120, ['own-stop'] = 120}
 
 function M.lock(path)
   local fd = C.open(path, bit.bor(2, 0x40, 0x80000), ffi.new('unsigned int', 384))

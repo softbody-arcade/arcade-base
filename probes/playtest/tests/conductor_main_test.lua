@@ -786,10 +786,15 @@ end
 
 local function ownerDeadlineTests()
   local w = newWorld()
+  local started, elapsed
   w.onStart = function(self, ctl, c)
-    if c.role == 'you' then c.job = {pid = 4242, command = 'own-start', path = self.dir .. '/job.log'} end
+    if c.role == 'you' then
+      started = self.time
+      c.job = {pid = 4242, command = 'own-start', path = self.dir .. '/job.log'}
+    end
   end
   w.onKill = function(self, argv)
+    elapsed = self.time - started
     eq(argv[2], '-s')
     eq(argv[3], 'KILL')
     eq(argv[4], '--')
@@ -800,7 +805,7 @@ local function ownerDeadlineTests()
   end
   eq(w:go(), 1)
   eq(w:count('kill'), 1)
-  assert(w.time >= 180 and w.time < 250, 'hung own-start killed at its limit: ' .. w.time)
+  assert(elapsed >= 290 and elapsed < 300, 'hung own-start killed at its limit: ' .. elapsed)
   contains(w:output(), 'own-start failed')
 
   w = newWorld({clients = '{"a":"own","b":"extra"}'})
