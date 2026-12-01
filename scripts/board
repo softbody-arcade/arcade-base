@@ -40,7 +40,8 @@ if [[ -n $super ]]; then
   conf_text=$(git -C "$root" show HEAD:scripts/board.conf)
 else
   script_git_dir=$(git -C "$script_root" rev-parse --absolute-git-dir 2>/dev/null || true)
-  [[ $script_git_dir != */.git/modules/* && $script_git_dir != */.git/worktrees/*/modules/* ]] || refuse "This base/ isn't part of a game checkout any more; run the board script from arcade-base or from a game whose branch pins base/"
+  parent_modules=$(git -C "$script_root/.." rev-parse --path-format=absolute --git-path modules 2>/dev/null || true)
+  [[ -z $parent_modules || $script_git_dir != "$parent_modules/"* ]] || refuse "This base/ isn't part of a game checkout any more; run the board script from arcade-base or from a game whose branch pins base/"
   [[ $caller_root == "$script_root" ]] || refuse 'Run the board script from its own checkout'
   root=$script_root as_base=false
   conf_text=$(<"$script_root/scripts/board.conf")

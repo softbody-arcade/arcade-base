@@ -8,6 +8,7 @@ cp scripts/{board,board.conf} "$tmp/repo/scripts"
 cd "$tmp/repo"
 git init -qb develop
 git add scripts
+git add --chmod=+x scripts/board
 git -c commit.gpgsign=false -c user.name=Tester -c user.email=tester@users.noreply.github.com commit -qm fixture
 git -c commit.gpgsign=false -c user.name=Tester -c user.email=tester@users.noreply.github.com commit --allow-empty -qm head
 export LOG="$tmp/log" PATH="$tmp:$PATH" LANE=Next ASSIGNED=- BLOCKERS=0
@@ -1042,7 +1043,7 @@ guard 'Board writes require a clean checkout' release
 git checkout -q scripts/board
 rm -f untracked
 game="$tmp/game"
-git init -qb develop "$game"
+git init -qb develop --separate-git-dir="$tmp/game-admin" "$game"
 mkdir -p "$game/scripts"
 printf 'repo=softbody-arcade/test-game\nowner=softbody-arcade\ntitle=Softbody Arcade\n' > "$game/scripts/board.conf"
 git -C "$game" -c protocol.file.allow=always submodule add -q "$tmp/repo" base
@@ -1116,8 +1117,7 @@ if (cd "$unrelated" && "$game/base/scripts/board" list) >"$tmp/out" 2>&1; then e
 grep -qx "Run the board script from inside the game's checkout" "$tmp/out" || { cat "$tmp/out" >&2; exit 1; }
 (cd "$game" && CDPATH=. base/scripts/board list) >"$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
 (cd "$tmp/repo" && CDPATH=. scripts/board list) >"$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
-chmod +x "$game/scripts/board.conf"
-git -C "$game" add scripts/board.conf
+git -C "$game" add --chmod=+x scripts/board.conf
 git -C "$game" -c commit.gpgsign=false -c user.name=Tester -c user.email=tester@users.noreply.github.com commit -qm exec
 (cd "$game" && base/scripts/board list) >"$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
 git -C "$game" switch -qc no-base
@@ -1125,3 +1125,5 @@ git -C "$game" rm -q --cached base
 git -C "$game" -c commit.gpgsign=false -c user.name=Tester -c user.email=tester@users.noreply.github.com commit -qm "no base"
 if (cd "$game/base" && scripts/board show 1) >"$tmp/out" 2>&1; then exit 1; fi
 grep -qx "This base/ isn't part of a game checkout any more; run the board script from arcade-base or from a game whose branch pins base/" "$tmp/out" || { cat "$tmp/out" >&2; exit 1; }
+git clone -q "$tmp/repo" "$tmp/modules/standalone"
+(cd "$tmp/modules/standalone" && scripts/board list) >"$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
