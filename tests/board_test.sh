@@ -1138,3 +1138,5 @@ git clone -q "$tmp/repo" "$tmp/modules/standalone"
 modules=$(git -C "$tmp/repo" rev-parse --path-format=absolute --git-path modules)
 git clone -q "$tmp/repo" "$modules/standalone"
 (cd "$modules/standalone" && scripts/board list) >"$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
+git clone -q "$tmp/repo" "$unrelated/base"
+(cd "$unrelated/base" && scripts/board list) >"$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
