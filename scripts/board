@@ -718,6 +718,7 @@ LABELS
         [[ $lane != Backlog || $dest =~ ^(Inbox|Backlog|Next)$ ]] || refuse 'Move ready work to Next first'
         [[ $lane != Next || $dest =~ ^(Inbox|Backlog|Next)$ ]] || refuse 'Use start to leave Next for active work'
       fi
+      [[ $dest != Review || $lane == Build || $lane == Review ]] || refuse "Final review starts from Build"
       if [[ $dest == Next ]]; then ready; fi
       if [[ $dest == Playtest && $type != 'In-game check' ]]; then
         [[ -n ${3:-} ]] || refuse 'Requires --staged SHA'

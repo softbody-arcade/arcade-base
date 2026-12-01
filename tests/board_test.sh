@@ -303,6 +303,13 @@ wrote '--field Status --value Build'
 ASSIGNED=peer,someone guard 'Already assigned to peer,someone' start 1 build
 LANE=Next guard 'Use start to leave Next for active work' move 1 review
 LANE=Backlog guard 'Move ready work to Next first' move 1 review
+for source in Design Accepted Done; do
+  LANE=$source guard 'Final review starts from Build' move 1 review
+done
+for source in Build Review; do
+  LANE=$source expect 0 '' move 1 review
+  wrote '--field Status --value Review'
+done
 LANE=Inbox guard 'Use triage to leave Inbox' move 1 next
 TAGS=needs-decision expect 0 '[needs-decision]' waiting --all
 LANE=Playtest expect 0 '[awaiting playtest]' waiting
