@@ -2270,6 +2270,7 @@ local function round3RecoveryTests()
   write(w.report .. '/report.txt','Run: foreign\nResult: PASS\n')
   eq(w:go(), 1)
   eq(w:go({'--recover',w.run}),0)
+  eq(w:go({'--recover',w.run}),0)
   eq(w:reportText(), 'Run: foreign\nResult: PASS\n')
 end
 
@@ -2342,6 +2343,7 @@ local function reportOwnershipTests()
     end
     eq(main.run(w:argv(),deps),1)
     eq(w:reportText(),foreign)
+    absent(w:output(),'Report: ' .. w.report .. '/report.txt')
     eq(w:go({'--recover',w.run}),0)
     eq(w:reportText(),foreign)
   end

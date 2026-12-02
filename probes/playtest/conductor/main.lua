@@ -468,11 +468,12 @@ local function observe(ctx)
         end
         local outcome = readJsonObject(c.protocol .. '/outcome.json')
         if outcome and outcome.run == ctx.a.run and outcome.launch == c.launch and outcome.invocation == ctx.invocation
-          and type(outcome.outcome) == 'string' and item.outcome ~= outcome.outcome then
+          and type(outcome.outcome) == 'string' then
           if afterDeadline(ctx) then
-            item.lateOutcome = outcome.outcome
+            if item.outcome ~= outcome.outcome then item.lateOutcome = outcome.outcome end
           else
             item.outcome = outcome.outcome
+            if not (c.pending and c.pending.restart) then c.terminalBeforeRestart = outcome end
             if outcome.outcome == 'stopped' and outcome.reason ~= 'unloaded' then item.failedStop = true end
           end
         end
@@ -1074,12 +1075,17 @@ local function runLocked(a, deps, out)
         addProblem(ctx, 'could not finish the journal: ' .. tostring(finishError))
       else
         local published, publishError = pcall(ctx.deps.files.publishReport,ctx.claim,provisional(a.run),candidateBytes)
-        if not published then addProblem(ctx, 'could not publish the report: ' .. tostring(publishError)) end
+        if not published then
+          ctx.reportUnavailable = true
+          addProblem(ctx, 'could not publish the report: ' .. tostring(publishError))
+        end
       end
     end
   end
   local code, problems = ctx.rep:exitCode()
-  ctx.out('Report: ' .. ctx.reportDir .. '/report.txt')
+  if not ctx.reportUnavailable and readAll(ctx.reportDir .. '/.report-owner') == a.run then
+    ctx.out('Report: ' .. ctx.reportDir .. '/report.txt')
+  end
   if code == 0 then
     ctx.out('Playtest passed.')
   else

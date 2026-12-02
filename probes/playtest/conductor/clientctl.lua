@@ -173,6 +173,7 @@ local function fail(self, c, reason)
 end
 
 local function beginLaunch(self, c, resumeAt, joinNow)
+  c.terminalBeforeRestart = nil
   c.serial = c.serial + 1
   c.launch = self.run .. '-' .. c.role .. '-' .. c.serial
   c.dir, c.resumeAt = self.dir .. '/' .. c.launch, resumeAt
@@ -386,7 +387,7 @@ local function request(self, source, r)
         c.pending.offset = logEnd(self.serverLog)
         c.leaveNow = true
       elseif r.kind == 'rejoin' or c.left then
-        c.pending.priorOutcome = launchOutcome(self,c,c.protocol)
+        c.pending.priorOutcome = c.terminalBeforeRestart or launchOutcome(self,c,c.protocol)
         self.state:record('client',{role=c.role,launch=c.launch,restartRequest=r.id,priorOutcome=c.pending.priorOutcome})
         c.pending.restart, c.pending.waitReady = true, true
       else
