@@ -7,6 +7,7 @@ int openat(int dir, const char *path, int flags, ...);
 int mkdirat(int dir, const char *path, unsigned int mode);
 int unlinkat(int dir, const char *path, int flags);
 int renameat(int srcdir, const char *src, int destdir, const char *dest);
+int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags);
 long write(int fd, const void *buf, unsigned long size);
 int close(int fd);
 int getpid(void);
@@ -99,15 +100,17 @@ local function closeChecked(fd, label)
   return true
 end
 
-local function replace(dir, name, text)
+local function replace(dir, name, text, exclusive)
   assert(type(text) == 'string', 'expected file contents')
   local temp = name .. '.tmp.' .. C.getpid() .. '.' .. math.random(0, 0x7fffffff)
   local fd = check(C.openat(dir, temp, tempFlags, privateFile), temp)
   local ok, err = pcall(writeAll, fd, text, temp)
   local closed, closeError = closeChecked(fd, temp)
   if not closed and ok then ok, err = false, closeError end
-  if ok and C.renameat(dir, temp, dir, name) < 0 then
-    ok, err = false, name .. ': ' .. ffi.string(C.strerror(ffi.errno()))
+  if ok then
+    local result
+    if exclusive then result = C.renameat2(dir,temp,dir,name,1) else result = C.renameat(dir,temp,dir,name) end
+    if result < 0 then ok, err = false, name .. ': ' .. ffi.string(C.strerror(ffi.errno())) end
   end
   if not ok then
     C.unlinkat(dir, temp, 0)
@@ -168,6 +171,57 @@ local function idOf(fd)
   check(C.statx(fd, '', EMPTY_PATH, bit.bor(TYPE, INO), info), 'capture folder')
   local ino = tostring(info[0].ino):gsub('U?LL$', '')
   return ('%d:%d:%s'):format(tonumber(info[0].devMajor), tonumber(info[0].devMinor), ino)
+end
+
+function M.reportDirectory(path)
+  return withDirs(function(openDir) return idOf(walk(openDir,path)) end)
+end
+
+local function reportFile(dir,name)
+  checkFile(dir,name)
+  local file, err, code = io.open('/proc/self/fd/' .. dir .. '/' .. name,'rb')
+  if not file and code == ENOENT then return nil end
+  assert(file,err)
+  local data, why = file:read('*a')
+  assert(file:close())
+  return assert(data,why)
+end
+
+local function withReport(claim, checkOwner, fn)
+  return withDirs(function(openDir)
+    local dir = walk(openDir,claim.dir)
+    assert(idOf(dir) == claim.identity,'report directory was replaced')
+    if checkOwner then assert(reportFile(dir,'.report-owner') == claim.run,'report owner changed') end
+    return fn(dir)
+  end)
+end
+
+function M.claimReport(claim)
+  return withReport(claim,false,function(dir)
+    assert(reportFile(dir,'report.txt') == nil,'destination already contains a report')
+    return replace(dir,'.report-owner',claim.run,true)
+  end)
+end
+
+function M.stageReport(claim,name,text)
+  return withReport(claim,true,function(dir) return replace(dir,component(name),text,true) end)
+end
+
+function M.restoreReport(claim,original,text)
+  return withReport(claim,true,function(dir)
+    local current = reportFile(dir,'report.txt')
+    assert(current == nil or current == original,'report destination changed')
+    return replace(dir,'report.txt',text,current == nil)
+  end)
+end
+
+function M.publishReport(claim,original,candidate)
+  return withReport(claim,true,function(dir)
+    assert(reportFile(dir,'report.txt') == original,'provisional report was replaced')
+    assert(reportFile(dir,'report.candidate') == candidate,'report candidate was replaced')
+    check(C.renameat(dir,'report.candidate',dir,'report.txt'),'publish report')
+    return true
+  end)
 end
 
 local function captureParent(openDir, root, create)

@@ -40,15 +40,20 @@ local function statusOf(c, run)
   end
 end
 
-local function completed(self, c)
-  if c.completed then return true end
-  if self.invocation == nil or self.invocation == json.null then return false end
-  local text = read(c.protocol .. '/outcome.json')
+local function launchOutcome(self, c, directory)
+  if self.invocation == nil or self.invocation == json.null then return end
+  local text = read(directory .. '/outcome.json')
   local outcome = text and json.decode(text)
   if type(outcome) == 'table' and outcome.run == self.run and outcome.launch == c.launch
-    and outcome.invocation == self.invocation and outcome.outcome == 'completed' then
-    c.completed = true
+    and outcome.invocation == self.invocation and type(outcome.outcome) == 'string' then
+    return outcome
   end
+end
+
+local function completed(self, c)
+  if c.completed then return true end
+  local outcome = launchOutcome(self,c,c.protocol)
+  if outcome then c.completed = outcome.outcome == 'completed' end
   return c.completed == true
 end
 
@@ -219,8 +224,8 @@ local function stop(self, c)
   else spawn(self,c,{'stop',c.spec.name,'--unit-prefix',self.prefix}) end
 end
 
-local function record(self, c, outcome)
-  local item = {role=c.role,launch=c.launch,dir=c.dir,outcome=outcome,verified=c.verified == true}
+local function record(self, c, outcome, restartRequest)
+  local item = {role=c.role,launch=c.launch,dir=c.dir,outcome=outcome,restartRequest=restartRequest,verified=c.verified == true}
   self.state:record('client',item)
   self.history[#self.history + 1] = item
 end
@@ -381,6 +386,8 @@ local function request(self, source, r)
         c.pending.offset = logEnd(self.serverLog)
         c.leaveNow = true
       elseif r.kind == 'rejoin' or c.left then
+        c.pending.priorOutcome = launchOutcome(self,c,c.protocol)
+        self.state:record('client',{role=c.role,launch=c.launch,restartRequest=r.id,priorOutcome=c.pending.priorOutcome})
         c.pending.restart, c.pending.waitReady = true, true
       else
         c.joinNow = true
@@ -402,7 +409,19 @@ local function advance(self, c, now)
       if not ok then c.archive = nil; fail(self,c,err); return end
       if coroutine.status(c.archive) == 'dead' then
         c.archive = nil
-        record(self,c,'restarted')
+        local archived = launchOutcome(self,c,c.dir)
+        local outcome = 'stopped'
+        if p.priorOutcome then
+          outcome = p.priorOutcome.outcome
+        elseif archived and archived.outcome == 'completed' then
+          outcome = 'completed'
+        elseif archived and archived.outcome == 'stopped' and archived.reason == 'unloaded' then
+          outcome = 'restarted'
+        elseif not self.suite then
+          outcome = 'restarted'
+        end
+        if archived and archived.outcome == 'stopped' and archived.reason ~= 'unloaded' then outcome = 'stopped' end
+        record(self,c,outcome,p.id)
         p.restart = false
         beginLaunch(self,c,p.resumeAt,true)
       end

@@ -400,7 +400,7 @@ local function lifecycleTests()
   eq(f.firstBoxes[fresh.launch].store.position.x,9)
   eq(f:box('second').joinNow,true)
   local archived = assert(f.ctl.history[1])
-  eq(archived.outcome,'restarted')
+  eq(archived.outcome,'stopped', 'missing suite shutdown evidence')
   eq(archived.launch,old)
   eq(read(archived.dir .. '/beamng.log'),'final game line\n')
   eq(read(archived.dir .. '/Launcher.log'),'final launcher line\n')
@@ -463,7 +463,7 @@ local function ownRestartTest()
     eq(f:box('second').heartbeat,f.epoch + f.time)
   end
   local archived = assert(f.ctl.history[1])
-  eq(archived.outcome,'restarted')
+  eq(archived.outcome,'stopped', 'missing suite shutdown evidence')
   eq(archived.launch,old)
   eq(read(archived.dir .. '/beamng.log'),'I|arcade-kit|launch ' .. old .. '\njoined\nfinal game line\n')
   eq(read(archived.dir .. '/Launcher.log'),'this launch\nfinal launcher line\n')
@@ -593,6 +593,33 @@ local function completedRoleTests()
   f:tick()
   f:tick()
   assert(f.ctl.failed and f.ctl.failed:find('second port ownership failed',1,true), 'a foreign second-port peer fails a completed role too')
+end
+
+local function restartEvidenceTest()
+  for _, case in ipairs({
+    {nil, nil, 'stopped'}, {'abort', nil, 'stopped'}, {nil, 'abort', 'stopped'},
+    {'unloaded', nil, 'stopped'}, {nil, 'unloaded', 'restarted'}, {nil, 'cleanup', 'stopped'}
+  }) do
+    local f = fixture('{"first":"own","second":"extra"}')
+    f:boot('first')
+    f:boot('second')
+    f:joined('first','Ann')
+    f:joined('second','Guest')
+    local launch = f:join('second').launch
+    local function terminal(reason)
+      write(f.protocol('second','outcome.json'),json.encode({run='run1',launch=launch,
+        invocation='i1',outcome='stopped',reason=reason}))
+    end
+    if case[1] then terminal(case[1]) end
+    local id = f:kit('first'):append{kind='rejoin',role='second'}
+    f:tick()
+    if case[2] then terminal(case[2]) end
+    for _ = 1,40 do f:tick(1) end
+    local history = assert(f.ctl.history[1])
+    eq(history.outcome,case[3])
+    eq(history.restartRequest,id)
+    eq(history.launch,launch)
+  end
 end
 
 local function completedRejoinTest()
@@ -1000,6 +1027,7 @@ local ok, err = xpcall(function()
   failOutstandingRequests()
   testAccountLauncherLog()
   completedRoleTests()
+  restartEvidenceTest()
   completedRejoinTest()
   barrierTests()
   captureTests()

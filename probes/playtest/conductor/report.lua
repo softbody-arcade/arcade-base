@@ -42,15 +42,23 @@ end
 
 function M.new(options)
   local self = setmetatable({}, Report)
+  self.run = options.run
   self.dir, self.suite, self.commit = options.dir, options.suite, options.commit
   self.mode = options.mode or 'suite'
   self.roles = {}
   self.launches = {}
+  self.observedOrder = {}
+  self.observedCount = 0
   self.sys = options.sys or realSys
   if options.roles then self:setRoles(options.roles) end
   local ok, out = self.sys.run({'mkdir', '-p', '-m', '700', '--', self.dir})
   assert(ok, out)
   return self
+end
+
+function Report:observeRecord(record)
+  self.observedCount = self.observedCount + 1
+  self.observedOrder[record] = self.observedCount
 end
 
 function Report:setRoles(list)
@@ -241,8 +249,8 @@ end
 
 local function stamp(at)
   at = tonumber(at) or 0
-  local whole = math.floor(at)
-  return os.date('%H:%M:%S', whole) .. string.format('.%03d', math.floor((at - whole) * 1000 + 0.5) % 1000)
+  local millis = math.floor(at * 1000 + 0.5)
+  return os.date('%H:%M:%S', math.floor(millis / 1000)) .. string.format('.%03d', millis % 1000)
 end
 
 local function describe(record)
@@ -267,10 +275,11 @@ function Report:render()
   local ok, problems = self:verdict()
   local lines = {}
   local function add(text) lines[#lines + 1] = text end
+  if self.run then add('Run: ' .. self.run) end
   add('Playtest report: ' .. tostring(self.suite or 'game'))
   add('Commit: ' .. tostring(self.commit or 'unknown'))
   add('Frame rate (own client): ' .. (self.frames and string.format('%.1f fps', self.frames) or 'not measured'))
-  add('Result: ' .. (self.interrupted and 'interrupted' or ok and 'PASS' or 'FAIL'))
+  add('Result: ' .. (self.interrupted and not self.run and 'interrupted' or ok and 'PASS' or 'FAIL'))
   if #problems > 0 then
     add('Problems:')
     for _, problem in ipairs(problems) do add('  - ' .. problem) end
@@ -298,6 +307,8 @@ function Report:render()
   table.sort(all, function(a, b)
     local x, y = tonumber(a.record.at) or 0, tonumber(b.record.at) or 0
     if x ~= y then return x < y end
+    local seenA, seenB = self.observedOrder[a.record], self.observedOrder[b.record]
+    if seenA ~= seenB then return (seenA or math.huge) < (seenB or math.huge) end
     return a.order < b.order
   end)
   for _, entry in ipairs(all) do
@@ -331,9 +342,11 @@ function Report:render()
   return table.concat(lines, '\n') .. '\n'
 end
 
-function Report:write()
-  files.writeAtomic(self.dir .. '/report.txt', self:render())
-  return self.dir .. '/report.txt'
+function Report:write(path, writer)
+  path = path or self.dir .. '/report.txt'
+  local save = writer or files.writeAtomic
+  save(path, self:render())
+  return path
 end
 
 return M
