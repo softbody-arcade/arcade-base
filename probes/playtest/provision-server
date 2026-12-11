@@ -29,6 +29,7 @@ CONFIG = 'ServerConfig.toml'
 BINARY = 'BeamMP-Server'
 MARKER = '.arcade-playtest-server'
 LOOPBACK = '127.0.0.1'
+MAPPED_LOOPBACK = f'::ffff:{LOOPBACK}'
 PORT = 30814
 PLACEHOLDER = 'local-playtest'
 RENAME_NOREPLACE = 1
@@ -86,8 +87,8 @@ def server_port(directory):
     port = general.get('Port')
     if type(port) is not int or not 1 <= port <= 65535:
         fail(f'{CONFIG} needs a decimal port between 1 and 65535 in [General]')
-    if general.get('IP') != LOOPBACK:
-        fail(f'{CONFIG} must explicitly bind to {LOOPBACK} in [General]')
+    if general.get('IP') not in (LOOPBACK, MAPPED_LOOPBACK):
+        fail(f'{CONFIG} must explicitly bind to {LOOPBACK} or {MAPPED_LOOPBACK} in [General]')
     key = general.get('AuthKey')
     if not isinstance(key, str) or not key.strip():
         fail(f'{CONFIG} needs a nonempty AuthKey in [General]')
@@ -214,7 +215,7 @@ def provision(directory, asset):
                 for child in ('Client', 'Server'):
                     (staging / 'Resources' / child).mkdir(parents=True, mode=0o700)
                 (staging / CONFIG).write_text(
-                    f'[General]\nName = "Arcade local playtest"\nIP = "{LOOPBACK}"\nPort = {PORT}\n'
+                    f'[General]\nName = "Arcade local playtest"\nIP = "{MAPPED_LOOPBACK}"\nPort = {PORT}\n'
                     f'Private = true\nAllowGuests = true\nAuthKey = "{PLACEHOLDER}"\n', encoding='utf-8')
                 marker = {'version': asset['version'], 'sha256': digest(staging / BINARY), 'source': source}
                 (staging / MARKER).write_text(json.dumps(marker) + '\n', encoding='utf-8')

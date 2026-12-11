@@ -62,7 +62,7 @@ except ModuleNotFoundError:
     import tomli as tomllib
 with open(sys.argv[1], 'rb') as config:
     general = tomllib.load(config)['General']
-assert general['IP'] == '127.0.0.1'
+assert general['IP'] == '::ffff:127.0.0.1'
 assert general['Port'] == 30814
 assert general['AllowGuests'] is True
 assert general['Private'] is True
@@ -89,7 +89,11 @@ cp "$fixture/ServerConfig.toml" "$work/config-copy"
 [[ $(provision "$fixture") == $'port=30923\nmanaged=no' ]] || fail 'caller port and ownership'
 cmp "$fixture/ServerConfig.toml" "$work/config-copy"
 [[ $(<"$fixture/Resources/Server/settings.json") == 'game fixture' && ! -e $fixture/.arcade-playtest-server ]] || fail 'caller fixture changed'
-for bad in '0.0.0.0' '::' '192.0.2.1'; do
+sed "s/^IP = .*/IP = '::ffff:127.0.0.1'/" "$work/config-copy" > "$fixture/ServerConfig.toml"
+cp "$fixture/ServerConfig.toml" "$work/mapped-copy"
+[[ $(provision "$fixture") == $'port=30923\nmanaged=no' ]] || fail 'caller fixture with mapped loopback'
+cmp "$fixture/ServerConfig.toml" "$work/mapped-copy"
+for bad in '0.0.0.0' '::' '192.0.2.1' '::ffff:192.0.2.1'; do
   sed "s/^IP = .*/IP = '$bad'/" "$work/config-copy" > "$fixture/ServerConfig.toml"
   cp "$fixture/ServerConfig.toml" "$work/bad-copy"
   refuse "$fixture"
