@@ -51,8 +51,13 @@ local function launchOutcome(self, c, directory)
   end
 end
 
-local function observeTerminal(self, c)
-  c.terminal = c.terminal or launchOutcome(self, c, c.protocol)
+local function observeTerminal(self, c, refresh)
+  if refresh or not c.terminal then
+    local outcome = launchOutcome(self, c, c.protocol)
+    if outcome and (not c.terminal or (outcome.outcome == 'stopped' and outcome.reason ~= 'unloaded')) then
+      c.terminal = outcome
+    end
+  end
   return c.terminal
 end
 
@@ -253,8 +258,13 @@ local function stop(self, c)
   else spawn(self,c,{'stop',c.spec.name,'--unit-prefix',self.prefix}) end
 end
 
-local function record(self, c, outcome, restartRequest)
-  local item = {role=c.role,launch=c.launch,dir=c.dir,outcome=outcome,restartRequest=restartRequest,verified=c.verified == true}
+local function record(self, c, outcome, restart)
+  local item = {role=c.role,launch=c.launch,dir=c.dir,outcome=outcome,verified=c.verified == true}
+  if restart then
+    item.restartRequest = restart.id
+    item.priorOutcome = restart.priorOutcome
+    item.restartStopVerified = restart.liveStop
+  end
   self.state:record('client',item)
   self.history[#self.history + 1] = item
 end
@@ -402,6 +412,39 @@ local function checkOwnership(self, c, now, done)
   end
 end
 
+local function managedAlive(self, c)
+  local args = {self.clientsBin,'primary-status','--launch',c.launch,'--owner',c.primaryOwner,
+    '--game-pid',tostring(c.gamePid),'--game-start',tostring(c.gameStart),
+    '--launcher-pid',tostring(c.launcherPid),'--launcher-start',tostring(c.launcherStart)}
+  if self.signIn then args[#args + 1] = '--sign-in' end
+  local ok, output, code = self.sys.run(args,5,0.5)
+  if code == 4 and self.signIn then return nil end
+  if not ok and code ~= 3 then
+    fail(self,c,'managed process verification failed: ' .. output)
+    return false
+  end
+  if ok then
+    local listener, err = self.ownership:listener(c.port)
+    if listener ~= c.launcherPid or err then
+      fail(self,c,'managed launcher listener changed on port ' .. c.port .. (err and ': ' .. err or ''))
+      return false
+    end
+  end
+  return ok
+end
+
+local function launchAlive(self, c)
+  if c.managed then return managedAlive(self, c) end
+  return (self.sys.run({'kill','-0','--',tostring(c.gamePid)}))
+end
+
+local function activeForRestart(self, c)
+  if c.stopped or not c.gamePid or not c.launcherPid or not launchAlive(self, c) then return false end
+  if c.managed then return true end
+  local listener, err = self.ownership:listener(c.port)
+  return listener == c.launcherPid and not err
+end
+
 local function request(self, source, r)
   if type(r) ~= 'table' or r.run ~= self.run or r.launch ~= source.launch or type(r.id) ~= 'string'
     or (r.invocation ~= nil and r.invocation ~= self.invocation) then return end
@@ -425,8 +468,9 @@ local function request(self, source, r)
         c.leaveNow = true
       elseif r.kind == 'rejoin' or c.left then
         local pending = c.pending
-        pending.priorOutcome = observeTerminal(self, c)
-        pending.active = c.gamePid ~= nil and c.alive ~= false and not c.stopped
+        pending.active = activeForRestart(self, c)
+        if self.failed then return end
+        pending.priorOutcome = observeTerminal(self, c, true)
         self.state:record('client', {role = c.role, launch = c.launch, restartRequest = r.id,
           priorOutcome = pending.priorOutcome, restartActive = pending.active})
         c.pending.restart, c.pending.waitReady = true, true
@@ -439,27 +483,6 @@ local function request(self, source, r)
     err = 'invalid request'
   end
   self.requests[r.id] = {state=err and 'failed' or 'done',error=err}
-end
-
-local function managedAlive(self, c)
-  local args = {self.clientsBin,'primary-status','--launch',c.launch,'--owner',c.primaryOwner,
-    '--game-pid',tostring(c.gamePid),'--game-start',tostring(c.gameStart),
-    '--launcher-pid',tostring(c.launcherPid),'--launcher-start',tostring(c.launcherStart)}
-  if self.signIn then args[#args + 1] = '--sign-in' end
-  local ok, output, code = self.sys.run(args,5,0.5)
-  if code == 4 and self.signIn then return nil end
-  if not ok and code ~= 3 then
-    fail(self,c,'managed process verification failed: ' .. output)
-    return false
-  end
-  if ok then
-    local listener, err = self.ownership:listener(c.port)
-    if listener ~= c.launcherPid or err then
-      fail(self,c,'managed launcher listener changed on port ' .. c.port .. (err and ': ' .. err or ''))
-      return false
-    end
-  end
-  return ok
 end
 
 local function advance(self, c, now)
@@ -477,24 +500,29 @@ local function advance(self, c, now)
           outcome = p.priorOutcome.outcome
         elseif archived and archived.outcome == 'completed' then
           outcome = 'completed'
-        elseif p.active and archived and archived.outcome == 'stopped' and archived.reason == 'unloaded' then
+        elseif p.liveStop and archived and archived.outcome == 'stopped' and archived.reason == 'unloaded' then
           outcome = 'restarted'
         end
         if archived and archived.outcome == 'stopped' and archived.reason ~= 'unloaded' then outcome = 'stopped' end
-        record(self,c,outcome,p.id)
+        record(self,c,outcome,p)
         p.restart = false
         beginLaunch(self,c,p.resumeAt,true)
       end
-    elseif not c.job then stop(self,c) end
+    elseif not c.job and not p.stopIssued then
+      local active = activeForRestart(self, c)
+      if self.failed then return end
+      p.priorOutcome = observeTerminal(self, c, true)
+      p.liveStop = p.active and active and p.priorOutcome == nil
+      p.stopIssued = true
+      stop(self,c)
+    end
     return
   end
   if not c.gamePid or c.stopped or c.ended or c.left then
     if c.left and p and p.kind == 'leave' then reply(self,c) end
     return
   end
-  local alive
-  if c.managed then alive = managedAlive(self,c)
-  else alive = self.sys.run({'kill','-0','--',tostring(c.gamePid)}) end
+  local alive = launchAlive(self, c)
   if alive == nil or self.failed then return end
   c.alive = alive
   if self.signIn then
