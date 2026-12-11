@@ -735,8 +735,13 @@ local function gameTests()
   contains(w:output(), 'joined')
 
   w = newWorld({mode = 'game'})
-  w:at(2, function(self) self:status('you', {phase = 'waitGo', session = false}) end)
+  w:at(2, function(self)
+    self:status('you', {phase = 'firstDrive', session = false,
+      detail = 'Complete or skip BeamNG First Drive in the playtest window.'})
+  end)
+  w:at(3, function(self) self:status('you', {phase = 'waitGo', session = false}) end)
   eq(w:go(), 1)
+  contains(w:output(), 'Complete or skip BeamNG First Drive in the playtest window.')
   contains(w:output(), 'waitGo')
   eq(w:count('curl'), 0, 'no identity check before the client has joined')
 

@@ -17,10 +17,13 @@ local function roleTests()
   local default = assert(roles.parse(nil, 2))[1]
   eq(default.role, 'you')
   eq(default.name, 'own')
+  eq(default.auth, 'account')
   eq(default.late, false)
   eq(default.start, 'synced')
   for _, declaration in ipairs({'{','{}','[]','{"a":"own","b":"own"}','{"a":"extra"}',
     '{"bad-name":"own"}','{"z":"own","a":"extra","b":"extra","c":"extra"}',
+    '{"a":{"kind":"own","auth":"anonymous"}}','{"a":{"kind":"own","auth":false}}',
+    '{"a":"own","b":{"kind":"extra","auth":"account"}}',
     '{"a":{"kind":"own","late":"true"}}','{"a":{"kind":"own","start":false}}'}) do
     local list, err = roles.parse(declaration, 2)
     assert(not list and err, declaration)
@@ -31,6 +34,9 @@ local function roleTests()
   eq(list[1].late, true)
   eq(list[1].start, 'gameMod')
   eq(list[3].slot, 2)
+  eq(list[1].auth, 'guest')
+  eq(list[2].auth, 'account')
+  eq(assert(roles.parse('{"player":{"kind":"own","auth":"guest"}}', 2))[1].auth, 'guest')
   assert(not roles.parse('{"a":"own","b":"extra"}', 0))
 end
 
@@ -86,10 +92,10 @@ local function fixture(declaration)
   function f:log(message) write(log, '[12:30:04] [INFO] ' .. message .. '\n', true) end
   function f:box(role) return assert(json.decode(assert(read(protocol(role, 'mailbox.json'))))) end
   function f:join(role) return assert(json.decode(assert(read(protocol(role, 'join.json'))))) end
-  function f:status(role, phase, player, ready, attempt)
+  function f:status(role, phase, player, ready, attempt, detail)
     local session = phase == 'joined'
     write(protocol(role, 'status.json'), json.encode({run='run1',launch=self:join(role).launch,
-      attempt=attempt or 1,phase=phase,player=player or '',session=session,
+      attempt=attempt or 1,phase=phase,detail=detail,player=player or '',session=session,
       server=session and '127.0.0.1:30814' or nil,ready=ready == true}))
   end
   function f:kit(role)
@@ -231,6 +237,26 @@ local function fixture(declaration)
   end
   f.protocol = protocol
   return f
+end
+
+local function authTests()
+  local f = fixture('{"first":{"kind":"own","auth":"guest"},"second":"extra"}')
+  f.ctl.primaryManaged = true
+  f:boot('first')
+  f:boot('second')
+  eq(f:join('first').kind, 'own')
+  eq(f:join('first').auth, 'guest')
+  eq(f:join('first').managed, true)
+  eq(f:join('second').auth, 'guest')
+  eq(f:join('second').managed, nil)
+  local timeout = 'Complete or skip BeamNG First Drive in the playtest window. Timed out waiting for the player.'
+  f:status('first','failed',nil,false,1,timeout)
+  f:tick()
+  eq(f.ctl.failed, 'first: kit phase failed: ' .. timeout)
+  local legacy = fixture()
+  legacy:boot('first')
+  eq(legacy:join('first').auth, 'account')
+  eq(legacy:join('first').managed, nil)
 end
 
 local function goTests()
@@ -992,6 +1018,7 @@ end
 roleTests()
 tmp = fsCommand({'mktemp','-d'}):match('^([^\n]+)')
 local ok, err = xpcall(function()
+  authTests()
   goTests()
   failureTests()
   lifecycleTests()

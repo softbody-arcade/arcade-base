@@ -276,6 +276,102 @@ for alias in "$one" "$ARCADE_CLIENTS_HOME"; do
   REAL_STAT=$(command -v stat) ALIAS_DIRECTORY=$alias PROTECTED_DIRECTORY=$production/current/settings \
     PATH="$tmp/bin:$PATH" refuse_tree "$alias"
 done
+primary=$ARCADE_CLIENTS_HOME/primary
+primary_game=$primary/current/settings/settings.json
+primary_account=$primary/launcher
+primary_guest=$primary_account/guest
+fresh_home=$tmp/fresh-home
+mkdir "$fresh_home"
+ARCADE_PASSWD_HOME=$fresh_home "$clients" primary-prepare --port 4450
+[[ ! -e $fresh_home/.local ]]
+[[ $(cat "$primary/current/.arcade-client") == primary && ! -e $primary/current/settings/beammp/config.json ]]
+jq -e '.launcherPort == 4450 and .launcherIp == "127.0.0.1" and .enableMcp == true' "$primary_game" >/dev/null
+for dir in "$primary_account" "$primary_guest"; do
+  jq -e '.Port == 4450 and .CachingDirectory == "./Resources"' "$dir/Launcher.cfg" >/dev/null
+done
+printf '%s\n' '{"ordinary":true}' > "$production/current/settings/settings.json"
+mkdir -p "$ARCADE_PASSWD_HOME/.local/share/BeamMP-Launcher"
+printf 'ordinary account sentinel\n' > "$ARCADE_PASSWD_HOME/.local/share/BeamMP-Launcher/key"
+printf 'managed account sentinel\n' > "$primary_account/key"
+mkdir -p "$primary/current/settings/BeamMP"
+printf '%s\n' '{"tos":true}' > "$primary/current/settings/BeamMP/config.json"
+jq '.testSetting = 42' "$primary_game" > "$tmp/game"
+cp "$tmp/game" "$primary_game"
+"$clients" primary-prepare --port 4452
+jq -e '.launcherPort == 4452 and .enableMcp == true and .testSetting == 42 and (has("ordinary") | not)' "$primary_game" >/dev/null
+[[ $(cat "$production/current/settings/settings.json") == '{"ordinary":true}' ]]
+[[ $(cat "$primary/current/settings/BeamMP/config.json") == '{"tos":true}' ]]
+[[ $(cat "$primary_account/key") == 'managed account sentinel' && ! -e $primary_guest/key ]]
+[[ $(cat "$ARCADE_PASSWD_HOME/.local/share/BeamMP-Launcher/key") == 'ordinary account sentinel' ]]
+[[ ! -e $primary/current/mods ]]
+[[ $("$clients" check primary) == ok ]]
+"$clients" prepare primary new-run demo
+[[ -f $primary/current/settings/arcade-playtest/join.json && -f $primary/current/settings/arcade-playtest/demo.lines.jsonl ]]
+cmp "$tmp/expected" "$sentinel"
+refused 'invalid launcher port' primary-prepare --port 65535
+ln -s "$production/current/settings" "$primary/current/alias"
+refused "$primary/current/alias" primary-prepare
+rm "$primary/current/alias"
+ln "$sentinel" "$primary/current/linked"
+refused "$primary/current/linked" primary-prepare
+rm "$primary/current/linked"
+REAL_STAT=$(command -v stat) ALIAS_DIRECTORY=$primary PROTECTED_DIRECTORY=$production/current/settings \
+  PATH="$tmp/bin:$PATH" refused "$primary" primary-prepare
+REAL_STAT=$(command -v stat) MOUNT_TARGET=${primary// /\\x20}/launcher PATH="$tmp/bin:$PATH" refused "$primary/launcher" primary-prepare
+ARCADE_CLIENTS_HOME=$ARCADE_PASSWD_HOME/.local/share/BeamMP-Launcher \
+  refused 'inside protected folder' primary-prepare
+
+interrupted=$tmp/interrupted
+mkdir "$tmp/interruption-bin"
+cat > "$tmp/interruption-bin/jq" <<'STUB'
+#!/usr/bin/env bash
+if [[ $* == *CachingDirectory* && $1 == -n ]]; then kill -KILL "$PPID"; exit 1; fi
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$tmp/interruption-bin/jq"
+status=0
+ARCADE_CLIENTS_HOME=$interrupted REAL_JQ=$(command -v jq) PATH="$tmp/interruption-bin:$PATH" \
+  "$clients" primary-prepare >"$tmp/output" 2>"$tmp/error" || status=$?
+exit_is "$status" 137 'interrupted primary preparation'
+[[ -f $interrupted/primary/current/settings/settings.json && ! -e $interrupted/primary/current/.arcade-client ]]
+ARCADE_CLIENTS_HOME=$interrupted "$clients" primary-prepare
+[[ $(cat "$interrupted/primary/current/.arcade-client") == primary ]]
+jq -e '.Port == 4444' "$interrupted/primary/launcher/Launcher.cfg" >/dev/null
+
+concurrent=$tmp/concurrent
+mkdir "$tmp/concurrency-bin"
+cat > "$tmp/concurrency-bin/jq" <<'STUB'
+#!/usr/bin/env bash
+if [[ $* == *CachingDirectory* && $1 == -n && $4 == 4450 && ! -e $READY ]]; then
+  touch "$READY"
+  for ((try=0; try<500; try++)); do [[ ! -e $ALLOW ]] || break; sleep 0.01; done
+  [[ -e $ALLOW ]] || exit 1
+fi
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$tmp/concurrency-bin/jq"
+ARCADE_CLIENTS_HOME=$concurrent READY=$tmp/ready ALLOW=$tmp/allow REAL_JQ=$(command -v jq) \
+  PATH="$tmp/concurrency-bin:$PATH" "$clients" primary-prepare --port 4450 &
+first_prep=$!
+for ((try=0; try<500; try++)); do [[ ! -e $tmp/ready ]] || break; sleep 0.01; done
+[[ -e $tmp/ready ]]
+ARCADE_CLIENTS_HOME=$concurrent "$clients" primary-prepare --port 4452 &
+second_prep=$!
+exec {prepared_dir}<"$concurrent/primary"
+if flock -n "$prepared_dir"; then
+  flock -u "$prepared_dir"
+  touch "$tmp/allow"
+  wait "$first_prep" "$second_prep"
+  fail 'the active primary preparation did not lock its directory'
+fi
+exec {prepared_dir}<&-
+touch "$tmp/allow"
+wait "$first_prep" "$second_prep"
+jq -e '.launcherPort == 4452' "$concurrent/primary/current/settings/settings.json" >/dev/null
+for dir in "$concurrent/primary/launcher" "$concurrent/primary/launcher/guest"; do
+  jq -e '.Port == 4452' "$dir/Launcher.cfg" >/dev/null
+done
+
 fifo=$protocol/status.json
 rm -- "$fifo"
 mkfifo -- "$fifo"

@@ -414,7 +414,9 @@ local function observe(ctx)
       end
       if c.status and c.status.phase ~= item.phase then
         item.phase = c.status.phase
-        ctx.out(('[%s] %s'):format(role.role, tostring(item.phase)))
+        local prompt = item.phase == 'firstDrive' or item.phase == 'consent'
+        local detail = prompt and type(c.status.detail) == 'string' and (': ' .. c.status.detail) or ''
+        ctx.out(('[%s] %s%s'):format(role.role, tostring(item.phase), detail))
       end
       if ctx.suite then
         local meta = readMeta(c.protocol .. '/meta.json')

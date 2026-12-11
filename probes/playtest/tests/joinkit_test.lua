@@ -31,6 +31,17 @@ for _, field in ipairs({'suite','invocation','resumeAt'}) do
   check(changed(field, 1), ctx, false, 'malformed request', [=[check(changed(field, 1), ctx, false, 'malformed request')]=])
 end
 check(changed('kind','guest'), ctx, false, 'malformed request', [=[check(changed('kind','guest'), ctx, false, 'malformed request')]=])
+check(changed('auth','guest'), ctx, true, nil, 'explicit extra guest')
+check(changed('auth','account'), ctx, false, 'malformed request', 'extra account refused')
+check(changed('auth',true), ctx, false, 'malformed request', 'invalid auth type')
+check(changed('auth','anonymous'), ctx, false, 'malformed request', 'invalid auth value')
+check(changed('managed',true), ctx, false, 'malformed request', 'managed extra refused')
+local primary = changed('kind','own')
+for _, auth in ipairs({'account','guest'}) do
+  primary.auth = auth
+  primary.managed = true
+  check(primary, ctx, true, nil, 'managed primary ' .. auth)
+end
 for _, value in ipairs({-1, 0/0, math.huge}) do
   check(changed('expires', value), ctx, false, 'malformed request', 'invalid expiry ' .. tostring(value))
 end

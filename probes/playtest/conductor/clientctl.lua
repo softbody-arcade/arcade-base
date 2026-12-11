@@ -137,7 +137,10 @@ local function prepared(self, c)
   c.prepared = true
   publish(self, c, now)
   local own = c.spec.kind == 'own'
-  local join = {run=self.run,role=c.role,kind=c.spec.kind,launch=c.launch,launcherPort=c.port,
+  local auth = c.spec.auth
+  if auth == nil then auth = own and 'account' or 'guest' end
+  local join = {run=self.run,role=c.role,kind=c.spec.kind,auth=auth,managed=own and self.primaryManaged or nil,
+    launch=c.launch,launcherPort=c.port,
     serverPort=self.serverPort,serverName='arcade playtest',attempt=1,suite=self.suite or json.null,
     invocation=self.invocation or json.null,late=c.spec.late,start=c.spec.start,resumeAt=c.resumeAt or json.null,
     expires=own and now + 300 or 0,once=own}
@@ -438,7 +441,8 @@ local function advance(self, c, now)
     return
   end
   if not done and (s.phase == 'failed' or s.phase == 'lost' or s.phase == 'refused') then
-    fail(self,c,'kit phase ' .. s.phase)
+    local detail = type(s.detail) == 'string' and (': ' .. s.detail) or ''
+    fail(self,c,'kit phase ' .. s.phase .. detail)
     return
   end
   if alive then checkOwnership(self,c,now,done) end

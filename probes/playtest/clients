@@ -6,7 +6,7 @@ source "$here/lib/clients-common.sh"
 my_uid=$(id -u) || refuse id 'cannot read the account id'
 
 usage() {
-  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all | own-check | own-start --launch <id> | own-stop'
+  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | primary-prepare [--port <port>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all | own-check | own-start --launch <id> | own-stop'
 }
 
 slot_ports() {
@@ -59,17 +59,41 @@ seed_settings() {
 }
 
 game_settings() {
-  local game=$1 port=$2 input='{}'
+  local game=$1 port=$2 ip=${3-} input='{}'
   if [[ -f $game ]]; then input=$(cat -- "$game") || return 1; fi
-  jq -es --argjson port "$port" '
+  jq -es --argjson port "$port" --arg launcherIp "$ip" '
     select(length == 1) | .[0] | select(type == "object") | del(.launcherIp) | . + {
       launcherPort: $port, enableMcp: true,
       GraphicDisplayModes: "Window", GraphicDisplayResolutions: "1280 720",
       GraphicOverallQuality: "Lowest", GraphicMeshQuality: "Lowest", GraphicTextureQuality: "Lowest",
       GraphicLightingQuality: "Lowest", GraphicShaderQuality: "Lowest", GraphicPostfxQuality: "Lowest", GraphicShadowsQuality: "Lowest", GraphicTerrainQuality: "Lowest",
       GraphicAntialias: 0, fpsLimitBackgroundEnabled: true, fpsLimitBackground: 20
-    }' <<< "$input"
+    } | if $launcherIp == "" then . else .launcherIp = $launcherIp end' <<< "$input"
 }
+
+write_launcher_config() {
+  replace_file "$1/Launcher.cfg" jq -n --argjson port "$launcher" '{Port:$port,Build:"Default",CachingDirectory:"./Resources"}'
+}
+
+primary_prepare() (
+  umask 077
+  local settings=$root/current/settings game=$root/current/settings/settings.json
+  local marker=$root/current/.arcade-client lock
+  check_tree "$root" create
+  ensure_dir "$root"
+  exec {lock}<"$root" || refuse "$root" 'cannot open the primary profile'
+  flock "$lock" || refuse "$root" 'cannot lock the primary profile'
+  check_tree "$root" create
+  check_file "$game"
+  check_file "$marker"
+  ensure_dir "$settings"
+  ensure_dir "$root/launcher/guest"
+  rm -f -- "$marker"
+  replace_file "$game" game_settings "$game" "$launcher" 127.0.0.1
+  write_launcher_config "$root/launcher"
+  write_launcher_config "$root/launcher/guest"
+  replace_file "$marker" printf '%s\n' primary
+)
 
 create_client() {
   local other=$clients_home/slot$((3 - $1)) settings=$root/current/settings
@@ -91,7 +115,7 @@ create_client() {
   ensure_dir "$settings/beammp"
   replace_file "$game" game_settings "$settings_input" "$launcher"
   replace_file "$settings/beammp/config.json" printf '%s\n' '{"tos":true}'
-  replace_file "$root/launcher/Launcher.cfg" jq -n --argjson port "$launcher" '{Port:$port,Build:"Default",CachingDirectory:"./Resources"}'
+  write_launcher_config "$root/launcher"
   replace_file "$marker" printf '%s\n' "$name"
 }
 
@@ -707,6 +731,15 @@ case $command in
     slot_ports "$2"
     printf 'launcher=%d\nsecond=%d\nmcp=%d\n' "$launcher" "$second" "$mcp"
     exit 0 ;;
+  primary-prepare)
+    launcher=4444
+    if (( $# == 3 )) && [[ $2 == --port ]]; then launcher=$3
+    elif (( $# != 1 )); then usage "$command"
+    fi
+    [[ $launcher =~ ^[1-9][0-9]{0,4}$ ]] && (( launcher <= 65534 )) || refuse "$launcher" 'invalid launcher port'
+    root=${ARCADE_CLIENTS_HOME:-$HOME/.local/share/BeamNG-arcade}/primary
+    primary_prepare
+    exit 0 ;;
   create) (( $# == 3 )) || usage "$command"; slot_ports "$3" ;;
   check) (( $# == 2 )) || usage "$command" ;;
   prepare) (( $# == 3 || $# == 4 )) || usage "$command" ;;
@@ -730,7 +763,8 @@ if [[ $command == stop-all ]]; then
   exit 0
 fi
 name=$2
-[[ $name == slot1 || $name == slot2 ]] || refuse "$name" 'expected slot1 or slot2'
+[[ $name == slot1 || $name == slot2 || $name == primary && ( $command == check || $command == prepare ) ]] ||
+  refuse "$name" 'expected slot1 or slot2'
 clients_home=${ARCADE_CLIENTS_HOME:-$HOME/.local/share/BeamNG-arcade}
 root=$clients_home/$name
 if [[ $command == stop ]]; then
@@ -741,6 +775,10 @@ if [[ $command == stop ]]; then
   exit 0
 fi
 check_tree "$root" "$command"
+if [[ $name == primary ]]; then
+  marker=$root/current/.arcade-client
+  [[ -f $marker && ! -L $marker && $(cat -- "$marker") == primary ]] || refuse "$marker" 'missing client marker'
+fi
 if [[ $command == start ]]; then
   slot= launch= prefix= bind_to=
   shift 2
