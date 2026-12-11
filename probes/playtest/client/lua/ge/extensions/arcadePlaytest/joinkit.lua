@@ -6,6 +6,11 @@ function M.argValue(args, flag)
   end
 end
 
+function M.auth(req)
+  if req.auth ~= nil then return req.auth end
+  return req.kind == 'own' and 'account' or 'guest'
+end
+
 function M.validate(req, ctx)
   if req == nil then return false, 'no request' end
   if type(req) ~= 'table' then return false, 'malformed request' end
@@ -27,6 +32,9 @@ function M.validate(req, ctx)
     if port % 1 ~= 0 or port < 1 or port > 65535 then return false, 'malformed request' end
   end
   if req.kind ~= 'own' and req.kind ~= 'extra' then return false, 'malformed request' end
+  local auth = M.auth(req)
+  if auth ~= 'guest' and not (auth == 'account' and req.kind == 'own') then return false, 'malformed request' end
+  if req.managed ~= nil and (req.managed ~= true or req.kind ~= 'own') then return false, 'malformed request' end
   if (req.expires > 0 and (type(ctx.now) ~= 'number' or ctx.now >= req.expires)) or (req.expires == 0 and not ctx.leaseOk) then return false, 'expired' end
   local args = ctx.args or {}
   if M.argValue(args, '-arcadeLaunch') ~= req.launch then return false, 'launch mismatch' end

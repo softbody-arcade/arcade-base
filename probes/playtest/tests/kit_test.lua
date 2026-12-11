@@ -24,7 +24,8 @@ local function client(kind)
     return tostring(#encoded)
   end
   jsonDecode = function(s)
-    if s == 'null' then return null end
+    assert(s ~= 'null', 'BeamNG reads null only inside a JSON object or array')
+    if s == '{"value":null}' then return {value=null} end
     return copy(encoded[tonumber(s or '')])
   end
   readFile = function(p) return c.files[p] end
@@ -49,7 +50,7 @@ local function client(kind)
     getCurrentServer=function() return c.server end,
     leaveServer=function(back) assert(back == false); c.leaves=c.leaves+1 end
   }
-  MPConfig = {getNickname=function() return c.nickname end}
+  MPConfig = {getNickname=function() return c.nickname end, getConfig=function() return c.beammpConfig end}
   guihooks = {trigger=function() end}
   ui_message = function() end
   AddEventHandler = function(e,f) c.handlers[e]=f end
@@ -68,7 +69,8 @@ local function client(kind)
       end
       if extensions[name].onExtensionLoaded then extensions[name].onExtensionLoaded() end
     end,
-    isExtensionLoaded=function(name) return c.loaded[name] end
+    isExtensionLoaded=function(name) return c.loaded[name] end,
+    ui_router={getCurrent=function() return {request={name=c.route}} end}
   }
   package.preload['arcadePlaytest/suites/driving'] = function() return function(h)
     local steps = {
@@ -115,6 +117,7 @@ local function client(kind)
   function c:suite(start, name)
     self.req.suite=name or 'driving'; self.req.invocation='inv'; self.req.start=start
     self.connected=true; self.auth.success=true
+    if self.req.kind == 'own' then self.auth.id=41 end
     self:start(); self:untilPhase('waitGo'); self:go()
   end
   return c
@@ -169,7 +172,56 @@ assert(c.armed == nil and c.disarms == 1)
 assert(not arcadePlaytestKit.pumpAllowed(), 'not after leaving')
 c.session=false; c:frame(0.5); assert(c.leaves==1 and c:record('status').session==false)
 
-for _,auth in ipairs({{success=true},{Auth=1},{}}) do
+local function primary(auth)
+  local player = client('own')
+  player.req.managed = true
+  player.req.auth = auth
+  player.connected = true
+  return player
+end
+
+c=primary('guest'); c.route='firstDrive'; c.beammpConfig={tos=true}; c:start()
+c:untilPhase('firstDrive'); c:go(); assert(c.logins==0 and #c.joins==0)
+assert(c:record('status').detail:find('First Drive',1,true))
+c.route='menu'; c:frame(1); c:untilPhase('login'); assert(c.logins==1)
+c.auth.success=true; c:untilPhase('joining')
+
+c=primary('guest'); c.route='firstDrive.onboarding'; c:start(); c:untilPhase('firstDrive')
+c:frame(180); c:untilPhase('failed')
+assert(c:record('status').detail:find('First Drive',1,true) and c.logins==0)
+
+c=primary('guest'); c:start(); c:untilPhase('consent'); c:go()
+assert(c.logins==0 and #c.joins==0 and c:record('status').detail:find('terms',1,true))
+c.beammpConfig={tos=true}; c:frame(1); c:untilPhase('login'); assert(c.logins==1)
+
+c=primary('guest'); c.route='legal.onlineFeatures'
+local opened = 0
+extensions.ui_router_routeManager={getRoute=function(name) return name == 'menu.beammp' and {} or nil end}
+extensions.ui_router.navigate=function(name) assert(name=='menu.beammp'); opened=opened+1 end
+c:start(); c:untilPhase('firstDrive'); assert(opened==0)
+c.route='menu'; c:frame(1); c:untilPhase('consent')
+c:frame(1); assert(opened==1 and c.logins==0, 'open the BeamMP menu once and wait for consent')
+c.beammpConfig={tos=true}; c:frame(1); c:untilPhase('login'); assert(c.logins==1)
+
+c=primary('guest'); MPConfig.getConfig=nil; c:start(); c:go()
+assert(c:phase()=='waitLauncher' and c.logins==0, 'unobservable setup must not authorize guest login')
+c:frame(180); c:untilPhase('failed')
+assert(c:record('status').detail:find('playtest window',1,true) and c.logins==0)
+
+c=primary('account'); c.beammpConfig={tos=true}; c.auth={success=true,username='Guest'}
+c:start(); c:untilPhase('login'); c:go(); assert(c.logins==0 and #c.joins==0)
+c:frame(30); c:untilPhase('failed')
+assert(c:record('status').detail:find('Sign in',1,true) and c.logins==0)
+
+c=primary('account'); c.beammpConfig={tos=true}; c.auth={Auth=1,id=41}; c.req.late=true
+c:start(); c:untilPhase('waitGo')
+c.auth={success=true,username='Guest'}; c.box.joinNow=true; c:go()
+assert(#c.joins==0 and c.logins==0, 'account auth must still match right before joining')
+
+c=primary('guest'); c.beammpConfig={tos=true}; c.auth={Auth=1,id=41}
+c:start(); c:untilPhase('failed'); assert(c.logins==0 and #c.joins==0)
+
+for _,auth in ipairs({{success=true,id=41},{Auth=1,id=41},{}}) do
   c=client('own'); c.config.launcherPort=nil; c.req.launcherPort=4444
   c.auth=auth; c.connected=true; c:start()
   if next(auth) then c:untilPhase('waitGo') else
@@ -222,7 +274,7 @@ assert(c:phase()=='failed' and c.armed == nil and not arcadePlaytestKit.pumpAllo
 c:frame(1); assert(c.armed == nil)
 
 local function joinedOwn()
-  local own=client('own'); own.connected=true; own.auth.success=true
+  local own=client('own'); own.connected=true; own.auth.success=true; own.auth.id=41
   own:start(); own:untilPhase('waitGo'); own:go(); own:matched()
   assert(arcadePlaytestKit.pumpAllowed() and own.armed == 30814)
   return own
@@ -281,7 +333,7 @@ c=joinedOwn()
 c.server={ip='127.0.0.1',port='30999'}; c:frame(0.5)
 assert(not arcadePlaytestKit.pumpAllowed() and c.armed == nil, 'moving to another server ends the authorization')
 local failed=client('own'); failed.req.suite='missing_suite'; failed.req.invocation='inv'; failed.req.start='synced'
-failed.connected=true; failed.auth.success=true
+failed.connected=true; failed.auth.success=true; failed.auth.id=41
 failed:start(); failed:untilPhase('waitGo'); failed:go(); failed:matched()
 failed.box.startNow=true; failed:frame(0.5)
 assert(failed:phase()=='failed' and failed.leaves==0)
@@ -290,7 +342,7 @@ assert(failed:phase()=='failed' and failed.leaves==1, 'a failed own kit still le
 failed:frame(0.5); failed:frame(0.5)
 assert(failed.leaves==1 and failed:phase()=='failed' and not arcadePlaytestKit.pumpAllowed(), 'it leaves once and stays failed')
 local other=client('own'); other.req.suite='missing_suite'; other.req.invocation='inv'; other.req.start='synced'
-other.connected=true; other.auth.success=true
+other.connected=true; other.auth.success=true; other.auth.id=41
 other:start(); other:untilPhase('waitGo'); other:go(); other:matched()
 other.box.startNow=true; other:frame(0.5)
 assert(other:phase()=='failed')
@@ -311,7 +363,7 @@ assert(extraFailed:phase()=='failed')
 extraFailed.box.leaveNow=true; extraFailed:frame(0.5)
 assert(extraFailed.leaves==0, 'only the own client leaves while failed')
 local bare=client('own'); bare.req.suite='missing_suite'; bare.req.invocation='inv'; bare.req.start='synced'
-bare.connected=true; bare.auth.success=true
+bare.connected=true; bare.auth.success=true; bare.auth.id=41
 bare:start(); bare:untilPhase('waitGo'); bare:go(); bare:matched()
 bare.box.startNow=true; bare:frame(0.5)
 assert(bare:phase()=='failed')

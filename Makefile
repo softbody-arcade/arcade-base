@@ -29,6 +29,7 @@ probes-check:
 	bash probes/engine/tests/install_test.sh
 
 playtest-check:
+	bash probes/playtest/tests/provision_server_test.sh
 	bash probes/playtest/tests/app_test.sh
 	luajit probes/playtest/tests/runner_test.lua
 	luajit probes/playtest/tests/extension_test.lua
@@ -46,9 +47,11 @@ playtest-check:
 	bash -n probes/playtest/clients
 	bash -n probes/playtest/lib/clients-common.sh
 	bash -n probes/playtest/lib/clients-ns.sh
+	bash -n probes/playtest/lib/discovery.sh
 	bash -n probes/playtest/lib/service-run
 	bash -n probes/playtest/run
 	bash -n probes/playtest/tests/fake-service-run
 	bash probes/playtest/tests/clients_test.sh
 	bash probes/playtest/tests/clients_ns_test.sh
+	bash probes/playtest/tests/discovery_test.sh
 	bash probes/playtest/tests/run_test.sh

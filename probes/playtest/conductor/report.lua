@@ -122,6 +122,7 @@ function Report:verdict()
   if self.interrupted then problems[#problems + 1] = 'the run was interrupted' end
   if self.failure then problems[#problems + 1] = self.failure end
   for _, text in ipairs(self.extraProblems or {}) do problems[#problems + 1] = text end
+  if self.mode == 'sign-in' then return #problems == 0, problems end
   if self.game or self.mode == 'game' then
     local game = self.game or {}
     if not game.joined then
@@ -276,7 +277,7 @@ function Report:render()
   local lines = {}
   local function add(text) lines[#lines + 1] = text end
   if self.run then add('Run: ' .. self.run) end
-  add('Playtest report: ' .. tostring(self.suite or 'game'))
+  add('Playtest report: ' .. tostring(self.suite or self.mode or 'game'))
   add('Commit: ' .. tostring(self.commit or 'unknown'))
   add('Frame rate (own client): ' .. (self.frames and string.format('%.1f fps', self.frames) or 'not measured'))
   add('Result: ' .. (self.interrupted and not self.run and 'interrupted' or ok and 'PASS' or 'FAIL'))

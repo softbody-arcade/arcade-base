@@ -144,6 +144,14 @@ function M.run(argv, limit, grace)
   return code == 0, text, code
 end
 
+function M.serviceOwner()
+  local source = assert(io.open('/dev/urandom', 'rb'))
+  local bytes = source:read(12)
+  assert(source:close())
+  assert(bytes and #bytes == 12, 'could not generate managed service ownership marker')
+  return (bytes:gsub('.', function(byte) return ('%02x'):format(byte:byte()) end))
+end
+
 local escapes = {['$'] = '$$', ['"'] = '\\"', ['\\'] = '\\\\',
   ['\n'] = '\\n', ['\t'] = '\\t', ['\r'] = '\\r'}
 
