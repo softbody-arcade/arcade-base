@@ -82,8 +82,8 @@ failed() {
 failed mount mount-fails launcher "$root" 4446
 grep -Fxq -- "--bind $root/current $production/current" "$MOUNT_LOG"
 failed .arcade-client mount-noop launcher "$root" 4446
-failed .arcade-client mount-noop game "$root" 29400 L1
-grep -Fq -- "$production/current" "$MOUNT_LOG"
+failed 'cannot mount the private BeamNG data folder' mount-noop game "$root" 29400 L1
+grep -Fxq -- "-t tmpfs -o mode=0755 tmpfs ${production%/*}" "$MOUNT_LOG"
 reset
 printf 'slot2\n' > "$production/current/.arcade-client"
 status=0
@@ -110,15 +110,10 @@ exit_is "$status" 1 'unsupported private mount'
 never_ran 'unsupported private mount'
 has 'cannot create private workspace' "$tmp/error"
 
-reset
-ARCADE_MOUNT=$tmp/bin/mount-copies "$ns" launcher "$root" 4446
-[[ $(cat "$ran") == "launcher --port 4446 --no-launch --no-update dir=$root/launcher" ]]
+failed 'not bound to the managed client' mount-copies launcher "$root" 4446
 grep -Fxq -- "--bind $root/current $production/current" "$MOUNT_LOG"
 [[ $(sed -n 1p "$UNSHARE_LOG") == '--user --map-root-user --mount --propagation private --'* ]]
 [[ $(sed -n 2p "$UNSHARE_LOG") == "--user --map-user=$(id -u) --map-group=$(id -g) --"* ]]
-reset
-ARCADE_MOUNT=$tmp/bin/mount-copies "$ns" game "$root" 29400 L1
-[[ $(cat "$ran") == "game -nosteam -mcpport 29400 -arcadeLaunch L1 cwd=$tmp/game dir/BinLinux" ]]
 cmp "$tmp/expected" "$sentinel"
 
 primary=$ARCADE_CLIENTS_HOME/primary
@@ -160,6 +155,10 @@ REAL_STAT=$(command -v stat) ALIASED_ROOT= \
   MOUNT_TARGET=${primary// /\\x20}/launcher PATH="$tmp/check-bin:$PATH" \
   failed 'mount in client folder' mount-copies launcher "$primary" 4450 guest
 [[ ! -e $MOUNT_LOG ]]
+REAL_STAT=$(command -v stat) ALIASED_ROOT= \
+  MOUNT_TARGET=$production.ini PATH="$tmp/check-bin:$PATH" \
+  failed 'mount in the ordinary BeamNG data folder' mount-copies game "$primary" 29440 L1
+[[ ! -e $MOUNT_LOG ]]
 REAL_STAT=$(command -v stat) ALIASED_ROOT=$primary NORMAL_SETTINGS=$production/current/settings \
   MOUNT_TARGET=/ PATH="$tmp/check-bin:$PATH" failed 'aliases a protected directory' mount-copies launcher "$primary" 4450 guest
 [[ ! -e $MOUNT_LOG ]]
@@ -179,6 +178,7 @@ cat > "$tmp/path-bin/getent" <<'STUB'
 #!/usr/bin/env bash
 printf 'user:x:1:1::%s:/bin/bash\n' "$FIXTURE_HOME"
 STUB
+cp "$tmp/bin/launcher" "$tmp/path-bin/beammp-launcher"
 chmod +x "$tmp/path-bin/unshare" "$tmp/path-bin/getent"
 status=0
 FIXTURE_HOME=$ARCADE_PASSWD_HOME ARCADE_TEST_MODE=0 PATH="$tmp/path-bin:$PATH" "$ns" launcher "$root" 4446 >"$tmp/output" 2>"$tmp/error" || status=$?
@@ -206,9 +206,81 @@ STUB
   [[ $(cat "$ran") == "launcher --port 4450 --no-launch --no-update dir=$primary/launcher" ]]
   cmp "$tmp/expected" "$sentinel"
   cmp "$tmp/expected" "$production/current/settings/sentinel"
+
+  # In the first user namespace getent sees uid 0. The ordinary bind path
+  # must come from the caller's passwd entry, even without the test override.
+  mkdir -p "$tmp/passwd-bin" "$tmp/mapped root"
+  cat > "$tmp/passwd-bin/getent" <<'STUB'
+#!/usr/bin/env bash
+[[ $1 == passwd ]] || exit 1
+entry=$FIXTURE_HOME
+if [[ $2 != "$FIXTURE_UID" ]]; then entry=$FIXTURE_MAPPED_HOME; fi
+printf 'fixture:x:%s:%s::%s:/bin/bash\n' "$2" "$2" "$entry"
+STUB
+  chmod +x "$tmp/passwd-bin/getent"
+  (unset ARCADE_UNSHARE ARCADE_MOUNT ARCADE_PASSWD_HOME
+   FIXTURE_HOME="${production%/.local/share/BeamNG/BeamNG.drive}" FIXTURE_UID=$(id -u) \
+     FIXTURE_MAPPED_HOME="$tmp/mapped root" PATH="$tmp/passwd-bin:$PATH" "$ns" launcher "$root" 4446)
+  [[ $(cat "$ran") == "launcher --port 4446 --no-launch --no-update dir=$root/launcher" ]]
+  [[ ! -e "$tmp/mapped root/.local" ]]
+
+  ini=$production.ini
+  export XDG_DATA_HOME="$tmp/ordinary XDG data"
+  mkdir -p "$XDG_DATA_HOME/BeamNG"
+  xdg_ini=$XDG_DATA_HOME/BeamNG/BeamNG.drive.ini
+  cp "$tmp/expected" "$xdg_ini"
+  cp "$tmp/expected" "$ARCADE_OWN_USER/sentinel"
+  cat > "$BEAMNG_GAME_DIR/BinLinux/BeamNG.drive.x64" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+production=$ARCADE_PASSWD_HOME/.local/share/BeamNG/BeamNG.drive
+printf 'built-in version write\n' > "$production.ini"
+mkdir -p "$XDG_DATA_HOME/BeamNG"
+printf 'XDG version write\n' > "$XDG_DATA_HOME/BeamNG/BeamNG.drive.ini"
+test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/dev/null
+test "${@: -2:1}" = -userpath
+profile=${@: -1}/current
+test "$profile" -ef "$production/current"
+printf '%s\n' "$@" > "$RAN"
+printf 'managed game log\n' > "$profile/beamng.log"
+STUB
+  chmod +x "$BEAMNG_GAME_DIR/BinLinux/BeamNG.drive.x64"
+  for version_file in regular symlink hardlink absent; do
+    rm -f -- "$ini"
+    case $version_file in
+      regular) cp "$tmp/expected" "$ini" ;;
+      symlink) ln -s "$ARCADE_OWN_USER/sentinel" "$ini" ;;
+      hardlink) ln "$ARCADE_OWN_USER/sentinel" "$ini" ;;
+    esac
+    client=$primary port=29440
+    if [[ $version_file == hardlink || $version_file == absent ]]; then client=$root port=29400; fi
+    reset
+    status=0
+    (unset ARCADE_UNSHARE ARCADE_MOUNT ARCADE_GAME; "$ns" game "$client" "$port" L2) || status=$?
+    cmp "$tmp/expected" "$xdg_ini" || fail 'ordinary XDG version file changed'
+    case $version_file in
+      regular) cmp "$tmp/expected" "$ini" || fail 'ordinary version file changed' ;;
+      symlink) [[ -L $ini ]] || fail 'ordinary version symlink replaced' ;;
+      hardlink) [[ $ini -ef $ARCADE_OWN_USER/sentinel ]] || fail 'ordinary version hard link replaced' ;;
+      absent) [[ ! -e $ini ]] || fail 'ordinary version file created' ;;
+    esac
+    cmp "$tmp/expected" "$ARCADE_OWN_USER/sentinel"
+    exit_is "$status" 0 'game version writes in the private namespace'
+    [[ $(cat "$ran") == $'-nosteam\n-mcpport\n'"$port"$'\n-arcadeLaunch\nL2\n-userpath\n'"$client" ]]
+    grep -Fxq 'managed game log' "$client/current/beamng.log"
+  done
+  cmp "$tmp/expected" "$sentinel"
   mkdir -p "$probe/lower" "$probe/upper" "$probe/work" "$probe/overlay"
   if unshare --user --map-root-user --mount --propagation private -- mount -t overlay overlay \
     -o "userxattr,lowerdir=$probe/lower,upperdir=$probe/upper,workdir=$probe/work" "$probe/overlay" >/dev/null 2>&1; then
+    colocated_game="${production%/*}/library with spaces/BinLinux/BeamNG.drive.x64"
+    mkdir -p "${colocated_game%/*}"
+    cp "$BEAMNG_GAME_DIR/BinLinux/BeamNG.drive.x64" "$colocated_game"
+    ln -s "$ARCADE_OWN_USER/sentinel" "$ini"
+    (unset ARCADE_UNSHARE ARCADE_MOUNT ARCADE_GAME; "$ns" game "$primary" 29440 L3 "$colocated_game")
+    [[ -L $ini ]] || fail 'ordinary version symlink replaced under the overlay'
+    cmp "$tmp/expected" "$ARCADE_OWN_USER/sentinel"
+
     fresh="$tmp/fresh account"
     fresh_share=$fresh/.local/share
     fresh_clients="$fresh_share/arcade [clients]"
@@ -239,6 +311,8 @@ STUB
 #!/usr/bin/env bash
 set -eu
 test -f asset
+normal="$ARCADE_PASSWD_HOME/.local/share/BeamNG/BeamNG.drive"
+printf 'fresh version write\n' > "$normal.ini"
 test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/dev/null
 printf '%s\n' "$@" > "$RAN"
 profile=${@: -1}/current

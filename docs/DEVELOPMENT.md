@@ -20,14 +20,16 @@ Needed for the engine probe checks (`make probes-check`), and for the rest once 
 
 `make doctor` checks these two groups and your contributor setup, so until you install the second group it reports those tools as missing. Everything in the first group must pass.
 
-Needed only to run [multi-client playtests](multi-client-playtests.md) (not checked by `make doctor`):
+### Managed multi-client playtests
 
-- `curl`, `flock` and `findmnt` (util-linux), `ss` (iproute2)
-- `unshare` with unprivileged user namespaces enabled
-- systemd user services (`systemd-run --user`)
-- Steam with BeamNG.drive, with launch options that run the `beammp-steam` wrapper (see the multi-client page)
-- the BeamMP launcher as `beammp-launcher`, on `PATH` or in `~/.local/bin`
-- the game's MCP setting turned on
+These prerequisites apply when you [run a managed playtest](multi-client-playtests.md#one-time-setup) and fall outside the checks in `make doctor`.
+
+- `flock`, `findmnt`, `mount`, `mountpoint` and `unshare` (util-linux), with unprivileged user and mount namespaces enabled. Creating an absent ordinary profile path in a private namespace uses OverlayFS with `userxattr`.
+- `ss` (iproute2) and systemd user services (`systemd-run --user`)
+- A native Steam installation of BeamNG.drive, and the BeamMP launcher as `beammp-launcher` on `PATH` or in `~/.local/bin`
+- For automatic local server provisioning, `curl` and Python 3.11+ (or Python 3.9+ with `tomli`)
+
+The legacy [personal session](multi-client-playtests.md#personal-game-sessions) started by `make game` uses the `beammp-steam` Steam launch wrapper and requires MCP enabled in the ordinary game profile.
 
 ## Checks
 

@@ -250,6 +250,20 @@ start_unit() {
   if [[ ${name:-} != primary ]]; then started_units+=("$unit"); fi
 }
 
+client_unit_environment() {
+  local variable
+  env_args=()
+  for variable in PATH DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_DATA_HOME ARCADE_OWN_USER; do
+    [[ -n ${!variable:-} ]] || continue
+    env_args+=("--setenv=$variable=${!variable}")
+  done
+}
+
+discover_client_executables() {
+  native_game=$(discover_game) || exit 1
+  native_launcher=$(discover_launcher) || exit 1
+}
+
 check_ports_free() {
   local listeners port owners pid holder
   listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
@@ -264,15 +278,18 @@ check_ports_free() {
 start_client() {
   local marker=$root/current/.arcade-client ns_script=$here/lib/clients-ns.sh
   local launcher_unit=$prefix-$name-launcher game_unit=$prefix-$name-game
-  local deadline listeners owners table main listener_pid holder pid comm parent
+  local deadline listeners owners table main listener_pid holder pid comm parent native_game native_launcher
+  local -a bind_args env_args
   load_timing
   [[ -f $marker && ! -L $marker && $(cat -- "$marker") == "$name" ]] || refuse "$marker" 'missing client marker'
   check_ports_free
+  discover_client_executables
+  client_unit_environment
   bind_args=()
   if [[ -n $bind_to ]]; then bind_args=(-p "BindsTo=$bind_to" -p "After=$bind_to"); fi
   trap cleanup_start EXIT
   trap 'exit 130' INT TERM
-  start_unit "$launcher_unit" "$ns_script" launcher "$(unit_arg "$root")" "$launcher"
+  start_unit "$launcher_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" launcher "$(unit_arg "$root")" "$launcher" "" "$(unit_arg "$native_launcher")"
   deadline=$(( $(now_ms) + $(wait_ms "$launcher_wait") ))
   listener_pid=
   while :; do
@@ -295,13 +312,7 @@ start_client() {
     fi
     sleep "$poll_interval"
   done
-  local -a env_args=()
-  local variable
-  for variable in DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE BEAMNG_GAME_DIR; do
-    [[ -n ${!variable:-} ]] || continue
-    env_args+=("--setenv=$variable=${!variable}")
-  done
-  start_unit "$game_unit" "${env_args[@]}" "$ns_script" game "$(unit_arg "$root")" "$mcp" "$(unit_arg "$launch")"
+  start_unit "$game_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" game "$(unit_arg "$root")" "$mcp" "$(unit_arg "$launch")" "$(unit_arg "$native_game")"
   deadline=$(( $(now_ms) + $(wait_ms "$game_wait") ))
   game_pid=
   while :; do
@@ -309,8 +320,7 @@ start_client() {
     if main=$(main_pid "$game_unit") && (( main > 0 )); then
       table=$(process_table)
       while read -r pid parent comm; do
-        [[ $comm == BeamNG.drive.x6* ]] || continue
-        if in_tree "$pid" "$main" "$table"; then game_pid=$pid; break; fi
+        if in_tree "$pid" "$main" "$table" && managed_game "$pid"; then game_pid=$pid; break; fi
       done <<< "$table"
       [[ -z $game_pid ]] || break
     fi
@@ -759,8 +769,7 @@ primary_root() {
 primary_preflight() {
   # Steam may hand off the launch to an unconfined process. Only the native command
   # executed by clients-ns.sh can currently guarantee the managed mount at startup.
-  native_game=$(discover_game) || exit 1
-  discover_launcher >/dev/null || exit 1
+  discover_client_executables
   command -v systemd-run >/dev/null || refuse systemd-run 'command not found'
   check_ports_free
 }
@@ -837,17 +846,28 @@ primary_listener() {
   printf '%s\n' "$selected"
 }
 
-primary_game() {
-  local pid=$1 exe word i first launch_count=0 profile_count=0
+managed_game() {
+  local pid=$1 exe word i first launch_count=0 profile_count=0 port_count=0
   owned_by_me "$pid" && read_args "$pid" || return 1
-  first=${read_args_words[0]-}
-  [[ ${first##*/} == BeamNG.drive.x64 ]] || return 1
   exe=$(proc_exe "$pid") || return 1
-  [[ $exe -ef $native_game && $first -ef $native_game ]] || return 1
+  [[ $exe -ef $native_game ]] || return 1
+  first=${read_args_words[0]-}
+  # BeamNG can replace argv with a single string containing the lowercased
+  # switches followed by their values. Match the complete string so spaces in
+  # the executable and profile paths do not change argument boundaries.
+  if [[ $first == "$native_game -nosteam -mcpport -arcadelaunch -userpath $mcp $launch $root" ]]; then
+    for word in "${read_args_words[@]:1}"; do [[ -z $word ]] || return 1; done
+    return 0
+  fi
+  [[ $first -ef $native_game ]] || return 1
   for (( i = 1; i < ${#read_args_words[@]}; i++ )); do
     word=${read_args_words[i],,}
     case $word in
       --type=*) return 1 ;;
+      -mcpport)
+        [[ ${read_args_words[i+1]-} == "$mcp" ]] || return 1
+        port_count=$((port_count + 1))
+        i=$((i + 1)) ;;
       -arcadelaunch)
         [[ ${read_args_words[i+1]-} == "$launch" ]] || return 1
         launch_count=$((launch_count + 1))
@@ -858,7 +878,7 @@ primary_game() {
         i=$((i + 1)) ;;
     esac
   done
-  (( launch_count == 1 && profile_count == 1 ))
+  (( port_count == 1 && launch_count == 1 && profile_count == 1 ))
 }
 
 find_primary_game() {
@@ -867,7 +887,7 @@ find_primary_game() {
   table=$(process_table) || return 1
   while read -r pid parent comm; do
     [[ -n $pid ]] && in_tree "$pid" "$main" "$table" || continue
-    if pid_in_group "$pid" "$group" && primary_game "$pid"; then
+    if pid_in_group "$pid" "$group" && managed_game "$pid"; then
       printf '%s\n' "$pid"
       return 0
     fi
@@ -877,21 +897,18 @@ find_primary_game() {
 
 primary_start() {
   local log=$root/launcher offset=0 ns_script=$here/lib/clients-ns.sh
-  local deadline listener_pid listener_start game_pid game_start status current variable native_game
-  local -a bind_args env_args=()
+  local deadline listener_pid listener_start game_pid game_start status current native_game native_launcher
+  local -a bind_args env_args
   [[ $auth != guest ]] || log=$log/guest
   log=$log/Launcher.log
   load_timing
   primary_preflight
   if [[ -f $log ]]; then offset=$(stat -c %s -- "$log") || refuse "$log" 'cannot read the log size'; fi
   bind_args=(-p "BindsTo=$bind_to" -p "After=$bind_to" -p 'KillMode=control-group')
-  for variable in PATH DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_DATA_HOME BEAMNG_GAME_DIR ARCADE_OWN_USER; do
-    [[ -n ${!variable:-} ]] || continue
-    env_args+=("--setenv=$variable=${!variable}")
-  done
+  client_unit_environment
   trap cleanup_start EXIT
   trap 'exit 130' INT TERM
-  start_unit "$launcher_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" launcher "$(unit_arg "$root")" "$launcher" "$auth"
+  start_unit "$launcher_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" launcher "$(unit_arg "$root")" "$launcher" "$auth" "$(unit_arg "$native_launcher")"
   deadline=$(( $(now_ms) + $(wait_ms "$launcher_wait") ))
   while :; do
     check_primary_startup "$launcher_unit" 'the launcher listener opened'
@@ -902,7 +919,7 @@ primary_start() {
     (( $(now_ms) < deadline )) || refuse "port $launcher" "no launcher listener within ${launcher_wait}s"
     sleep "$poll_interval"
   done
-  start_unit "$game_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" game "$(unit_arg "$root")" "$mcp" "$launch"
+  start_unit "$game_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" game "$(unit_arg "$root")" "$mcp" "$launch" "$(unit_arg "$native_game")"
   deadline=$(( $(now_ms) + $(wait_ms "$game_wait") ))
   while :; do
     check_primary_startup "$launcher_unit" 'the game started'
@@ -910,7 +927,7 @@ primary_start() {
       [[ $current == "$listener_pid" && $(proc_start "$current") == "$listener_start" ]] ||
       refuse "port $launcher" 'launcher listener changed while starting the game'
     check_primary_startup "$game_unit" 'the game started'
-    if game_pid=$(find_primary_game "${primary_unit[ControlGroup]-}") && game_start=$(proc_start "$game_pid") && primary_game "$game_pid" &&
+    if game_pid=$(find_primary_game "${primary_unit[ControlGroup]-}") && game_start=$(proc_start "$game_pid") && managed_game "$game_pid" &&
       [[ $(proc_start "$game_pid") == "$game_start" ]]; then break; fi
     (( $(now_ms) < deadline )) || refuse "$game_unit" "no matching BeamNG process for $launch and $root/current within ${game_wait}s"
     sleep "$poll_interval"

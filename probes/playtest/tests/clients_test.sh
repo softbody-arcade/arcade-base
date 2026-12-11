@@ -46,7 +46,7 @@ description= binder= retained=no
 command_args=()
 after=false
 for argument in "$@"; do
-  if $after; then command_args+=("$argument")
+  if $after; then command_args+=("${argument//\$\$/\$}")
   elif [[ $argument == -- ]]; then after=true
   fi
   [[ $argument != --unit=* ]] || unit=${argument#--unit=}
@@ -95,9 +95,13 @@ if [[ -n ${MANAGED_SCENARIO:-} ]]; then
     profile=${command_args[2]} launch=${command_args[4]}
     [[ $MANAGED_SCENARIO != wrong-profile ]] || profile="$ARCADE_OWN_USER"
     [[ $MANAGED_SCENARIO != wrong-launch ]] || launch=wrong
-    game_exe=$BEAMNG_GAME_DIR/BinLinux/BeamNG.drive.x64
+    game_exe=${command_args[5]}
     printf '%s\n' "$game_exe" > "$WORLD/exe-$game"
+    if [[ $MANAGED_SCENARIO == rewrite ]]; then
+      printf '%s\0\0\0' "$game_exe -nosteam -mcpport -arcadelaunch -userpath ${command_args[3]} $launch $profile" > "$WORLD/args-$game"
+    else
     printf '%s\0' "$game_exe" -nosteam -mcpport "${command_args[3]}" -arcadeLaunch "$launch" -userpath "$profile" > "$WORLD/args-$game"
+    fi
     if [[ $MANAGED_SCENARIO == replaced ]]; then sed -i 's/pid=5001,/pid=7200,/' "$WORLD/listeners"; fi
   fi
 fi
@@ -177,6 +181,43 @@ esac
 STUB
 chmod +x "$tmp/world-bin/"*
 export PATH="$tmp/world-bin:$PATH"
+export XDG_DATA_HOME="$tmp/XDG data"
+steam="$XDG_DATA_HOME/Steam"
+library="$tmp/Steam library"
+game_dir="$library/steamapps/common/BeamNG test game"
+discovered_game=$game_dir/BinLinux/BeamNG.drive.x64
+discovered_launcher="$tmp/launcher bin/beammp-launcher"
+mkdir -p "$steam/steamapps" "${discovered_game%/*}" "${discovered_launcher%/*}"
+printf '"libraryfolders" { "0" { "path" "%s" } }\n' "$library" > "$steam/steamapps/libraryfolders.vdf"
+printf '"AppState" { "appid" "284160" "installdir" "BeamNG test game" }\n' > "$library/steamapps/appmanifest_284160.acf"
+for executable in "$discovered_game" "$discovered_launcher"; do
+  printf '#!/bin/sh\nexit 1\n' > "$executable"
+  chmod +x "$executable"
+done
+export PATH="${discovered_launcher%/*}:$PATH"
+proc_args() {
+  local line
+  local -a words
+  grep -q "^$1 " "$WORLD/processes" || return 1
+  [[ $1 != "${ARGS_VANISHED_PID:-}" ]] || return 1
+  [[ $1 != "${ARGS_UNREADABLE_PID:-}" ]] || return 2
+  if [[ -f $WORLD/args-$1 ]]; then cat "$WORLD/args-$1"; return 0; fi
+  line=$(grep -m1 "^$1 " "$WORLD/cmdlines") || return 0
+  line=${line#"$1 "}
+  read -ra words <<< "$line"
+  printf '%s\0' "${words[@]}"
+}
+proc_uid() {
+  grep -q "^$1 " "$WORLD/processes" || return 1
+  [[ $1 != "${UID_VANISHED_PID:-}" ]] || return 1
+  [[ $1 != "${UID_UNREADABLE_PID:-}" ]] || return 2
+  if [[ -f $WORLD/uid-$1 ]]; then cat "$WORLD/uid-$1"; else id -u; fi
+}
+proc_exe() {
+  [[ -f $WORLD/exe-$1 ]] || return 1
+  cat "$WORLD/exe-$1"
+}
+export -f proc_args proc_uid proc_exe
 one=$ARCADE_CLIENTS_HOME/slot1
 two=$ARCADE_CLIENTS_HOME/slot2
 settings=$one/current/settings
@@ -467,6 +508,12 @@ await_call() {
     sleep 0.05
   done
 }
+slot_game_process() {
+  local pid=$1 parent=$2 executable=$3 game_port=${4:-29400} launch_id=${5:-L1}
+  process "$pid" "$parent" '===>>> BeamNGMa'
+  printf '%s\n' "$executable" > "$world/exe-$pid"
+  printf '%s\0' "$executable -nosteam -mcpport -arcadelaunch -userpath $game_port $launch_id $one" "${6:-}" > "$world/args-$pid"
+}
 start_args=(start slot1 --slot 1 --launch L1 --unit-prefix arcade-t)
 fast=(ARCADE_CLIENTS_POLL=0.05 ARCADE_CLIENTS_LAUNCHER_WAIT=1 ARCADE_CLIENTS_GAME_WAIT=1)
 no_calls() { [[ ! -s $world/calls ]]; }
@@ -545,20 +592,21 @@ finish_start() {
   start_status=0
   wait "$spid" || start_status=$?
 }
-launcher_call=$'systemd-run\t--user\t--collect\t--unit=arcade-t-slot1-launcher\t-p\tUnsetEnvironment=ARCADE_TEST_MODE ARCADE_PASSWD_HOME\t-p\tBindsTo=arcade-conductor.service\t-p\tAfter=arcade-conductor.service\t'$ns_script$'\tlauncher\t'$one$'\t4446'
-game_call=$'systemd-run\t--user\t--collect\t--unit=arcade-t-slot1-game\t-p\tUnsetEnvironment=ARCADE_TEST_MODE ARCADE_PASSWD_HOME\t-p\tBindsTo=arcade-conductor.service\t-p\tAfter=arcade-conductor.service\t--setenv=DISPLAY=:7\t--setenv=WAYLAND_DISPLAY=wayland-7\t--setenv=XDG_SESSION_TYPE=wayland\t'$ns_script$'\tgame\t'$one$'\t29400\tL1'
-start_bg
+start_bg env "${fast[@]}"
 await_call 'slot1-launcher'
 listen 127.0.0.1 4446 BeamMP-Launcher 5001
 process 5001 5000 BeamMP-Launcher
 await_call 'slot1-game'
-process 7777 1 BeamNG.drive.x6
-process 6001 6000 BeamNG.drive.x6
+slot_game_process 7777 1 "$discovered_game"
+slot_game_process 6002 6000 "$discovered_game" 29400 wrong-launch
+slot_game_process 6003 6000 "$discovered_game" 29401
+slot_game_process 6004 6000 "$discovered_game" 29400 L1 foreign-argument
+slot_game_process 6001 6000 "$discovered_game"
 finish_start
 exit_is "$start_status" 0 'start'
 [[ $(cat "$tmp/output") == $'launcher_pid=5001\ngame_pid=6001' ]]
-grep -Fxq -- "$launcher_call" "$world/calls"
-grep -Fxq -- "$game_call" "$world/calls"
+has $'\tlauncher\t'"$one"$'\t4446\t\t'"$discovered_launcher" "$world/calls"
+has $'\tgame\t'"$one"$'\t29400\tL1\t'"$discovered_game" "$world/calls"
 [[ $(grep -c '^systemd-run' "$world/calls") == 2 ]]
 lacks $'systemctl\t--user\tstop' "$world/calls"
 cmp "$tmp/expected" "$sentinel"
@@ -632,15 +680,18 @@ has arcade-t-slot1-game "$tmp/error"
 grep -Fxq $'systemctl\t--user\tstop\tarcade-t-slot1-launcher' "$world/calls"
 
 gamedir=$tmp/game\ dir%\$x
+mkdir -p "$gamedir/BinLinux"
+cp "$discovered_game" "$gamedir/BinLinux/BeamNG.drive.x64"
 start_bg env "${fast[@]}" BEAMNG_GAME_DIR="$gamedir"
 await_call 'slot1-launcher'
 listen 127.0.0.1 4446 BeamMP-Launcher 5000
 await_call 'slot1-game'
-process 6000 1 BeamNG.drive.x6
+slot_game_process 6000 1 "$gamedir/BinLinux/BeamNG.drive.x64"
 finish_start
 exit_is "$start_status" 0 'start with a game folder'
 [[ $(cat "$tmp/output") == $'launcher_pid=5000\ngame_pid=6000' ]]
-has $'--setenv=XDG_SESSION_TYPE=wayland\t--setenv=BEAMNG_GAME_DIR='"$gamedir"$'\t' "$world/calls"
+has $'--setenv=XDG_SESSION_TYPE=wayland\t' "$world/calls"
+has $'\tgame\t'"$one"$'\t29400\tL1\t'"${gamedir//\$/\$\$}/BinLinux/BeamNG.drive.x64" "$world/calls"
 
 reset_world
 dollar=$tmp/dollar\$home%x
@@ -657,7 +708,7 @@ for i in "${!argv[@]}"; do
   if [[ ${argv[i]} == launcher ]]; then position=$i; fi
 done
 if (( position < 1 )); then fail "no helper command in: ${argv[*]}"; fi
-[[ ${argv[position - 1]} == "$copy/lib/clients-ns.sh" ]]
+[[ ${argv[position - 1]} == "${copy//\$/\$\$}/lib/clients-ns.sh" ]]
 [[ ${argv[position + 1]} == "${dollar//\$/\$\$}/slot2" && ${argv[position + 1]//\$\$/\$} == "$dollar/slot2" ]]
 [[ ${argv[position + 1]} == *%x/slot2 && ${argv[position + 1]} != *%%* ]]
 [[ ${argv[position + 2]} == 4448 ]]
@@ -817,30 +868,8 @@ proc_start() {
   if [[ $1 == "${START_FLIP_PID:-}" ]] && (( count >= ${START_FLIP_CALL:-1000000} )); then echo 2000; return 0; fi
   if [[ -f $WORLD/start-$1 ]]; then cat "$WORLD/start-$1"; else echo 1000; fi
 }
-proc_args() {
-  local line
-  local -a words
-  grep -q "^$1 " "$WORLD/processes" || return 1
-  [[ $1 != "${ARGS_VANISHED_PID:-}" ]] || return 1
-  [[ $1 != "${ARGS_UNREADABLE_PID:-}" ]] || return 2
-  if [[ -f $WORLD/args-$1 ]]; then cat "$WORLD/args-$1"; return 0; fi
-  line=$(grep -m1 "^$1 " "$WORLD/cmdlines") || return 0
-  line=${line#"$1 "}
-  read -ra words <<< "$line"
-  printf '%s\0' "${words[@]}"
-}
-proc_uid() {
-  grep -q "^$1 " "$WORLD/processes" || return 1
-  [[ $1 != "${UID_VANISHED_PID:-}" ]] || return 1
-  [[ $1 != "${UID_UNREADABLE_PID:-}" ]] || return 2
-  if [[ -f $WORLD/uid-$1 ]]; then cat "$WORLD/uid-$1"; else id -u; fi
-}
-proc_exe() {
-  [[ -f $WORLD/exe-$1 ]] || return 1
-  cat "$WORLD/exe-$1"
-}
 proc_group() { cat -- "$WORLD/group-$1" 2>/dev/null; }
-export -f world_die arcade_signal proc_start proc_args proc_uid proc_exe proc_group
+export -f world_die arcade_signal proc_start proc_group
 own=$ARCADE_OWN_USER
 own_settings=$own/settings/settings.json
 own_fast=(ARCADE_OWN_TIMEOUT=1 ARCADE_CLIENTS_POLL=0.05)
@@ -1432,12 +1461,6 @@ STUB
 reset_world
 own_game
 listen 127.0.0.1 4444 beammp-launcher 6101
-export BEAMNG_GAME_DIR="$tmp/BeamNG test game"
-mkdir -p "$BEAMNG_GAME_DIR/BinLinux" "$ARCADE_PASSWD_HOME/.local/bin"
-for path in "$BEAMNG_GAME_DIR/BinLinux/BeamNG.drive.x64" "$ARCADE_PASSWD_HOME/.local/bin/beammp-launcher"; do
-  printf '#!/bin/sh\nexit 1\n' > "$path"
-  chmod +x "$path"
-done
 "$clients" primary-preflight --port 4450 || fail 'native preflight refused with the ordinary game open'
 no_signals
 [[ ! -e $world/steam-ran ]]
@@ -1453,13 +1476,15 @@ owner=0123456789abcdef01234567
 managed=(primary-start --launch R-you-1 --owner "$owner" --port 4450 --auth account --bind-to arcade-playtest-R.service)
 export MANAGED_SCENARIO=ok
 absolute_clients=$(realpath -e -- "$clients")
-(cd "$tmp" && ARCADE_CLIENTS_HOME='arcade [clients]///' env "${fast[@]}" "$absolute_clients" "${managed[@]}") >"$tmp/output" 2>"$tmp/error" || { cat "$tmp/error" >&2; fail 'managed native launch'; }
+(cd "$tmp" && ARCADE_CLIENTS_HOME='arcade [clients]///' MANAGED_SCENARIO=rewrite env "${fast[@]}" "$absolute_clients" "${managed[@]}") >"$tmp/output" 2>"$tmp/error" || { cat "$tmp/error" >&2; fail 'managed native launch'; }
 for result in game_pid=6001 game_start=1000 launcher_pid=5001 launcher_start=1000 launcher_log_offset=0; do
   grep -Fxq -- "$result" "$tmp/output" || fail "managed start omitted $result"
 done
 [[ ! -e $world/steam-ran ]]
 no_signals
 cmp "$tmp/expected" "$sentinel"
+has $'\tlauncher\t'"$ARCADE_CLIENTS_HOME/primary"$'\t4450\taccount\t'"$discovered_launcher" "$world/calls"
+has $'\tgame\t'"$ARCADE_CLIENTS_HOME/primary"$'\t29440\tR-you-1\t'"$discovered_game" "$world/calls"
 for part in launcher game; do
   has 'RemainAfterExit=yes' "$world/properties-arcade-playtest-R-you-1-primary-$part"
 done

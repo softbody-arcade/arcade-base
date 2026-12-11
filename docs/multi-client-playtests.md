@@ -92,7 +92,7 @@ Each run gets a folder (in Cops and Robbers: `.playtest/<suite>-<date>-<time>-<r
 ## Launcher facts behind the design
 
 - The native BeamMP launcher always uses `~/.local/share/BeamNG/BeamNG.drive/current/` and clears its `mods/multiplayer` at startup. The runner mounts each managed client folder over that path inside its private namespace.
-- BeamNG adds `current` under the directory passed to `-userpath`. The managed game starts without the host session bus so its Chromium component stays in the systemd service that owns the test client.
+- Each native client receives its managed profile through `-userpath`. BeamNG adds `current` to that path and can write `BeamNG.drive.ini` separately. The game gets a private view of the ordinary BeamNG data parent and uses its managed profile for XDG data. It starts without the host session bus so its Chromium component stays in the systemd service that owns the client.
 - A game restarted against a launcher that already had a session hangs: a rejoin restarts both.
 - A restarted launcher can't bind its port for about a minute, and the game stops trying after about 20 seconds: the client kit keeps retrying for up to three minutes.
 - A guest gets a new BeamMP name each time its launcher starts; the same account can't be on twice. A check where the same player returns uses the maintainer's account.
