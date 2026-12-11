@@ -66,7 +66,7 @@ function M.open(dir, run)
   return (journalFor(path, snapshot))
 end
 
-function M.unfinished(dir)
+function M.unfinished(dir, pendingPublication)
   local directory, err, code = io.open(dir, 'rb')
   if not directory and code == 2 then return {} end
   assert(directory, err):close()
@@ -80,7 +80,17 @@ function M.unfinished(dir)
     local saved = assert(json.decode(assert(text, reason)))
     local run = name:sub(1, -7)
     assert(saved.run == run and type(saved.finished) == 'boolean', name .. ': invalid run state')
-    if not saved.finished then runs[#runs + 1] = run end
+    if not saved.finished then
+      runs[#runs + 1] = run
+    elseif pendingPublication then
+      local info = {}
+      for _, record in ipairs(saved.records) do
+        if record.kind == 'run' then
+          for key,value in pairs(record.value) do info[key] = value end
+        end
+      end
+      if info.publication and pendingPublication(info,run) then runs[#runs + 1] = run end
+    end
   end
   table.sort(runs)
   return runs

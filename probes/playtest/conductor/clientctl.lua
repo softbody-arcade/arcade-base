@@ -41,16 +41,24 @@ local function statusOf(c, run)
   end
 end
 
-local function completed(self, c)
-  if c.completed then return true end
-  if self.invocation == nil or self.invocation == json.null then return false end
-  local text = read(c.protocol .. '/outcome.json')
+local function launchOutcome(self, c, directory)
+  if self.invocation == nil or self.invocation == json.null then return end
+  local text = read(directory .. '/outcome.json')
   local outcome = text and json.decode(text)
   if type(outcome) == 'table' and outcome.run == self.run and outcome.launch == c.launch
-    and outcome.invocation == self.invocation and outcome.outcome == 'completed' then
-    c.completed = true
+    and outcome.invocation == self.invocation and type(outcome.outcome) == 'string' then
+    return outcome
   end
-  return c.completed == true
+end
+
+local function observeTerminal(self, c, refresh)
+  if refresh or not c.terminal then
+    local outcome = launchOutcome(self, c, c.protocol)
+    if outcome and (not c.terminal or (outcome.outcome == 'stopped' and outcome.reason ~= 'unloaded')) then
+      c.terminal = outcome
+    end
+  end
+  return c.terminal
 end
 
 local function resetEvidence(self, c)
@@ -199,7 +207,8 @@ local function beginLaunch(self, c, resumeAt, joinNow)
   assert(ok,out)
   c.attempt, c.cursor, c.prepared = 1, 0, false
   c.joinNow, c.startNow, c.leaveNow = joinNow, false, false
-  c.left, c.stopped, c.ended, c.verified, c.completed = false, false, false, false, false
+  c.left, c.stopped, c.ended, c.verified = false, false, false, false
+  c.terminal = nil
   c.go, c.granted, c.status, c.joinedAt = nil, nil, nil, nil
   c.gamePid, c.launcherPid, c.gameStart, c.launcherStart, c.launcherOffset = nil, nil, nil, nil, nil
   c.primaryOwner, c.signInClosed = nil, nil
@@ -249,8 +258,13 @@ local function stop(self, c)
   else spawn(self,c,{'stop',c.spec.name,'--unit-prefix',self.prefix}) end
 end
 
-local function record(self, c, outcome)
+local function record(self, c, outcome, restart)
   local item = {role=c.role,launch=c.launch,dir=c.dir,outcome=outcome,verified=c.verified == true}
+  if restart then
+    item.restartRequest = restart.id
+    item.priorOutcome = restart.priorOutcome
+    item.restartStopVerified = restart.liveStop
+  end
   self.state:record('client',item)
   self.history[#self.history + 1] = item
 end
@@ -398,6 +412,39 @@ local function checkOwnership(self, c, now, done)
   end
 end
 
+local function managedAlive(self, c)
+  local args = {self.clientsBin,'primary-status','--launch',c.launch,'--owner',c.primaryOwner,
+    '--game-pid',tostring(c.gamePid),'--game-start',tostring(c.gameStart),
+    '--launcher-pid',tostring(c.launcherPid),'--launcher-start',tostring(c.launcherStart)}
+  if self.signIn then args[#args + 1] = '--sign-in' end
+  local ok, output, code = self.sys.run(args,5,0.5)
+  if code == 4 and self.signIn then return nil end
+  if not ok and code ~= 3 then
+    fail(self,c,'managed process verification failed: ' .. output)
+    return false
+  end
+  if ok then
+    local listener, err = self.ownership:listener(c.port)
+    if listener ~= c.launcherPid or err then
+      fail(self,c,'managed launcher listener changed on port ' .. c.port .. (err and ': ' .. err or ''))
+      return false
+    end
+  end
+  return ok
+end
+
+local function launchAlive(self, c)
+  if c.managed then return managedAlive(self, c) end
+  return (self.sys.run({'kill','-0','--',tostring(c.gamePid)}))
+end
+
+local function activeForRestart(self, c)
+  if c.stopped or not c.gamePid or not c.launcherPid or not launchAlive(self, c) then return false end
+  if c.managed then return true end
+  local listener, err = self.ownership:listener(c.port)
+  return listener == c.launcherPid and not err
+end
+
 local function request(self, source, r)
   if type(r) ~= 'table' or r.run ~= self.run or r.launch ~= source.launch or type(r.id) ~= 'string'
     or (r.invocation ~= nil and r.invocation ~= self.invocation) then return end
@@ -420,6 +467,12 @@ local function request(self, source, r)
         c.pending.offset = logEnd(self.serverLog)
         c.leaveNow = true
       elseif r.kind == 'rejoin' or c.left then
+        local pending = c.pending
+        pending.active = activeForRestart(self, c)
+        if self.failed then return end
+        pending.priorOutcome = observeTerminal(self, c, true)
+        self.state:record('client', {role = c.role, launch = c.launch, restartRequest = r.id,
+          priorOutcome = pending.priorOutcome, restartActive = pending.active})
         c.pending.restart, c.pending.waitReady = true, true
       else
         c.joinNow = true
@@ -432,27 +485,6 @@ local function request(self, source, r)
   self.requests[r.id] = {state=err and 'failed' or 'done',error=err}
 end
 
-local function managedAlive(self, c)
-  local args = {self.clientsBin,'primary-status','--launch',c.launch,'--owner',c.primaryOwner,
-    '--game-pid',tostring(c.gamePid),'--game-start',tostring(c.gameStart),
-    '--launcher-pid',tostring(c.launcherPid),'--launcher-start',tostring(c.launcherStart)}
-  if self.signIn then args[#args + 1] = '--sign-in' end
-  local ok, output, code = self.sys.run(args,5,0.5)
-  if code == 4 and self.signIn then return nil end
-  if not ok and code ~= 3 then
-    fail(self,c,'managed process verification failed: ' .. output)
-    return false
-  end
-  if ok then
-    local listener, err = self.ownership:listener(c.port)
-    if listener ~= c.launcherPid or err then
-      fail(self,c,'managed launcher listener changed on port ' .. c.port .. (err and ': ' .. err or ''))
-      return false
-    end
-  end
-  return ok
-end
-
 local function advance(self, c, now)
   local p = c.pending
   if p and p.restart then
@@ -462,20 +494,35 @@ local function advance(self, c, now)
       if not ok then c.archive = nil; fail(self,c,err); return end
       if coroutine.status(c.archive) == 'dead' then
         c.archive = nil
-        record(self,c,'restarted')
+        local archived = launchOutcome(self,c,c.dir)
+        local outcome = 'stopped'
+        if p.priorOutcome then
+          outcome = p.priorOutcome.outcome
+        elseif archived and archived.outcome == 'completed' then
+          outcome = 'completed'
+        elseif p.liveStop and archived and archived.outcome == 'stopped' and archived.reason == 'unloaded' then
+          outcome = 'restarted'
+        end
+        if archived and archived.outcome == 'stopped' and archived.reason ~= 'unloaded' then outcome = 'stopped' end
+        record(self,c,outcome,p)
         p.restart = false
         beginLaunch(self,c,p.resumeAt,true)
       end
-    elseif not c.job then stop(self,c) end
+    elseif not c.job and not p.stopIssued then
+      local active = activeForRestart(self, c)
+      if self.failed then return end
+      p.priorOutcome = observeTerminal(self, c, true)
+      p.liveStop = p.active and active and p.priorOutcome == nil
+      p.stopIssued = true
+      stop(self,c)
+    end
     return
   end
   if not c.gamePid or c.stopped or c.ended or c.left then
     if c.left and p and p.kind == 'leave' then reply(self,c) end
     return
   end
-  local alive
-  if c.managed then alive = managedAlive(self,c)
-  else alive = self.sys.run({'kill','-0','--',tostring(c.gamePid)}) end
+  local alive = launchAlive(self, c)
   if alive == nil or self.failed then return end
   c.alive = alive
   if self.signIn then
@@ -491,7 +538,7 @@ local function advance(self, c, now)
     c.go = nil
     return
   end
-  local done = completed(self,c)
+  local done = c.terminal and c.terminal.outcome == 'completed'
   if done then
     c.go = nil
   elseif not alive then
@@ -530,6 +577,7 @@ function Control:step(now)
     local c = self.clients[r.role]
     collect(self,c)
     if c.prepared then
+      if not c.stopped and not (c.pending and c.pending.restart) then observeTerminal(self, c) end
       c.status = statusOf(c,self.run)
       if c.status and c.status.attempt ~= c.attempt then
         c.attempt, c.go, c.granted, c.joinedAt, c.verified, c.badSamples = c.status.attempt, nil, nil, nil, false, 0

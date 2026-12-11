@@ -85,6 +85,8 @@ Every client runs the whole suite with its own `ctx.role`. Helpers, besides toda
 
 Each run gets a folder (in Cops and Robbers: `.playtest/<suite>-<date>-<time>-<random>/`) with `report.txt`, `shots/` and the game and launcher logs of every launch. The report lists every line in observation order, tagged `[<role>/<launch>]`, each launch's outcome, per-role and overall counts, the staged commit and the maintainer's frame rate.
 
+The conductor claims the folder before starting clients. `report.txt` is a relative link to the retained report in that folder, and shows failure until finalization publishes the verdict. Move or archive the whole folder to keep the link, screenshots and logs together. To export the text alone, copy it with a command that follows the link, such as `cp -L report.txt saved-report.txt`. When recording screenshot checks in the original report, use an editor or command that follows the link.
+
 **Exit status:** zero only when every role's latest launch completed, earlier launches completed or were restarted on request, no line is a FAIL, and every required check has a verdict.
 
 **For the maintainer to skim** lists the `LOOK` lines. After the run, the agent that started it judges each screenshot and writes **checked by agent: PASS** or **checked by agent: FAIL** with a one-line reason; without an agent they stay **not reviewed**.
