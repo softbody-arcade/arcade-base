@@ -2487,6 +2487,84 @@ local function round4Tests()
     assert(w.time < 60)
   end)
 
+  local function completedBeforeColdLoad(w, lines)
+    w:at(2, function(self)
+      local c = self.ctl.clients.you
+      c.verified, c.alive = false, true
+      self:status('you', {phase = 'joining'})
+      self:finish('you', lines, {you = {'a'}}, 10)
+    end)
+    w:at(150, function(self)
+      self.ctl.clients.you.joinedAt = self.time
+      self:status('you', {phase = 'joined'})
+    end)
+  end
+
+  case('extension suite completes before a cold map connects', function()
+    local w = newWorld({clients = '{"you":{"kind":"own","start":"demoExtension"}}'})
+    completedBeforeColdLoad(w, {{at = 2, kind = 'pass', name = 'a'}})
+    w:at(670, function(self) self.ctl.clients.you.verified = true end)
+    eq(w:go(), 0, 'the connection window starts at join even if the outcome was published earlier')
+    assert(w.time >= 670)
+  end)
+
+  case('ownership wait keeps the cutoff for suite results', function()
+    local w = newWorld()
+    completedBeforeColdLoad(w, {})
+    w:at(630, function(self) self:putLines('you', {{at = 630, kind = 'pass', name = 'a'}}) end)
+    w:at(670, function(self) self.ctl.clients.you.verified = true end)
+    eq(w:go(), 1, 'a required check passed only while waiting for ownership')
+    assert(w.time >= 670)
+    absent(w:reportText(), 'PASS a')
+    contains(w:reportText(), 'after the deadline')
+  end)
+
+  case('ownership wait checks that admitted results still match the archive', function()
+    local w = newWorld()
+    completedBeforeColdLoad(w, {{at = 2, kind = 'pass', name = 'a'}})
+    w:at(500, function(self)
+      self.lineBuffers[self:launch('you')] = ''
+      self:putLines('you', {{at = 2, kind = 'fail', name = 'a'}})
+    end)
+    w:at(670, function(self) self.ctl.clients.you.verified = true end)
+    eq(w:go(), 1, 'a PASS replaced at its original index cannot pass after the ownership wait')
+    assert(w.time >= 670)
+    contains(w:reportText(), 'result integrity')
+    contains(w:reportText(), 'conflicting records')
+  end)
+
+  case('an ownership sample can finish across the suite cutoff', function()
+    local w = newWorld()
+    completedBeforeColdLoad(w, {{at = 2, kind = 'pass', name = 'a'}})
+    w:at(612, function(self)
+      self.time = 615
+      self.ctl.clients.you.verified = true
+    end)
+    eq(w:go(), 0, 'a tick already checking ownership can finish after the suite cutoff')
+    contains(w:reportText(), 'PASS a')
+  end)
+
+  case('ownership wait ends at the original joined attempt limit', function()
+    local w = newWorld()
+    completedBeforeColdLoad(w, {{at = 2, kind = 'pass', name = 'a'}})
+    w:at(751, function(self) self.ctl.clients.you.verified = true end)
+    eq(w:go(), 1, 'a socket first verified after the ownership deadline cannot pass')
+    assert(w.time >= 750 and w.time < 751, 'failed at the original connection limit: ' .. w.time)
+    contains(w:output(), 'second port connection timed out on port 4445')
+  end)
+
+  case('ownership wait does not extend an unfinished role', function()
+    local w = newWorld({clients = '{"you":"own","guest":"extra"}'})
+    completedBeforeColdLoad(w, {{at = 2, kind = 'pass', name = 'a'}})
+    w:at(670, function(self)
+      self.ctl.clients.you.verified = true
+      self:finish('guest', {{at = 670, kind = 'pass', name = 'b'}}, {guest = {'b'}})
+    end)
+    eq(w:go(), 1)
+    assert(w.time < 670)
+    contains(w:output(), 'deadline exceeded')
+  end)
+
   case('never verified at the limit', function()
     local w = newWorld()
     w:at(2, function(self)
@@ -2495,7 +2573,7 @@ local function round4Tests()
       c.verified, c.alive = false, true
     end)
     eq(w:go(), 1, 'live, completed and never verified at the limit')
-    assert(w.time >= 125 and w.time < 400, 'failed at the verification limit: ' .. w.time)
+    assert(w.time >= 602 and w.time < 605, 'failed at the initial connection limit: ' .. w.time)
     contains(w:output(), 'second port connection timed out on port 4445')
   end)
 

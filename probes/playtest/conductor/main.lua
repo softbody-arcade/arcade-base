@@ -25,7 +25,7 @@ local MCP_URL = 'http://127.0.0.1:29292/mcp'
 local IDENTITY_CODE = 'return arcadePlaytestKit.identity().launch'
 local STARTUP_SECONDS, STAGE_SECONDS, TAIL_SECONDS = 900, 900, 600
 local SERVER_WAIT_SECONDS, PRIMARY_PORT = 60, 4450
-local VERIFY_SECONDS = 125
+local FOREIGN_SAMPLE_SECONDS = 125
 local TICK_SECONDS = 0.5
 local jobLimits = {prepare = 120, start = 180, ['primary-start'] = 180, ['own-start'] = 290, stop = 120, ['own-stop'] = 120}
 
@@ -723,29 +723,54 @@ local function finished(ctx, mono)
       done = false
     elseif item.outcome == 'completed' then
       local foreign, unverified = (c.badSamples or 0) > 0, c.verified ~= true
-      if item.verifyFrom and c.clearedAt and c.clearedAt >= item.verifyFrom + VERIFY_SECONDS then foreign = true end
+      if item.foreignFrom and c.clearedAt and c.clearedAt >= item.foreignFrom + FOREIGN_SAMPLE_SECONDS then foreign = true end
+      item.foreignFrom = foreign and (item.foreignFrom or mono) or nil
+      item.unverifiedFrom = unverified and (item.unverifiedFrom or mono) or nil
       if foreign or unverified then
-        item.verifyFrom = item.verifyFrom or mono
-        local expired = mono - item.verifyFrom >= VERIFY_SECONDS
         local gone = c.alive == false
         local port = (c.port or 4444 + 2 * (role.slot or 0)) + 1
-        if foreign and (gone or expired) then
+        if foreign and (gone or mono - item.foreignFrom >= FOREIGN_SAMPLE_SECONDS) then
           ctl.failed = ctl.failed or (role.role .. ': second port ownership failed on port ' .. port)
           ctl.over = true
           return false
         end
-        if unverified and expired then
+        if unverified and mono - (c.joinedAt or item.unverifiedFrom) >= realClientctl.SECOND_PORT_WAIT_SECONDS then
           ctl.failed = ctl.failed or (role.role .. ': second port connection timed out on port ' .. port)
           ctl.over = true
           return false
         end
-        if not gone and not expired then done = false end
-      elseif item.verifyFrom then
-        item.verifyFrom = nil
+        if not gone then done = false end
       end
     end
   end
   return done
+end
+
+local function ownershipTail(ctx, mono)
+  if ctx.mode ~= 'suite' then return end
+  local attempts, deadline = {}, ctx.deadline
+  for _, role in ipairs(ctx.roles) do
+    local c = ctx.ctl.clients[role.role]
+    local item = c and c.launch and ctx.launches[c.launch]
+    if not item or c.pending or c.job or not (item.outcome == 'completed' or item.outcome == 'stopped') then return end
+    local completed = item.outcome == 'completed'
+    if completed and c.verified ~= true then
+      if c.alive ~= true or not c.joinedAt or c.joinedAt >= ctx.deadline then return end
+      deadline = math.max(deadline, c.joinedAt + realClientctl.SECOND_PORT_WAIT_SECONDS)
+    end
+    attempts[role.role] = {launch = c.launch, attempt = c.attempt, completed = completed}
+  end
+  if deadline > ctx.deadline and deadline > mono then return attempts, deadline end
+end
+
+local function sameOwnershipAttempts(ctx, attempts)
+  for _, role in ipairs(ctx.roles) do
+    local c, saved = ctx.ctl.clients[role.role], attempts[role.role]
+    local outcome = saved.completed and 'completed' or 'stopped'
+    if not c or c.pending or c.job or c.launch ~= saved.launch or c.attempt ~= saved.attempt
+      or ctx.launches[saved.launch].outcome ~= outcome then return false end
+  end
+  return true
 end
 
 local function safeTick(ctx)
@@ -766,33 +791,47 @@ end
 
 local function loop(ctx)
   local sys = ctx.sys
+  local attempts, ownershipDeadline, pastAttempts, pastOwnershipDeadline
   while true do
     local mono = sys.mono()
-    if mono >= ctx.deadline then
-      ctx.frozen = true
-      return false, 'deadline exceeded'
+    if not attempts and mono < ctx.deadline then
+      local ok, err = pcall(function()
+        observe(ctx)
+        guard(ctx, mono)
+        updateDeadline(ctx, mono)
+        recordFrames(ctx)
+      end)
+      if not ok then return false, 'cannot read client files: ' .. tostring(err) end
+      mono = sys.mono()
     end
-    local ok, err = pcall(function()
-      observe(ctx)
-      guard(ctx, mono)
-      updateDeadline(ctx, mono)
-      recordFrames(ctx)
-    end)
-    if not ok then return false, 'cannot read client files: ' .. tostring(err) end
     if ctx.ctl.failed then return false, ctx.ctl.failed end
+    if not attempts and mono >= ctx.deadline then
+      ctx.frozen = true
+      attempts, ownershipDeadline = ownershipTail(ctx, mono)
+      if not attempts and pastAttempts and mono < pastOwnershipDeadline and sameOwnershipAttempts(ctx, pastAttempts) then
+        attempts, ownershipDeadline = pastAttempts, pastOwnershipDeadline
+      end
+      if not attempts then return false, 'deadline exceeded' end
+      ctx.ownershipWait = true
+    end
     local checked, complete = pcall(finished, ctx, mono)
     if not checked then return false, 'conductor error: ' .. tostring(complete) end
+    if ctx.ctl.failed then return false, ctx.ctl.failed end
     if complete then
-      if sys.mono() >= ctx.deadline then
+      if sys.mono() >= (ownershipDeadline or ctx.deadline) then
         ctx.frozen = true
         return false, 'deadline exceeded'
       end
       return true
     end
-    local ticked, tickError = pcall(ctx.ctl.tick, ctx.ctl, sys.now())
-    if not ticked then return false, 'conductor error: ' .. tostring(tickError) end
+    if ownershipDeadline and mono >= ownershipDeadline then return false, 'deadline exceeded' end
+    if not attempts then pastAttempts, pastOwnershipDeadline = ownershipTail(ctx, mono) end
+    local ticked, running, reason = pcall(ctx.ctl.tick, ctx.ctl, sys.now(), attempts)
+    if not ticked then return false, 'conductor error: ' .. tostring(running) end
     if ctx.ctl.failed then return false, ctx.ctl.failed end
-    sys.sleep(TICK_SECONDS)
+    if attempts and not running then return false, reason end
+    local wait = ownershipDeadline and math.min(TICK_SECONDS, ownershipDeadline - sys.mono()) or TICK_SECONDS
+    if wait > 0 then sys.sleep(wait) end
   end
 end
 
@@ -841,11 +880,12 @@ local function collectLogs(ctx, c)
   if not ok then ctx.out('could not collect logs for ' .. c.launch .. ': ' .. tostring(err)) end
 end
 
-local function lateNote(ctx, role, item)
+local function lateNote(ctx, role, item, lines)
   local parts = {}
   if item.lateMeta then parts[#parts + 1] = 'metadata' end
   if item.lateOutcome then parts[#parts + 1] = 'an outcome' end
-  if item.lateLines then parts[#parts + 1] = item.lateLines .. ' line(s)' end
+  local count = math.max(item.lateLines or 0, lines or 0)
+  if count > 0 then parts[#parts + 1] = count .. ' line(s)' end
   if #parts > 0 then
     ctx.rep:addNote(role .. ': ' .. table.concat(parts, ', ') .. ' of ' .. item.launch
       .. ' first appeared after the deadline and are not counted')
@@ -854,7 +894,7 @@ end
 
 local function launchResult(ctx, role, launch, directory, current)
   local item = ctx.launches[launch]
-  if current and ctx.frozen and item then
+  if current and ctx.frozen and not ctx.ownershipWait and item then
     local lines = {}
     for index, record in pairs(item.lines) do lines[#lines + 1] = {index = index, record = record} end
     table.sort(lines, function(a, b) return a.index < b.index end)
@@ -866,7 +906,7 @@ local function launchResult(ctx, role, launch, directory, current)
   local observed, cursor = item and item.lines or {}, item and item.cursor or 0
   local lateCount = 0
   local ok, records, meta, outcome, info = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, launch, directory, ctx.suite)
-  local late = current and ctx.deadline ~= nil and ctx.sys.mono() >= ctx.deadline
+  local late = current and afterDeadline(ctx)
   if not ok then
     ctx.out('could not read ' .. launch .. ': ' .. tostring(records))
     records, meta, outcome, info = {}, nil, nil, nil
@@ -909,7 +949,9 @@ local function launchResult(ctx, role, launch, directory, current)
     end
   end
   if late then
-    if lateCount > 0 then
+    if item then
+      lateNote(ctx, role, item, lateCount)
+    elseif lateCount > 0 then
       ctx.rep:addNote(role .. ': ' .. lateCount .. ' line(s) of ' .. launch
         .. ' first appeared after the deadline and are not counted')
     end

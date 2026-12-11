@@ -261,9 +261,9 @@ local function fixture(declaration, managed)
     dir=runDir, run='run1',invocation='i1',suite='demo',serverPort=30814,serverUnit='test-server',serverLog=log,
     clientsBin='clients',roles=f.roles,ownRoot=own,clientsHome=home,ownLauncherLog=dir .. '/own-launcher.log',
     primaryManaged=managed,primaryPort=ownPort}
-  function f:tick(delta)
+  function f:tick(delta, attempts)
     self.time = self.time + (delta or 0)
-    self.ctl:tick(sys.now())
+    return self.ctl:tick(sys.now(),attempts)
   end
   function f:boot(role)
     self.ctl:start(role)
@@ -415,11 +415,11 @@ local function failureTests()
       if fault == 'listener' then f.listeners = f.listeners .. listener(second,99)
       elseif fault == 'peer' then f.connections = f.connections .. pair(own and 10 or 20,99,second,52601)
       else
-        f.epoch = f.epoch + 400
-        f:tick(119.9)
+        f.epoch = f.epoch + 900
+        f:tick(599)
         assert(not f.ctl.failed)
       end
-      f:tick(fault == 'timeout' and 0.1 or 0)
+      f:tick(fault == 'timeout' and 1 or 0)
       if fault ~= 'timeout' then
         assert(not f.ctl.failed, role .. ' ' .. fault .. ': one foreign sample is not enough')
         f:tick(0)
@@ -839,6 +839,82 @@ local function linkTests()
   assert(f.ctl.failed,'an archive that cannot be written exclusively fails the run')
 end
 
+local function coldMapOwnershipTests()
+  for _, client in ipairs({
+    {role='first',port=4451,game=10,launcher=11},
+    {role='second',port=4447,game=20,launcher=21},
+  }) do
+    local function loading()
+      local f = fixture('{"first":"own","second":"extra"}',true)
+      f:boot(client.role)
+      f.listeners = f.listeners .. listener(client.port,client.launcher)
+      f:status(client.role,'joined','Guest',false)
+      f:tick()
+      return f
+    end
+
+    local f = loading()
+    f:tick(130)
+    assert(not f.ctl.failed,tostring(f.ctl.failed))
+    eq(f.ctl.clients[client.role].verified,false)
+    f.connections = f.connections .. pair(client.game,client.launcher,client.port,52110)
+    f:tick(1)
+    eq(f.ctl.clients[client.role].verified,true,'the late second-port connection is owned by the launcher')
+
+    f = loading()
+    f:tick(599)
+    assert(not f.ctl.failed,tostring(f.ctl.failed))
+    f:tick(1)
+    eq(f.ctl.failed,client.role .. ': second port connection timed out on port ' .. client.port)
+  end
+
+  local f = fixture()
+  f:boot('first')
+  f:status('first','joined','Ann',false)
+  f:tick()
+  f:tick(599)
+  f:status('first','joined','Ann',false,2)
+  f:tick(1)
+  assert(not f.ctl.failed,tostring(f.ctl.failed))
+  f:tick(599)
+  assert(not f.ctl.failed,tostring(f.ctl.failed))
+  f:tick(1)
+  eq(f.ctl.failed,'first: second port connection timed out on port 4445')
+end
+
+local function ownershipWaitTests()
+  local f = fixture()
+  f:boot('first')
+  f:joined('first','Ann')
+  local c = f.ctl.clients.first
+  local attempts = {first={launch=c.launch,attempt=c.attempt,completed=true}}
+  local request = f:kit('first'):append{kind='rejoin',role='first'}
+  f.listeners = f.listeners .. listener(4445,11)
+  f.connections = f.connections .. pair(10,11,4445,52110)
+  eq(f:tick(1,attempts),true)
+  eq(c.verified,true)
+  eq(f:box('first').heartbeat,f.epoch + f.time)
+  eq(f:box('first').startNow,false)
+  eq(f:box('first').requests[request],nil)
+  eq(f.calls['own-stop'],nil)
+
+  f:status('first','joined','Ann',false,2)
+  eq(f:tick(1,attempts),false)
+  eq(c.attempt,1,'an ownership wait cannot switch to a new join attempt')
+
+  f = fixture()
+  f:boot('first')
+  f:joined('first','Ann')
+  c = f.ctl.clients.first
+  attempts = {first={launch=c.launch,attempt=c.attempt,completed=true}}
+  f.listeners = f.listeners .. listener(4445,11)
+  f.connections = f.connections .. pair(10,11,4445,52110)
+  f.connectionLookupSeconds = 2
+  local ok, failure = f:tick(599,attempts)
+  eq(ok,false,'ownership first proven after this attempt expires cannot pass')
+  eq(failure,'first: second port connection timed out on port 4445')
+end
+
 local function ownerSampleTests()
   local function ready()
     local f = fixture()
@@ -863,10 +939,10 @@ local function ownerSampleTests()
 
   f = ready()
   f.connections = f.connections .. game .. queued
-  f:tick(119)
+  f:tick(599)
   assert(not f.ctl.failed)
-  f:tick(2)
-  assert(f.ctl.failed and f.ctl.failed:find('timed out',1,true),'the 120 s window still ends it')
+  f:tick(1)
+  assert(f.ctl.failed and f.ctl.failed:find('timed out',1,true),'an unowned peer never verifies')
 
   f = ready()
   good = f.connections
@@ -892,8 +968,8 @@ local function queryErrorTests()
   f:tick(1)
   f:tick(1)
   assert(not f.ctl.failed,'failed queries are not foreign owners: ' .. tostring(f.ctl.failed))
-  f:tick(100)
-  assert(not f.ctl.failed,'still inside the 120 s window: ' .. tostring(f.ctl.failed))
+  f:tick(200)
+  assert(not f.ctl.failed,'still inside the initial connection window: ' .. tostring(f.ctl.failed))
   f.failSs = false
   f.connections = f.connections .. pair(10,11,4445,52110)
   f:tick(1)
@@ -904,8 +980,9 @@ local function queryErrorTests()
   f:joined('first','Ann')
   f.listeners = f.listeners .. listener(4445,11)
   f.failSs = true
+  f:tick(599)
+  assert(not f.ctl.failed,tostring(f.ctl.failed))
   f:tick(1)
-  f:tick(125)
   assert(f.ctl.failed and f.ctl.failed:find('timed out',1,true),'the window still ends it: ' .. tostring(f.ctl.failed))
 end
 
@@ -1154,6 +1231,8 @@ local ok, err = xpcall(function()
   barrierTests()
   captureTests()
   linkTests()
+  coldMapOwnershipTests()
+  ownershipWaitTests()
   ownerSampleTests()
   queryErrorTests()
   gameCaptureTest()
