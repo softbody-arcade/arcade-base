@@ -284,7 +284,9 @@ fresh_home=$tmp/fresh-home
 mkdir "$fresh_home"
 ARCADE_PASSWD_HOME=$fresh_home "$clients" primary-prepare --port 4450
 [[ ! -e $fresh_home/.local ]]
-[[ $(cat "$primary/current/.arcade-client") == primary && ! -e $primary/current/settings/beammp/config.json ]]
+[[ $(cat "$primary/current/.arcade-client") == primary ]]
+[[ -d $primary/current/settings/BeamMP && ! -e $primary/current/settings/BeamMP/config.json ]]
+[[ ! -e $primary/current/settings/beammp/config.json ]]
 jq -e '.launcherPort == 4450 and .launcherIp == "127.0.0.1" and .enableMcp == true' "$primary_game" >/dev/null
 for dir in "$primary_account" "$primary_guest"; do
   jq -e '.Port == 4450 and .CachingDirectory == "./Resources"' "$dir/Launcher.cfg" >/dev/null
@@ -293,7 +295,6 @@ printf '%s\n' '{"ordinary":true}' > "$production/current/settings/settings.json"
 mkdir -p "$ARCADE_PASSWD_HOME/.local/share/BeamMP-Launcher"
 printf 'ordinary account sentinel\n' > "$ARCADE_PASSWD_HOME/.local/share/BeamMP-Launcher/key"
 printf 'managed account sentinel\n' > "$primary_account/key"
-mkdir -p "$primary/current/settings/BeamMP"
 printf '%s\n' '{"tos":true}' > "$primary/current/settings/BeamMP/config.json"
 jq '.testSetting = 42' "$primary_game" > "$tmp/game"
 cp "$tmp/game" "$primary_game"

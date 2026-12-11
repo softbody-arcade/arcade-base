@@ -86,7 +86,7 @@ primary_prepare() (
   check_tree "$root" create
   check_file "$game"
   check_file "$marker"
-  ensure_dir "$settings"
+  ensure_dir "$settings/BeamMP"
   ensure_dir "$root/launcher/guest"
   rm -f -- "$marker"
   replace_file "$game" game_settings "$game" "$launcher" 127.0.0.1
