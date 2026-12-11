@@ -92,7 +92,7 @@ if [[ -n ${MANAGED_SCENARIO:-} ]]; then
     [[ $MANAGED_SCENARIO != timeout ]] || exit 0
     printf '%s %s BeamNG.drive.x6\n' "$game" "$pid" >> "$WORLD/processes"
     printf '/test/%s.service\n' "$unit" > "$WORLD/group-$game"
-    profile=${command_args[2]}/current launch=${command_args[4]}
+    profile=${command_args[2]} launch=${command_args[4]}
     [[ $MANAGED_SCENARIO != wrong-profile ]] || profile="$ARCADE_OWN_USER"
     [[ $MANAGED_SCENARIO != wrong-launch ]] || launch=wrong
     game_exe=$BEAMNG_GAME_DIR/BinLinux/BeamNG.drive.x64

@@ -853,7 +853,7 @@ primary_game() {
         launch_count=$((launch_count + 1))
         i=$((i + 1)) ;;
       -userpath)
-        [[ ${read_args_words[i+1]-} == "$root/current" ]] || return 1
+        [[ ${read_args_words[i+1]-} == "$root" ]] || return 1
         profile_count=$((profile_count + 1))
         i=$((i + 1)) ;;
     esac

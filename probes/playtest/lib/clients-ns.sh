@@ -135,7 +135,7 @@ case $stage in
       game=${game_override:-$(discover_game)}
       [[ -n $game ]] || exit 1
       cd -- "${game%/*}" || refuse "$game" 'missing game folder'
-      exec "$game" -nosteam -mcpport "$port" -arcadeLaunch "$argument" -userpath "$root/current"
+      exec "$game" -nosteam -mcpport "$port" -arcadeLaunch "$argument" -userpath "$root"
     fi
     game_dir=${BEAMNG_GAME_DIR:-$(account_home)/.local/share/Steam/steamapps/common/BeamNG.drive}
     game=${game_override:-$game_dir/BinLinux/BeamNG.drive.x64}

@@ -238,12 +238,17 @@ STUB
     cat > "$fresh_game/BeamNG.drive.x64" <<'STUB'
 #!/usr/bin/env bash
 set -eu
-[[ -f asset ]] && printf '%s\n' "$@" > "$RAN"
+test -f asset
+printf '%s\n' "$@" > "$RAN"
+profile=${@: -1}/current
+mkdir -p "$profile"
+printf 'managed game log\n' > "$profile/beamng.log"
 STUB
     chmod +x "$fresh_game/BeamNG.drive.x64"
     (unset ARCADE_UNSHARE ARCADE_MOUNT ARCADE_GAME; ARCADE_PASSWD_HOME=$fresh BEAMNG_GAME_DIR="${fresh_game%/*}" \
       "$ns" game "$fresh_clients/primary" 29292 L1)
-    [[ $(cat "$ran") == $'-nosteam\n-mcpport\n29292\n-arcadeLaunch\nL1\n-userpath\n'"$fresh_clients/primary/current" ]]
+    [[ $(cat "$ran") == $'-nosteam\n-mcpport\n29292\n-arcadeLaunch\nL1\n-userpath\n'"$fresh_clients/primary" ]]
+    grep -Fxq 'managed game log' "$fresh_clients/primary/current/beamng.log"
     ARCADE_PASSWD_HOME=$fresh ARCADE_CLIENTS_HOME="$fresh_clients" "$clients" create slot1 1 >/dev/null 2>&1
     (unset ARCADE_UNSHARE ARCADE_MOUNT; ARCADE_PASSWD_HOME=$fresh \
       "$ns" launcher "$fresh_clients/slot1" 4446)
