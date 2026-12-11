@@ -120,6 +120,7 @@ local function fixture(declaration, managed)
       if f.failSs then return false,'ss: failed' end
       if argv[2] == '-ltunpH' then return true,f.listeners end
       eq(argv[2], '-tnpH')
+      f.time = f.time + (f.connectionLookupSeconds or 0)
       return true,f.connections
     elseif argv[1] == 'systemctl' then
       assert(argv[#argv] == 'test-server')
@@ -1011,9 +1012,11 @@ local function round4Tests()
     f.connections = foreign
     f:tick()
     f.connections = good .. pair(10,11,4445,52110)
+    f.connectionLookupSeconds = 2
+    local expectedClearance = f.time + 3 + f.connectionLookupSeconds
     f:tick(3)
     eq(f.ctl.clients.first.badSamples,0)
-    assert(type(f.ctl.clients.first.clearedAt) == 'number','clearedAt is recorded when a pending sample clears')
+    eq(f.ctl.clients.first.clearedAt,expectedClearance)
   end)
 
   case('an unowned listener row leaves the pending foreign sample', function()
