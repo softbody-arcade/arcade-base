@@ -8,7 +8,7 @@ local status = {phase='idle', attempt=1, player='', session=false, part='none', 
 local req, box, null
 local initialized, dirty, ended = false, false, false
 local phaseAt, nextRetry, lastFps, frameCount, frameTime
-local authMode, consentAccepted, nextConsentCheck
+local authMode, consentAccepted, nextConsentCheck, consentOpened
 local triedLogin, joinRequested = false, false
 local handoff, handoffPoll, handoffRevoked = false, nil, false
 local sessionMatched, pumpRevoked, leftWhileFailed = false, false, false
@@ -63,7 +63,8 @@ local function initialize()
   initialized = true
   local raw = readFile(joinPath)
   if not raw then return end
-  null = jsonDecode('null')
+  local marker = jsonDecode('{"value":null}')
+  null = type(marker) == 'table' and marker.value or nil
   local value = jsonDecode(raw)
   req = type(value) == 'table' and value or {}
   for _, field in ipairs({'suite', 'invocation', 'resumeAt'}) do
@@ -87,11 +88,10 @@ local function initialize()
   nextRetry = phaseAt
 end
 
-local function firstDriveVisible()
+local function currentRoute()
   local router = extensions.ui_router
   local current = router and router.getCurrent and router.getCurrent()
-  local route = current and current.request and current.request.name
-  return type(route) == 'string' and (route == 'firstDrive' or route:match('^firstDrive%.') ~= nil)
+  return current and current.request and current.request.name
 end
 
 local function waitForPlayer(t, name, detail)
@@ -104,8 +104,10 @@ local function onboarding(t, net)
   if not req.managed then return end
   if status.phase ~= 'waitLauncher' and status.phase ~= 'login' and status.phase ~= 'waitGo'
     and status.phase ~= 'firstDrive' and status.phase ~= 'consent' then return end
-  if firstDriveVisible() then
-    return waitForPlayer(t, 'firstDrive', 'Complete or skip BeamNG First Drive in the playtest window.')
+  local route = currentRoute()
+  if type(route) == 'string' and
+    (route == 'firstDrive' or route:match('^firstDrive%.') or route == 'onboarding' or route == 'legal.onlineFeatures') then
+    return waitForPlayer(t, 'firstDrive', 'Complete or skip BeamNG First Drive and its setup prompts in the playtest window.')
   end
   if status.phase == 'firstDrive' then phase('waitLauncher'); nextRetry = t end
   if net and net.isLauncherConnected() and consentAccepted ~= true then
@@ -120,7 +122,13 @@ local function onboarding(t, net)
     end
   end
   if consentAccepted == false then
-    return waitForPlayer(t, 'consent', 'Open Multiplayer in the playtest window and review the BeamMP terms and rules.')
+    local router, routes = extensions.ui_router, extensions.ui_router_routeManager
+    if route == 'menu' and not consentOpened and router and router.navigate and
+      routes and routes.getRoute and routes.getRoute('menu.beammp') then
+      consentOpened = true
+      pcall(router.navigate, 'menu.beammp', {})
+    end
+    return waitForPlayer(t, 'consent', 'Review the terms and rules in the BeamMP menu of the playtest window.')
   end
   if status.phase == 'consent' then phase('waitLauncher'); nextRetry = t end
 end

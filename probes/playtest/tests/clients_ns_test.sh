@@ -239,6 +239,7 @@ STUB
 #!/usr/bin/env bash
 set -eu
 test -f asset
+test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/dev/null
 printf '%s\n' "$@" > "$RAN"
 profile=${@: -1}/current
 mkdir -p "$profile"

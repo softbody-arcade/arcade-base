@@ -24,7 +24,8 @@ local function client(kind)
     return tostring(#encoded)
   end
   jsonDecode = function(s)
-    if s == 'null' then return null end
+    assert(s ~= 'null', 'BeamNG reads null only inside a JSON object or array')
+    if s == '{"value":null}' then return {value=null} end
     return copy(encoded[tonumber(s or '')])
   end
   readFile = function(p) return c.files[p] end
@@ -191,6 +192,15 @@ assert(c:record('status').detail:find('First Drive',1,true) and c.logins==0)
 
 c=primary('guest'); c:start(); c:untilPhase('consent'); c:go()
 assert(c.logins==0 and #c.joins==0 and c:record('status').detail:find('terms',1,true))
+c.beammpConfig={tos=true}; c:frame(1); c:untilPhase('login'); assert(c.logins==1)
+
+c=primary('guest'); c.route='legal.onlineFeatures'
+local opened = 0
+extensions.ui_router_routeManager={getRoute=function(name) return name == 'menu.beammp' and {} or nil end}
+extensions.ui_router.navigate=function(name) assert(name=='menu.beammp'); opened=opened+1 end
+c:start(); c:untilPhase('firstDrive'); assert(opened==0)
+c.route='menu'; c:frame(1); c:untilPhase('consent')
+c:frame(1); assert(opened==1 and c.logins==0, 'open the BeamMP menu once and wait for consent')
 c.beammpConfig={tos=true}; c:frame(1); c:untilPhase('login'); assert(c.logins==1)
 
 c=primary('guest'); MPConfig.getConfig=nil; c:start(); c:go()
