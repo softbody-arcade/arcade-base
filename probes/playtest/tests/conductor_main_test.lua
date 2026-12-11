@@ -1025,11 +1025,11 @@ local function archivedTieTests()
     self:putLines('b',{{at=2,kind='note'},{at=2,kind='note'}},{invocation='another-run'})
     line(self,'b','B4')
     self:restart('b')
-    line(self,'a','pending-third-line')
+    line(self,'a','pending_third_line')
     self:putLines('a',{{at=2,kind='note'}},{invocation='another-run'})
     line(self,'a','A5')
     local launch = self:launch('a')
-    self.lineBuffers[launch] = self.lineBuffers[launch]:gsub('pending-third-line','A3',1)
+    self.lineBuffers[launch] = self.lineBuffers[launch]:gsub('pending_third_line','A3',1)
     write(self:protocol('a') .. '/demo.lines.jsonl',self.lineBuffers[launch])
     self:restart('a')
   end)
@@ -1041,7 +1041,7 @@ local function archivedTieTests()
   eq(w:go(),0)
   local text,offset = w:reportText(),1
   for _, name in ipairs({'A1','B1','A2','A3','A5','B4'}) do
-    offset = assert(text:find('NOTE ' .. name,offset,true))
+    offset = assert(text:find('NOTE ' .. name,offset,true),'tied row missing or out of order: ' .. name)
   end
 end
 
