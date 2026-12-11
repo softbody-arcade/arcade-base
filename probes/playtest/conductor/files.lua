@@ -6,7 +6,10 @@ ffi.cdef[[
 int openat(int dir, const char *path, int flags, ...);
 int mkdirat(int dir, const char *path, unsigned int mode);
 int unlinkat(int dir, const char *path, int flags);
+int symlinkat(const char *target, int dir, const char *path);
+long readlinkat(int dir, const char *path, char *buf, unsigned long size);
 int renameat(int srcdir, const char *src, int destdir, const char *dest);
+int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags);
 long write(int fd, const void *buf, unsigned long size);
 int close(int fd);
 int getpid(void);
@@ -27,13 +30,14 @@ int statx(int dir, const char *path, int flags, unsigned int mask, struct arcade
 local M, C = {}, ffi.C
 local CWD, NOFOLLOW_STAT = -100, 0x100
 local DIRECTORY, NOFOLLOW, CLOEXEC = 0x10000, 0x20000, 0x80000
-local WRONLY, CREAT, EXCL = 1, 0x40, 0x80
-local ENOENT, EINTR, EEXIST = 2, 4, 17
+local WRONLY, CREAT, EXCL, NONBLOCK = 1, 0x40, 0x80, 0x800
+local ENOENT, EINTR, EEXIST, ENOTDIR, EINVAL, ELOOP = 2, 4, 17, 20, 22, 40
 local TYPE, NLINK, INO = 1, 4, 0x100
 local EMPTY_PATH, REMOVEDIR, ENOTEMPTY = 0x1000, 0x200, 39
 local dirFlags = bit.bor(DIRECTORY, NOFOLLOW, CLOEXEC)
 local tempFlags = bit.bor(WRONLY, CREAT, EXCL, NOFOLLOW, CLOEXEC)
 local newFlags = tempFlags
+local readFlags = bit.bor(NOFOLLOW, CLOEXEC, NONBLOCK)
 local privateFile = ffi.new('unsigned int', 384)
 
 local function check(result, path)
@@ -49,11 +53,15 @@ end
 
 local function withDirs(fn)
   local fds = {}
-  local function openDir(parent, name, create)
+  local function openDir(parent, name, create, optional)
     local fd = C.openat(parent, name, dirFlags)
     if fd < 0 and ffi.errno() == ENOENT and create then
       if C.mkdirat(parent, name, 448) < 0 and ffi.errno() ~= EEXIST then check(-1, name) end
       fd = C.openat(parent, name, dirFlags)
+    end
+    if fd < 0 and optional then
+      local err = ffi.errno()
+      if err == ENOENT or err == ENOTDIR or err == ELOOP then return end
     end
     fds[#fds + 1] = check(fd, name)
     return fd
@@ -64,11 +72,12 @@ local function withDirs(fn)
   return result
 end
 
-local function walk(openDir, path)
+local function walk(openDir, path, optional)
   assert(path ~= '' and not path:find('\0', 1, true), 'invalid directory path')
   local fd = openDir(CWD, path:sub(1, 1) == '/' and '/' or '.')
   for part in path:gmatch('[^/]+') do
-    if part ~= '.' then fd = openDir(fd, component(part)) end
+    if part ~= '.' then fd = openDir(fd, component(part), false, optional) end
+    if not fd then return end
   end
   return fd
 end
@@ -99,15 +108,17 @@ local function closeChecked(fd, label)
   return true
 end
 
-local function replace(dir, name, text)
+local function replace(dir, name, text, exclusive)
   assert(type(text) == 'string', 'expected file contents')
   local temp = name .. '.tmp.' .. C.getpid() .. '.' .. math.random(0, 0x7fffffff)
   local fd = check(C.openat(dir, temp, tempFlags, privateFile), temp)
   local ok, err = pcall(writeAll, fd, text, temp)
   local closed, closeError = closeChecked(fd, temp)
   if not closed and ok then ok, err = false, closeError end
-  if ok and C.renameat(dir, temp, dir, name) < 0 then
-    ok, err = false, name .. ': ' .. ffi.string(C.strerror(ffi.errno()))
+  if ok then
+    local result
+    if exclusive then result = C.renameat2(dir,temp,dir,name,1) else result = C.renameat(dir,temp,dir,name) end
+    if result < 0 then ok, err = false, name .. ': ' .. ffi.string(C.strerror(ffi.errno())) end
   end
   if not ok then
     C.unlinkat(dir, temp, 0)
@@ -116,12 +127,12 @@ local function replace(dir, name, text)
   return true
 end
 
-function M.writeAtomic(path, text)
+function M.writeAtomic(path, text, exclusive)
   local parent, name = path:match('^(.*)/([^/]*)$')
   if not parent then parent, name = '.', path elseif parent == '' then parent = '/' end
   component(name)
   return withDirs(function(openDir)
-    return replace(walk(openDir, parent), name, text)
+    return replace(walk(openDir, parent), name, text, exclusive)
   end)
 end
 
@@ -168,6 +179,136 @@ local function idOf(fd)
   check(C.statx(fd, '', EMPTY_PATH, bit.bor(TYPE, INO), info), 'capture folder')
   local ino = tostring(info[0].ino):gsub('U?LL$', '')
   return ('%d:%d:%s'):format(tonumber(info[0].devMajor), tonumber(info[0].devMinor), ino)
+end
+
+function M.reportDirectory(path)
+  return withDirs(function(openDir) return idOf(walk(openDir,path)) end)
+end
+
+local function reportFile(dir, name, limit)
+  local fd = C.openat(dir, name, readFlags)
+  if fd < 0 then
+    local err = ffi.errno()
+    if err == ENOENT then return end
+    if err == ELOOP then return false end
+    check(fd, name)
+  end
+  local ok, data = pcall(function()
+    local info = ffi.new('struct arcade_statx[1]')
+    check(C.statx(fd, '', EMPTY_PATH, bit.bor(TYPE, NLINK), info), name)
+    if bit.band(info[0].mode, 0xf000) ~= 0x8000 or info[0].nlink ~= 1 then return false end
+    local file = assert(io.open('/proc/self/fd/' .. fd, 'rb'))
+    local text, err = file:read(limit or '*a')
+    assert(file:close())
+    assert(not err, err)
+    return text or ''
+  end)
+  C.close(fd)
+  if not ok then error(data, 2) end
+  return data
+end
+
+local function storageName(claim) return '.report-' .. component(claim.key) end
+local function reportTarget(claim) return storageName(claim) .. '/report.txt' end
+local function ownerContents(claim) return claim.run .. '\n' .. claim.key end
+
+local function publicReport(dir, target)
+  local size = #target + 1
+  local link = ffi.new('char[?]', size)
+  local count = C.readlinkat(dir, 'report.txt', link, size)
+  if count < 0 then
+    local err = ffi.errno()
+    if err == ENOENT then return nil end
+    if err == EINVAL then return false end
+    check(count, 'read report.txt')
+  end
+  return count == #target and ffi.string(link, count) == target
+end
+
+local function withReport(claim, claiming, fn)
+  return withDirs(function(openDir)
+    local dir = walk(openDir, claim.dir, true)
+    if not dir or idOf(dir) ~= claim.identity then return end
+    if not claiming and reportFile(dir, '.report-owner') ~= ownerContents(claim) then return end
+    return fn(dir, openDir)
+  end)
+end
+
+local function reportHeader(claim) return 'Run: ' .. claim.run .. '\n' end
+
+local function forRun(text, claim)
+  local header = reportHeader(claim)
+  return type(text) == 'string' and text:sub(1, #header) == header
+end
+
+function M.claimReport(claim)
+  return assert(withReport(claim, true, function(dir)
+    assert(publicReport(dir, reportTarget(claim)) == nil, 'destination already contains a report')
+    return replace(dir, '.report-owner', ownerContents(claim), true)
+  end), 'report directory was replaced')
+end
+
+function M.stageReport(claim, name, text)
+  assert(forRun(text, claim), 'report does not identify its run')
+  return assert(withReport(claim, false, function(dir, openDir)
+    local initial = name == 'report.txt'
+    local target = reportTarget(claim)
+    if initial then assert(publicReport(dir, target) == nil, 'destination already contains a report') end
+    local storage = openDir(dir, storageName(claim), initial)
+    replace(storage, component(name), text, true)
+    if initial then check(C.symlinkat(target, dir, 'report.txt'), 'publish initial report') end
+    return true
+  end), 'report claim was lost')
+end
+
+function M.reportPublication(claim, original)
+  return withReport(claim, false, function(dir, openDir)
+    local storage = openDir(dir, storageName(claim), false, true)
+    local text
+    if storage then text = reportFile(storage, 'report.txt', #original + 1) end
+    if text ~= nil and not forRun(text, claim) then return end
+    local public = publicReport(dir, reportTarget(claim))
+    if text == nil or text == original then return public == false and 'detached' or 'pending' end
+    return public == nil and 'unlinked' or 'final'
+  end)
+end
+
+function M.reportLocation(claim)
+  return withReport(claim, false, function(dir, openDir)
+    local storage = openDir(dir, storageName(claim), false, true)
+    if not storage or reportFile(storage, 'report.txt', #reportHeader(claim)) ~= reportHeader(claim) then return end
+    local target = reportTarget(claim)
+    if publicReport(dir, target) then return 'report.txt' end
+    return target
+  end)
+end
+
+function M.restoreReport(claim, original, text)
+  assert(forRun(text, claim), 'report does not identify its run')
+  return assert(withReport(claim, false, function(dir, openDir)
+    local storage = openDir(dir, storageName(claim), true)
+    local current = reportFile(storage, 'report.txt')
+    if current == nil or current == original then
+      replace(storage, 'report.txt', text, current == nil)
+    else
+      assert(forRun(current, claim), 'retained report does not identify its run')
+    end
+    local target = reportTarget(claim)
+    if publicReport(dir, target) == nil and C.symlinkat(target, dir, 'report.txt') < 0
+      and ffi.errno() ~= EEXIST then check(-1, 'restore report link') end
+    return true
+  end), 'report claim was lost')
+end
+
+function M.publishReport(claim, original, candidate)
+  return assert(withReport(claim, false, function(dir, openDir)
+    local storage = openDir(dir, storageName(claim))
+    assert(reportFile(storage, 'report.txt') == original, 'provisional report was replaced')
+    assert(reportFile(storage, 'report.candidate') == candidate, 'report candidate was replaced')
+    assert(publicReport(dir, reportTarget(claim)), 'public report entry changed')
+    check(C.renameat(storage, 'report.candidate', storage, 'report.txt'), 'publish report')
+    return true
+  end), 'report claim was lost')
 end
 
 local function captureParent(openDir, root, create)
