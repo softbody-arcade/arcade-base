@@ -2,7 +2,7 @@ local json = require('json')
 local M = {}
 
 function M.parse(text, maxExtra)
-  if text == nil then return {{role='you', kind='own', late=false, start='synced', name='own'}} end
+  if text == nil then return {{role='you', kind='own', auth='account', late=false, start='synced', name='own'}} end
   local declaration, err = json.decode(text)
   if type(declaration) ~= 'table' or declaration == json.null or getmetatable(declaration) then
     return nil, err or 'expected a role declaration object'
@@ -18,7 +18,11 @@ function M.parse(text, maxExtra)
     if options.start ~= nil and (type(options.start) ~= 'string' or options.start == '') then
       return nil, name .. ': invalid start point'
     end
-    result[#result + 1] = {role=name, kind=options.kind, late=options.late or false, start=options.start or 'synced'}
+    local auth = options.auth
+    if auth == nil then auth = options.kind == 'own' and 'account' or 'guest' end
+    if auth ~= 'guest' and auth ~= 'account' then return nil, name .. ': expected guest or account authentication' end
+    if options.kind == 'extra' and auth ~= 'guest' then return nil, name .. ': extra roles require guest authentication' end
+    result[#result + 1] = {role=name, kind=options.kind, auth=auth, late=options.late or false, start=options.start or 'synced'}
   end
   table.sort(result, function(a,b) return a.role < b.role end)
   for _, role in ipairs(result) do

@@ -30,10 +30,16 @@ own_user() {
   printf '%s\n' "${ARCADE_OWN_USER:-$production/current}"
 }
 
-own_launcher_log() {
+own_launcher_dir() {
   local home
   home=$(account_home) || exit 1
-  printf '%s/.local/share/BeamMP-Launcher/Launcher.log\n' "$home"
+  printf '%s/.local/share/BeamMP-Launcher\n' "$home"
+}
+
+own_launcher_log() {
+  local dir
+  dir=$(own_launcher_dir) || exit 1
+  printf '%s/Launcher.log\n' "$dir"
 }
 
 if [[ ${ARCADE_TEST_MODE:-} == 1 ]] && declare -F arcade_signal >/dev/null; then
@@ -88,9 +94,13 @@ declare -A protected_ids=()
 protection_loaded=false
 
 load_protection() {
-  local production own path resolved ids id
+  local production launcher own path resolved ids id
   production=$(protected_root) || exit 1
-  local paths=("$production")
+  launcher=$(own_launcher_dir) || exit 1
+  local paths=("$production" "$launcher")
+  if [[ ${XDG_DATA_HOME:-} == /* ]]; then
+    paths+=("$XDG_DATA_HOME/BeamMP-Launcher" "$XDG_DATA_HOME/BeamNG/BeamNG.drive")
+  fi
   for own in "$production/current" "${ARCADE_OWN_USER:-$production/current}"; do
     IFS= read -r -d '' resolved < <(realpath -mz -- "$own/..") || refuse "$own" 'cannot resolve own folder'
     paths+=("$resolved")
@@ -135,18 +145,32 @@ check_destination() {
   fi
 }
 
+check_launcher_config() {
+  local cfg=$1
+  if [[ ${2:-} == create && ! -e $cfg ]]; then return 0; fi
+  [[ -f $cfg ]] && jq -es 'length == 1 and .[0].CachingDirectory == "./Resources"' "$cfg" >/dev/null ||
+    refuse "$cfg" 'expected CachingDirectory ./Resources'
+}
+
+check_mounts() {
+  local root=$1 reason=$2 mounts encoded target
+  mounts=$(findmnt -rn -o TARGET) || refuse "$root" 'cannot inspect mount table'
+  while IFS= read -r encoded; do
+    printf -v target '%b' "$encoded"
+    if [[ $target == "$root"/* || $target == "$root" && ${3:-} != descendants ]]; then
+      refuse "$target" "$reason"
+    fi
+  done <<< "$mounts"
+}
+
 check_tree() {
-  local root protected mounts encoded target bad cfg
+  local root protected bad
   check_destination "$1"
   IFS= read -r -d '' root < <(realpath -msz -- "$1") || refuse "$1" 'cannot resolve client folder'
   for protected in "${protected_dirs[@]}"; do
     [[ $root != / && $protected != "$root"/* ]] || refuse "$root" 'contains a protected folder'
   done
-  mounts=$(findmnt -rn -o TARGET) || refuse "$root" 'cannot inspect mount table'
-  while IFS= read -r encoded; do
-    printf -v target '%b' "$encoded"
-    [[ $target != "$root" && $target != "$root"/* ]] || refuse "$target" 'mount in client folder'
-  done <<< "$mounts"
+  check_mounts "$root" 'mount in client folder'
   if [[ ! -e $root ]]; then
     [[ ${2:-} == create ]] || refuse "$root" 'missing client folder'
     return 0
@@ -156,8 +180,6 @@ check_tree() {
   cef=$(printf '%s' "$root" | sed 's/[][*?\\]/\\&/g')/current/temp/html/cef_*
   bad=$(find "$root" \( \( -type l ! \( \( -path "$cef/SingletonLock" -o -path "$cef/SingletonSocket" -o -path "$cef/SingletonCookie" \) ! -path "$cef/*/*" \) \) -o \( -type f -links +1 \) \) -printf '%p.' -quit) || refuse "$root" 'cannot inspect client tree'
   [[ -z $bad ]] || refuse "${bad%.}" 'symbolic link or multiple hard links'
-  cfg=$root/launcher/Launcher.cfg
-  if [[ ${2:-} == create && ! -e $cfg ]]; then return 0; fi
-  [[ -f $cfg ]] && jq -es 'length == 1 and .[0].CachingDirectory == "./Resources"' "$cfg" >/dev/null ||
-    refuse "$cfg" 'expected CachingDirectory ./Resources'
+  check_launcher_config "$root/launcher/Launcher.cfg" "${2:-}"
+  if [[ ${root##*/} == primary ]]; then check_launcher_config "$root/launcher/guest/Launcher.cfg" "${2:-}"; fi
 }

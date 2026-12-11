@@ -17,7 +17,11 @@ sha=0123456789abcdef0123456789abcdef01234567
 
 cat > "$base/probes/playtest/clients" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$CLIENTS_LOG"
+if [[ $1 == own-stop ]]; then
+  printf '%s\n' "$*" >> "$CLIENTS_LOG"
+else
+  exec "$REPO_ROOT/probes/playtest/clients" "$@"
+fi
 STUB
 chmod +x "$base/probes/playtest/clients"
 
@@ -44,14 +48,34 @@ if arg[1] == '--recover' or mode == 'hold' then
   local protocol = root .. '/settings/arcade-playtest'
   assert(sys.run({'mkdir', '-p', protocol, root .. '/launch'}))
   journal:record('run', {mode = 'suite', suite = 'demo', report = report, commit = 'abc'})
+  local launch = run .. '-driver-1'
+  local prefix = 'arcade-playtest-' .. launch .. '-primary-'
+  local owner = '0123456789abcdef01234567'
+  for _, part in ipairs({'launcher','game'}) do
+    journal:record('unit', {type = 'primary', name = prefix .. part .. '.service', launch = launch, owner = owner, part = part})
+  end
+  for serial, part in ipairs({'launcher','game'}) do
+    local collision = run .. '-driver-' .. (serial + 1)
+    journal:record('unit', {type = 'primary', name = 'arcade-playtest-' .. collision .. '-primary-' .. part .. '.service',
+      launch = collision, owner = owner, part = part})
+  end
+  for _, part in ipairs({'launcher','game'}) do
+    journal:record('unit', 'arcade-playtest-' .. run .. '-driver-4-primary-' .. part .. '.service')
+  end
   journal:record('unit', 'arcade-playtest-' .. run .. '-slot1-game.service')
-  journal:record('client', {role = 'guest', name = 'slot1', launch = run .. '-guest-1', dir = root .. '/launch', root = root})
+  local launcherLog = root .. '/Launcher.log'
+  journal:record('client', {role = 'driver', name = 'own', launch = launch, dir = root .. '/launch', root = root,
+    launcherLog = launcherLog, launcherLogOffset = 4, gamePid = 6000, gameStart = 1000, launcherPid = 5000, launcherStart = 2000})
+  files.writeAtomic(launcherLog, 'old\nmanaged launcher during run\n')
+  files.writeAtomic(root .. '/beamng.log', 'launch ' .. launch .. '\nmanaged game during run\n')
   for _, name in ipairs({'join.json', 'mailbox.json'}) do
-    files.writeAtomic(protocol .. '/' .. name, require('json').encode({run = run, launch = run .. '-guest-1'}))
+    local current = require('json').encode({run = run, launch = launch})
+    if name == 'mailbox.json' then current = require('json').encode({run = 'later', launch = 'later-driver-1'}) end
+    files.writeAtomic(protocol .. '/' .. name, current)
     journal:record('file', protocol .. '/' .. name)
     journal:record('created', protocol .. '/' .. name)
   end
-  local line = require('json').encode({run = run, launch = run .. '-guest-1', invocation = run, at = 1800000000,
+  local line = require('json').encode({run = run, launch = launch, invocation = run, at = 1800000000,
     kind = 'pass', name = 'before the kill'})
   files.writeAtomic(protocol .. '/demo.lines.jsonl', line .. '\n')
   files.writeAtomic(os.getenv('STUB_DIR') .. '/run.id', run)
@@ -90,7 +114,21 @@ exit "${STUB_EXIT:-0}"
 STUB
 cat > "$tmp/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+if [[ $2 == show ]]; then
+  unit=${@: -1}
+  run=$(<"$STUB_DIR/run.id")
+  printf 'LoadState=loaded\nTransient=yes\n'
+  printf 'BindsTo=arcade-playtest-%s.service\n' "$run"
+  if [[ $unit == "arcade-playtest-$run-driver-1-primary-"* ]]; then
+    printf 'Description=Arcade playtest primary 0123456789abcdef01234567\n'
+  else
+    printf 'Description=Unrelated systemd service\n'
+  fi
+elif [[ $2 == stop ]]; then
+  printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+else
+  exit 1
+fi
 STUB
 chmod +x "$tmp/sysbin/systemd-run" "$tmp/bin/systemctl"
 export SYSTEMD_RUN_ARGS=$tmp/systemd-run.args SYSTEMCTL_LOG=$tmp/systemctl.log
@@ -130,6 +168,18 @@ refuse_with() {
 
 invoke "${valid[@]}" || fail 'the valid call was refused'
 [[ -e $ADAPTER_LOG ]] || fail 'the valid call did not reach the adapter'
+
+managed=(suite --managed-server --suite demo --checkout "$co" --keep "$co/.playtest/keep" --report "$co/.playtest/rep"
+  --server-port 30814 --server-log "$co/.playtest/server.log" --stage "$co/scripts/server")
+invoke "${managed[@]}" || fail 'managed suite was refused'
+managed_run=$(sed -n 's/^arg=\(demo-[0-9]\{8\}-[0-9]\{6\}-[0-9a-f]\{6\}\)$/\1/p' "$ADAPTER_LOG" | sort -u)
+[[ -n $managed_run ]] || fail 'managed suite did not generate a run ID'
+grep -Fxq 'arg=--managed-server' "$ADAPTER_LOG" || fail 'the managed flag did not reach the conductor'
+grep -Fxq "arg=arcade-$managed_run-server.service" "$ADAPTER_LOG" || fail 'the managed unit did not derive from the run ID'
+expect_refusal "${managed[@]}" --server-unit test-server
+expect_refusal "${managed[@]}" --managed-server
+expect_refusal sign-in --checkout "$co" --managed-server
+expect_refusal game --checkout "$co" --managed-server --server-port 30814 --server-log "$co/.playtest/server.log"
 
 for bad in 'a b' 'a-b' '' 'a/b'; do refuse_with --suite "$bad"; done
 for bad in abc "${sha:0:39}" "${sha^^}" 'v' 'x1.0' "${sha}0"; do refuse_with --sha "$bad"; done
@@ -222,14 +272,24 @@ mapfile -d '' -t got < "$co/argv.out"
 [[ ${got[0]} == game && ${got[1]} == --run && ${got[2]} =~ ^game-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$ ]] || fail 'game arguments'
 [[ ${got[${#got[@]} - 4]} == "ARCADE_BASE=$base" && ${got[${#got[@]} - 2]} == SHA=unset ]] || fail 'game environment'
 
+rm -f "$co/argv.out"
+(cd "$tmp/other" && FAKE_SERVICE_ENV='STUB_MODE=argv' ARCADE_BASE=$base ARCADE_SERVICE_RUN=$fake bash "$base/probes/playtest/run"   sign-in --checkout "$co") || fail 'sign-in with only a checkout was refused'
+mapfile -d '' -t got < "$co/argv.out"
+[[ ${#got[@]} == 9 && ${got[0]} == sign-in && ${got[1]} == --run && ${got[2]} =~ ^sign-in-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$   && ${got[3]} == --checkout && ${got[4]} == "$co" ]] || fail 'sign-in received arguments beyond its run ID and checkout'
+expect_refusal sign-in --checkout "$co" --server-port 30814
+expect_refusal sign-in --checkout "$co" --stage "$co/scripts/server"
+
 production_luajit=$luajit
 special=/abs/ma\$in%x.lua
-(ARCADE_BASE=$base SHA=$sha PATH=$tmp/sysbin:$PATH STUB_EXIT=7 bash "$base/probes/playtest/lib/service-run" run-1 "$co" -- \
+(unset DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_DATA_HOME
+ BEAMNG_GAME_DIR="$tmp/installed game" ARCADE_CLIENTS_HOME="$tmp/managed data" ARCADE_OWN_USER="$tmp/ordinary game" \
+ ARCADE_BASE=$base SHA=$sha PATH=$tmp/sysbin:$PATH STUB_EXIT=7 bash "$base/probes/playtest/lib/service-run" run-1 "$co" -- \
   "$production_luajit" "$special" 'a$b' 'x y' '%h' '"q"' 'back\slash' '$HOME') && status=0 || status=$?
 [[ $status == 7 ]] || fail "the production adapter must return the service status: $status"
 mapfile -d '' -t got < "$SYSTEMD_RUN_ARGS"
 expected=(--user --collect --pty --wait --unit=arcade-playtest-run-1 "--working-directory=$co"
   --setenv=ARCADE_TEST_MODE= --setenv=ARCADE_PASSWD_HOME= "--setenv=ARCADE_BASE=$base" --setenv=PLAYTEST=1 "--setenv=SHA=$sha"
+  "--setenv=PATH=$tmp/sysbin:$PATH" "--setenv=BEAMNG_GAME_DIR=$tmp/installed game" "--setenv=ARCADE_CLIENTS_HOME=$tmp/managed data" "--setenv=ARCADE_OWN_USER=$tmp/ordinary game"
   -p "ExecStopPost=\"$production_luajit\" \"/abs/ma\$\$in%x.lua\" \"--recover\" \"run-1\"" --
   "$production_luajit" '/abs/ma$$in%x.lua' 'a$$b' 'x y' '%h' '"q"' 'back\slash' '$$HOME')
 ((${#got[@]} == ${#expected[@]})) || fail "systemd-run: expected ${#expected[@]} words, got ${#got[@]}"
@@ -270,13 +330,22 @@ run_id=$(<"$stubdir/run.id")
 kill -KILL "$stub_pid"
 wait "$runner" && status=0 || status=$?
 [[ $status == 137 ]] || fail "the adapter must return the killed conductor's status: $status"
-if [[ -e $root/settings/arcade-playtest/join.json || -e $root/settings/arcade-playtest/mailbox.json ]]; then
-  fail 'the recovery action left the request files'
+[[ ! -e $root/settings/arcade-playtest/join.json ]] || fail 'recovery left the managed join request'
+[[ $(<"$root/settings/arcade-playtest/mailbox.json") == *'later-driver-1'* ]] || fail 'recovery removed a later run’s mailbox'
+for service in game launcher; do
+  grep -Fxq -- "--user stop arcade-playtest-$run_id-driver-1-primary-$service.service" "$SYSTEMCTL_LOG" || fail "recovery did not stop the recorded $service unit"
+done
+if grep -Fq -- "arcade-playtest-$run_id-driver-4-primary-" "$SYSTEMCTL_LOG"; then
+  fail 'recovery stopped an unclaimed primary unit from an old journal'
 fi
-grep -Fxq -- "--user stop -- arcade-playtest-$run_id-slot1-game.service" "$SYSTEMCTL_LOG" || fail 'the recovery action did not stop the recorded unit'
+grep -Fxq -- "--user stop -- arcade-playtest-$run_id-slot1-game.service" "$SYSTEMCTL_LOG" || fail 'recovery skipped a legacy extra-client unit'
+[[ $(wc -l < "$SYSTEMCTL_LOG") == 3 ]] || fail 'recovery stopped an unrecorded unit'
+recovered_logs=$report/logs/driver-$run_id-driver-1
+[[ $(<"$recovered_logs/Launcher.log") == 'managed launcher during run' ]] || fail 'recovery lost the launcher log or its offset'
+grep -Fxq 'managed game during run' "$recovered_logs/beamng.log" || fail 'recovery lost the managed game log'
 [[ -s $report/report.txt ]] || fail 'the recovery action wrote no report'
 grep -Fq 'interrupted' "$report/report.txt" || fail 'the report does not say interrupted'
-grep -Fq "[guest/$run_id-guest-1]" "$report/report.txt" || fail 'the report lacks the saved launch'
+grep -Fq "[driver/$run_id-driver-1]" "$report/report.txt" || fail 'the report lacks the saved launch'
 grep -Fq 'before the kill' "$report/report.txt" || fail 'the report lacks the saved line'
 grep -Fq '"finished":true' "$state/runs/$run_id.state" || fail 'the recovery action did not finish the state'
 [[ -e $state/lock ]] || fail 'the lock file is missing'

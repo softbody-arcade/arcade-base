@@ -1,0 +1,7 @@
+{
+  "version": "3.9.3",
+  "system": "Linux",
+  "machine": "x86_64",
+  "url": "https://github.com/BeamMP/BeamMP-Server/releases/download/v3.9.3/BeamMP-Server.debian.12.x86_64",
+  "sha256": "8d24d463542be2e1d0e38c5eb58a1c168aa8c1a1309170a8bbdcdbdc27e2d6f1"
+}

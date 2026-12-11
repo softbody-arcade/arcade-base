@@ -2,3 +2,6 @@
 .agents/skills/subagent-driven-development/scripts/sdd-workspace:C:/Users/...
 .agents/skills/subagent-driven-development/scripts/sdd-workspace:/c/Users/...
 .agents/skills/subagent-driven-development/scripts/sdd-workspace:/c/Users/...,
+docs/multi-client-playtests.md:::ffff:127.0.0.1
+probes/playtest/tests/provision_server_test.sh:::ffff:127.0.0.1
+probes/playtest/tests/provision_server_test.sh:::ffff:192.0.2.1

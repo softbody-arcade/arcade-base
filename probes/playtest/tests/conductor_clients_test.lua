@@ -17,10 +17,13 @@ local function roleTests()
   local default = assert(roles.parse(nil, 2))[1]
   eq(default.role, 'you')
   eq(default.name, 'own')
+  eq(default.auth, 'account')
   eq(default.late, false)
   eq(default.start, 'synced')
   for _, declaration in ipairs({'{','{}','[]','{"a":"own","b":"own"}','{"a":"extra"}',
     '{"bad-name":"own"}','{"z":"own","a":"extra","b":"extra","c":"extra"}',
+    '{"a":{"kind":"own","auth":"anonymous"}}','{"a":{"kind":"own","auth":false}}',
+    '{"a":"own","b":{"kind":"extra","auth":"account"}}',
     '{"a":{"kind":"own","late":"true"}}','{"a":{"kind":"own","start":false}}'}) do
     local list, err = roles.parse(declaration, 2)
     assert(not list and err, declaration)
@@ -31,6 +34,9 @@ local function roleTests()
   eq(list[1].late, true)
   eq(list[1].start, 'gameMod')
   eq(list[3].slot, 2)
+  eq(list[1].auth, 'guest')
+  eq(list[2].auth, 'account')
+  eq(assert(roles.parse('{"player":{"kind":"own","auth":"guest"}}', 2))[1].auth, 'guest')
   assert(not roles.parse('{"a":"own","b":"extra"}', 0))
 end
 
@@ -56,7 +62,12 @@ local function write(path, text, append)
 end
 
 local function listener(port, pid)
-  return ('LISTEN 0 128 *:%d *:* users:(("launcher",pid=%d,fd=5))\n'):format(port, pid)
+  return ('tcp LISTEN 0 128 *:%d *:* users:(("launcher",pid=%d,fd=5))\n'):format(port, pid)
+end
+
+local function serverListeners(port, pid)
+  return ('tcp LISTEN 0 128 127.0.0.1:%d *:* users:(("BeamMP-Server",pid=%d,fd=5))\n'
+    .. 'udp UNCONN 0 0 127.0.0.1:%d *:* users:(("BeamMP-Server",pid=%d,fd=6))\n'):format(port, pid, port, pid)
 end
 
 local function pair(game, peer, port, ephemeral)
@@ -67,15 +78,17 @@ end
 
 local tmp
 local serial = 0
-local function fixture(declaration)
+local function fixture(declaration, managed)
   serial = serial + 1
   local dir = tmp .. '/' .. serial
-  local own, home = dir .. '/own', dir .. '/clients'
+  local home = dir .. '/clients'
+  local own = managed and home .. '/primary/current' or dir .. '/own'
+  local ownPort = managed and 4450 or 4444
   local extra, third, runDir = home .. '/slot1/current', home .. '/slot2/current', dir .. '/report'
-  fsCommand({'mkdir','-p',own,extra,third,home .. '/slot1/launcher',home .. '/slot2/launcher',runDir})
-  local f = {time=0, epoch=1800000000, listeners=listener(30814, 77) .. listener(4444, 11) .. listener(4446, 21)
+  fsCommand({'mkdir','-p',own,extra,third,home .. '/slot1/launcher',home .. '/slot2/launcher',home .. '/primary/launcher/guest',runDir})
+  local f = {time=0, epoch=1800000000, listeners=serverListeners(30814, 77) .. listener(ownPort, 11) .. listener(4446, 21)
       .. listener(4448, 31),
-    connections=pair(10,11,4444,52010) .. pair(20,21,4446,52020) .. pair(30,31,4448,52030), active=true, jobs={},
+    connections=pair(10,11,ownPort,52010) .. pair(20,21,4446,52020) .. pair(30,31,4448,52030), active=true, jobs={},
     calls={}, alive={}, roots={first=own,second=extra,third=third}, records={}, firstBoxes={}, prepared={},
     report=runDir, ssCalls=0}
   local log = dir .. '/server.log'
@@ -86,10 +99,10 @@ local function fixture(declaration)
   function f:log(message) write(log, '[12:30:04] [INFO] ' .. message .. '\n', true) end
   function f:box(role) return assert(json.decode(assert(read(protocol(role, 'mailbox.json'))))) end
   function f:join(role) return assert(json.decode(assert(read(protocol(role, 'join.json'))))) end
-  function f:status(role, phase, player, ready, attempt)
+  function f:status(role, phase, player, ready, attempt, detail)
     local session = phase == 'joined'
     write(protocol(role, 'status.json'), json.encode({run='run1',launch=self:join(role).launch,
-      attempt=attempt or 1,phase=phase,player=player or '',session=session,
+      attempt=attempt or 1,phase=phase,detail=detail,player=player or '',session=session,
       server=session and '127.0.0.1:30814' or nil,ready=ready == true}))
   end
   function f:kit(role)
@@ -105,7 +118,7 @@ local function fixture(declaration)
       f.ssCalls = f.ssCalls + 1
       if f.hangSs then return filesystem.run({'sh','-c','trap "" TERM; sleep 30'}, limit, grace) end
       if f.failSs then return false,'ss: failed' end
-      if argv[2] == '-ltnpH' then return true,f.listeners end
+      if argv[2] == '-ltunpH' then return true,f.listeners end
       eq(argv[2], '-tnpH')
       return true,f.connections
     elseif argv[1] == 'systemctl' then
@@ -117,6 +130,15 @@ local function fixture(declaration)
     elseif argv[1] == 'kill' then
       eq(argv[2], '-0')
       return f.alive[tonumber(argv[#argv])] == true, ''
+    elseif argv[1] == 'clients' and argv[2] == 'primary-status' then
+      eq(argv[3],'--launch')
+      eq(argv[4],f:join('first').launch)
+      eq(argv[5],'--owner')
+      eq(argv[6],f.ctl.clients.first.primaryOwner)
+      eq(table.concat(argv,' ',7),'--game-pid 10 --game-start 1000 --launcher-pid 11 --launcher-start 2000')
+      if f.reused then return false,'managed game process identity changed',1 end
+      if not f.alive[10] then return false,'',3 end
+      return true,''
     elseif argv[1] == 'mkdir' then
       assert(argv[#argv]:sub(1,#dir + 1) == dir .. '/')
       return true, fsCommand(argv)
@@ -157,13 +179,32 @@ local function fixture(declaration)
   function sys.spawn(argv, path)
     eq(argv[1], 'clients')
     local command = argv[2]
-    local role = command:match('^own%-') and 'first' or (argv[3] == 'slot1' and 'second' or 'third')
+    local primary = command:match('^primary%-') or argv[3] == 'primary'
+    local role = (primary or command:match('^own%-')) and 'first' or (argv[3] == 'slot1' and 'second' or 'third')
     local delay = 3
-    if command == 'own-start' or command == 'start' then
+    if command == 'own-start' or command == 'start' or command == 'primary-start' then
       delay = 30
       eq(f:join(role).serverName, 'arcade playtest')
       assert(f.firstBoxes[f:join(role).launch])
-      if command == 'start' then
+      if command == 'primary-start' then
+        local join = f:join(role)
+        eq(join.launcherPort,4450)
+        local owner = argv[6]
+        assert(#owner == 24 and owner:match('^[0-9a-f]+$'))
+        eq(table.concat(argv,' ',3),'--launch ' .. join.launch .. ' --owner ' .. owner .. ' --port 4450 --auth ' .. join.auth .. ' --bind-to arcade-playtest-run1.service')
+        local claims = {}
+        for _, record in ipairs(f.records) do
+          local claim = record.value
+          if record.kind == 'unit' and type(claim) == 'table' and claim.launch == join.launch then
+            eq(claim.type,'primary')
+            eq(claim.owner,owner)
+            claims[claim.part] = claim.name
+          end
+        end
+        local prefix = 'arcade-playtest-' .. join.launch .. '-primary'
+        eq(claims.launcher,prefix .. '-launcher.service')
+        eq(claims.game,prefix .. '-game.service')
+      elseif command == 'start' then
         local args = {}
         for i = 4,#argv,2 do args[argv[i]] = argv[i+1] end
         local name = argv[3]
@@ -177,7 +218,10 @@ local function fixture(declaration)
       eq(table.concat(argv, ' '), 'clients prepare ' .. argv[3] .. ' run1 demo')
       f.prepared[role] = false
     else
-      assert(command == 'stop' or command == 'own-stop')
+      assert(command == 'stop' or command == 'own-stop' or command == 'primary-stop')
+      if command == 'primary-stop' then
+        eq(table.concat(argv,' ',3),'--launch ' .. f:join('first').launch .. ' --owner ' .. f.ctl.clients.first.primaryOwner)
+      end
     end
     nextPid = nextPid + 1
     f.jobs[nextPid] = {command=command, role=role, at=f.time + delay, path=path}
@@ -198,10 +242,11 @@ local function fixture(declaration)
       f.alive[game] = true
       text = text .. 'game_pid=' .. game .. '\nlauncher_pid=' .. (game+1) .. '\n'
       if game == 10 then text = text .. 'launcher_log_offset=4\n' end
+      if job.command == 'primary-start' then text = text .. 'game_start=1000\nlauncher_start=2000\n' end
     else
       f.alive[game] = nil
       write(f.roots[job.role] .. '/beamng.log','final game line\n',true)
-      local launcher = game == 10 and dir .. '/own-launcher.log'
+      local launcher = job.command == 'primary-stop' and f.ctl.clients.first.launcherLog or game == 10 and dir .. '/own-launcher.log'
         or home .. '/' .. (game == 20 and 'slot1' or 'slot2') .. '/launcher/Launcher.log'
       write(launcher,'final launcher line\n',true)
     end
@@ -213,14 +258,15 @@ local function fixture(declaration)
   f.ctl = clientctl.new{sys=sys,files=wrappedFiles,ownership=f.ownership,
     state={record=function(_,kind,value) table.insert(f.records,{kind=kind,value=value}) end},
     dir=runDir, run='run1',invocation='i1',suite='demo',serverPort=30814,serverUnit='test-server',serverLog=log,
-    clientsBin='clients',roles=f.roles,ownRoot=own,clientsHome=home,ownLauncherLog=dir .. '/own-launcher.log'}
+    clientsBin='clients',roles=f.roles,ownRoot=own,clientsHome=home,ownLauncherLog=dir .. '/own-launcher.log',
+    primaryManaged=managed,primaryPort=ownPort}
   function f:tick(delta)
     self.time = self.time + (delta or 0)
     self.ctl:tick(sys.now())
   end
   function f:boot(role)
     self.ctl:start(role)
-    if role ~= 'first' then self:tick(3) end
+    if managed or role ~= 'first' then self:tick(3) end
     self:tick(30)
   end
   function f:joined(role, player)
@@ -231,6 +277,59 @@ local function fixture(declaration)
   end
   f.protocol = protocol
   return f
+end
+
+local function authTests()
+  local f = fixture('{"first":{"kind":"own","auth":"guest"},"second":"extra"}',true)
+  f:boot('first')
+  eq(f.calls['primary-start'], 1, 'managed own role uses its isolated service launch')
+  f:boot('second')
+  eq(f:join('first').kind, 'own')
+  eq(f:join('first').auth, 'guest')
+  eq(f:join('first').managed, true)
+  eq(f:join('second').auth, 'guest')
+  eq(f:join('second').managed, nil)
+  local timeout = 'Complete or skip BeamNG First Drive in the playtest window. Timed out waiting for the player.'
+  f:status('first','failed',nil,false,1,timeout)
+  f:tick()
+  eq(f.ctl.failed, 'first: kit phase failed: ' .. timeout)
+  local legacy = fixture()
+  legacy:boot('first')
+  eq(legacy:join('first').auth, 'account')
+  eq(legacy:join('first').managed, nil)
+end
+
+local function managedOwnershipTests()
+  local function ready()
+    local f = fixture('{"first":"own"}',true)
+    f:boot('first')
+    f:status('first','waitGo')
+    f:tick()
+    assert(type(f:box('first').go) == 'table' and f:box('first').go ~= json.null)
+    return f
+  end
+  local f = ready()
+  f.listeners = f.listeners:gsub('pid=11,','pid=12,')
+  f:tick()
+  eq(f.ctl.failed,'first: managed launcher listener changed on port 4450')
+  eq(f:box('first').go,json.null)
+  f = ready()
+  f.reused = true
+  f:tick()
+  assert(f.ctl.failed:find('managed game process identity changed',1,true))
+  eq(f:box('first').go,json.null)
+  f = ready()
+  local first, owner = f:join('first').launch, f.ctl.clients.first.primaryOwner
+  f:kit('first'):append{kind='rejoin',role='first'}
+  f:tick()
+  f:tick(3)
+  f:tick(3)
+  f:tick(30)
+  eq(f.calls['primary-stop'],1)
+  eq(f.calls['primary-start'],2)
+  assert(f:join('first').launch ~= first)
+  assert(f.ctl.clients.first.primaryOwner ~= owner)
+  eq(f.ctl.history[1].outcome,'restarted')
 end
 
 local function goTests()
@@ -250,6 +349,10 @@ local function goTests()
   f.listeners = goodListeners .. listener(4445,99)
   noGo()
   f.listeners = goodListeners:gsub('pid=77,','pid=99,')
+  noGo()
+  f.listeners = goodListeners .. listener(30814,77)
+  noGo()
+  f.listeners = goodListeners:gsub('udp UNCONN [^\n]+\n','')
   noGo()
   f.listeners = goodListeners:gsub('pid=11,','pid=99,')
   noGo()
@@ -778,11 +881,11 @@ end
 
 local function ownershipTests()
   local limits = {}
-  local rows = {listen=listener(4444,11), conn=pair(10,11,4444,52010)}
+  local rows = {listen=serverListeners(4444,11), conn=pair(10,11,4444,52010)}
   local spy = {}
   function spy.run(argv, limit)
     limits[#limits + 1] = {argv[1], limit}
-    if argv[1] == 'ss' then return true, argv[2] == '-ltnpH' and rows.listen or rows.conn end
+    if argv[1] == 'ss' then return true, argv[2] == '-ltunpH' and rows.listen or rows.conn end
     if argv[1] == 'systemctl' then return true, 'ActiveState=active\nMainPID=11\nControlGroup=/unit/x\n' end
     error('unexpected ' .. argv[1])
   end
@@ -917,7 +1020,7 @@ local function round4Tests()
     local f = verified()
     f.connections = foreign
     f:tick()
-    f.listeners = f.listeners .. 'LISTEN 0 4096 0.0.0.0:4445 0.0.0.0:*\n'
+    f.listeners = f.listeners .. 'tcp LISTEN 0 4096 0.0.0.0:4445 0.0.0.0:*\n'
     f:tick()
     assert(not f.ctl.failed,'an unowned listener row is not a foreign sample: ' .. tostring(f.ctl.failed))
     eq(f.ctl.clients.first.badSamples,1)
@@ -992,6 +1095,8 @@ end
 roleTests()
 tmp = fsCommand({'mktemp','-d'}):match('^([^\n]+)')
 local ok, err = xpcall(function()
+  authTests()
+  managedOwnershipTests()
   goTests()
   failureTests()
   lifecycleTests()
