@@ -323,6 +323,8 @@ local function managedOwnershipTests()
   local first, owner = f:join('first').launch, f.ctl.clients.first.primaryOwner
   f:kit('first'):append{kind='rejoin',role='first'}
   f:tick()
+  write(f.protocol('first','outcome.json'),json.encode({run='run1',launch=first,invocation='i1',
+    outcome='stopped',reason='unloaded'}))
   f:tick(3)
   f:tick(3)
   f:tick(30)
@@ -702,7 +704,8 @@ end
 local function restartEvidenceTest()
   for _, case in ipairs({
     {nil, nil, 'stopped'}, {'abort', nil, 'stopped'}, {nil, 'abort', 'stopped'},
-    {'unloaded', nil, 'stopped'}, {nil, 'unloaded', 'restarted'}, {nil, 'cleanup', 'stopped'}
+    {'unloaded', nil, 'stopped'}, {nil, 'unloaded', 'restarted'}, {nil, 'cleanup', 'stopped'},
+    {'abort', 'unloaded', 'stopped', true}, {'unloaded', 'unloaded', 'stopped', true}
   }) do
     local f = fixture('{"first":"own","second":"extra"}')
     f:boot('first')
@@ -715,6 +718,10 @@ local function restartEvidenceTest()
         invocation='i1',outcome='stopped',reason=reason}))
     end
     if case[1] then terminal(case[1]) end
+    if case[4] then
+      f:tick()
+      assert(os.remove(f.protocol('second','outcome.json')))
+    end
     local id = f:kit('first'):append{kind='rejoin',role='second'}
     f:tick()
     if case[2] then terminal(case[2]) end
@@ -723,6 +730,13 @@ local function restartEvidenceTest()
     eq(history.outcome,case[3])
     eq(history.restartRequest,id)
     eq(history.launch,launch)
+    for _, record in ipairs(f.records) do
+      local value = record.value
+      if record.kind == 'client' and value.restartRequest == id and value.outcome == nil then
+        eq(value.launch,launch)
+        eq(value.priorOutcome and value.priorOutcome.reason,case[1])
+      end
+    end
   end
 end
 

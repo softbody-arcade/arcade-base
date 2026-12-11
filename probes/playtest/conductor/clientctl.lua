@@ -51,11 +51,9 @@ local function launchOutcome(self, c, directory)
   end
 end
 
-local function completed(self, c)
-  if c.completed then return true end
-  local outcome = launchOutcome(self,c,c.protocol)
-  if outcome then c.completed = outcome.outcome == 'completed' end
-  return c.completed == true
+local function observeTerminal(self, c)
+  c.terminal = c.terminal or launchOutcome(self, c, c.protocol)
+  return c.terminal
 end
 
 local function resetEvidence(self, c)
@@ -204,7 +202,8 @@ local function beginLaunch(self, c, resumeAt, joinNow)
   assert(ok,out)
   c.attempt, c.cursor, c.prepared = 1, 0, false
   c.joinNow, c.startNow, c.leaveNow = joinNow, false, false
-  c.left, c.stopped, c.ended, c.verified, c.completed = false, false, false, false, false
+  c.left, c.stopped, c.ended, c.verified = false, false, false, false
+  c.terminal = nil
   c.go, c.granted, c.status, c.joinedAt = nil, nil, nil, nil
   c.gamePid, c.launcherPid, c.gameStart, c.launcherStart, c.launcherOffset = nil, nil, nil, nil, nil
   c.primaryOwner, c.signInClosed = nil, nil
@@ -425,8 +424,11 @@ local function request(self, source, r)
         c.pending.offset = logEnd(self.serverLog)
         c.leaveNow = true
       elseif r.kind == 'rejoin' or c.left then
-        c.pending.priorOutcome = launchOutcome(self,c,c.protocol)
-        self.state:record('client',{role=c.role,launch=c.launch,restartRequest=r.id,priorOutcome=c.pending.priorOutcome})
+        local pending = c.pending
+        pending.priorOutcome = observeTerminal(self, c)
+        pending.active = c.gamePid ~= nil and c.alive ~= false and not c.stopped
+        self.state:record('client', {role = c.role, launch = c.launch, restartRequest = r.id,
+          priorOutcome = pending.priorOutcome, restartActive = pending.active})
         c.pending.restart, c.pending.waitReady = true, true
       else
         c.joinNow = true
@@ -475,9 +477,7 @@ local function advance(self, c, now)
           outcome = p.priorOutcome.outcome
         elseif archived and archived.outcome == 'completed' then
           outcome = 'completed'
-        elseif archived and archived.outcome == 'stopped' and archived.reason == 'unloaded' then
-          outcome = 'restarted'
-        elseif not self.suite then
+        elseif p.active and archived and archived.outcome == 'stopped' and archived.reason == 'unloaded' then
           outcome = 'restarted'
         end
         if archived and archived.outcome == 'stopped' and archived.reason ~= 'unloaded' then outcome = 'stopped' end
@@ -510,7 +510,7 @@ local function advance(self, c, now)
     c.go = nil
     return
   end
-  local done = completed(self,c)
+  local done = c.terminal and c.terminal.outcome == 'completed'
   if done then
     c.go = nil
   elseif not alive then
@@ -549,6 +549,7 @@ function Control:step(now)
     local c = self.clients[r.role]
     collect(self,c)
     if c.prepared then
+      if not c.stopped and not (c.pending and c.pending.restart) then observeTerminal(self, c) end
       c.status = statusOf(c,self.run)
       if c.status and c.status.attempt ~= c.attempt then
         c.attempt, c.go, c.granted, c.joinedAt, c.verified, c.badSamples = c.status.attempt, nil, nil, nil, false, 0

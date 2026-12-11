@@ -1022,10 +1022,15 @@ local function archivedTieTests()
   w:at(3,function(self) line(self,'b','B1') end)
   w:at(4,function(self) line(self,'a','A2') end)
   w:at(5,function(self)
+    self:putLines('b',{{at=2,kind='note'},{at=2,kind='note'}},{invocation='another-run'})
     line(self,'b','B4')
     self:restart('b')
-    line(self,'a','A3')
+    line(self,'a','pending-third-line')
+    self:putLines('a',{{at=2,kind='note'}},{invocation='another-run'})
     line(self,'a','A5')
+    local launch = self:launch('a')
+    self.lineBuffers[launch] = self.lineBuffers[launch]:gsub('pending-third-line','A3',1)
+    write(self:protocol('a') .. '/demo.lines.jsonl',self.lineBuffers[launch])
     self:restart('a')
   end)
   w:at(8,function(self)
@@ -1700,13 +1705,15 @@ local function cleanupFailureTests()
   contains(w:reportText(), 'slot1')
   eq(#state.unfinished(w.stateDir), 1, 'the journal stays unfinished so the stop is retried')
   local failedReport = w:reportText()
-  local stop = 'systemctl-stop:arcade-playtest-' .. w.run .. '-slot1-game.service'
-  eq(w:go({'--recover',w.run}),0)
-  eq(w:count(stop),1)
-  eq(w:go({'--recover',w.run}),0)
-  eq(w:count(stop),1)
-  eq(w:reportText(),failedReport)
-
+  local stop = 'systemctl-stop:arcade-playtest-' .. w.run .. '-slot1-'
+  contains(failedReport,'Result: FAIL')
+  for _ = 1,2 do
+    eq(w:go({'--recover',w.run}),0)
+    eq(w:count(stop .. 'game.service'),1)
+    eq(w:count(stop .. 'launcher.service'),1)
+    assert(assert(state.open(w.stateDir,w.run)):isFinished())
+    eq(w:reportText(),failedReport)
+  end
 
   w = newWorld()
   w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
@@ -1900,8 +1907,47 @@ local function createTests()
   eq(#w.installs, 2)
 end
 
+local function realClientWorld()
+  local w = newWorld({clients = '{"a":"own","b":"extra"}'})
+  w.realCtl = true
+  w.clientctl = {new = function(opts)
+    w.ctlOpts = opts
+    local ctl = require('clientctl').new(opts)
+    w.ctl = ctl
+    return ctl
+  end}
+  w.ownership.listener = function(_,port) if port == 4450 then return 11 end end
+  w.ownership.connection = function() return nil end
+  local jobs = {}
+  function w.sys.spawn(argv, path)
+    w.pids = w.pids + 1
+    local command = argv[2]
+    jobs[w.pids] = {command = command, client = argv[3], path = path, at = w.time + (command:match('start$') and 30 or 3)}
+    return w.pids
+  end
+  function w.sys.wait(pid, block)
+    local job = assert(jobs[pid])
+    if w.time < job.at then return false end
+    jobs[pid] = nil
+    local out = ''
+    local own = job.command:match('^primary%-') ~= nil
+    if job.command == 'prepare' then
+      files.prepareOwn(w.clientsHome .. '/' .. job.client .. '/current', w.run, 'demo')
+    elseif job.command:match('start$') then
+      local game = own and 10 or 20
+      w.alive[game] = true
+      out = 'game_pid=' .. game .. '\nlauncher_pid=' .. (game + 1) .. '\nlauncher_log_offset=0\ngame_start=1000\nlauncher_start=2000\n'
+    else
+      if w.onClientStop then w:onClientStop(job.client) end
+      w.alive[own and 10 or 20] = nil
+    end
+    write(job.path, out)
+    return true, 0
+  end
+  return w
+end
+
 local function round2Tests()
-  local realClientctl = require('clientctl')
   local function finishYou(w)
     w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
   end
@@ -1997,41 +2043,7 @@ local function round2Tests()
     assert(not exists(locked .. '/proto/join.json'))
   end
 
-  w = newWorld({clients = '{"a":"own","b":"extra"}'})
-  w.realCtl = true
-  w.clientctl = {new = function(opts)
-    w.ctlOpts = opts
-    local ctl = realClientctl.new(opts)
-    w.ctl = ctl
-    return ctl
-  end}
-  w.ownership.listener = function(_,port) if port == 4450 then return 11 end end
-  w.ownership.connection = function() return nil end
-  local jobs = {}
-  function w.sys.spawn(argv, path)
-    w.pids = w.pids + 1
-    local command = argv[2]
-    jobs[w.pids] = {command = command, client = argv[3], path = path, at = w.time + (command:match('start$') and 30 or 3)}
-    return w.pids
-  end
-  function w.sys.wait(pid, block)
-    local job = assert(jobs[pid])
-    if w.time < job.at then return false end
-    jobs[pid] = nil
-    local out = ''
-    local own = job.command:match('^primary%-') ~= nil
-    if job.command == 'prepare' then
-      files.prepareOwn(w.clientsHome .. '/' .. job.client .. '/current', w.run, 'demo')
-    elseif job.command:match('start$') then
-      local game = own and 10 or 20
-      w.alive[game] = true
-      out = 'game_pid=' .. game .. '\nlauncher_pid=' .. (game + 1) .. '\nlauncher_log_offset=0\ngame_start=1000\nlauncher_start=2000\n'
-    else
-      w.alive[own and 10 or 20] = nil
-    end
-    write(job.path, out)
-    return true, 0
-  end
+  w = realClientWorld()
   w:at(2, function(self, ctl)
     ctl.clients.a.verified, ctl.clients.b.verified = true, true
   end)
@@ -2045,6 +2057,41 @@ local function round2Tests()
   contains(w:reportText(), 'PASS y')
   assert(w.time >= 70)
   eq(#w.ctl.history, 0)
+end
+
+local function realRestartReportTests()
+  for _, reason in ipairs({'abort','unloaded'}) do
+    local w = realClientWorld()
+    function w:onClientStop(client)
+      eq(client,'slot1')
+      self:putOutcome('b','stopped',{reason=reason})
+    end
+    w:at(45,function(self)
+      self.ctl.clients.a.verified = true
+      write(self:protocol('a') .. '/requests.jsonl',json.encode({run=self.run,launch=self:launch('a'),
+        invocation=self.run,id='rejoin-b',kind='rejoin',role='b'}) .. '\n')
+    end)
+    w:at(88,function(self)
+      local c = self.ctl.clients.b
+      eq(c.serial,2,'the guest started a second launch')
+      c.verified = true
+      write(c.protocol .. '/status.json',json.encode({run=self.run,launch=c.launch,attempt=1,
+        phase='joined',session=true,server='127.0.0.1:30814',player='Guest',ready=true}))
+      write(self.serverLog,'Guest is now synced\n',true)
+    end)
+    w:at(90,function(self)
+      for _, role in ipairs({'a','b'}) do
+        self:finish(role,{{at=90,kind='pass',name=role}},{a={'a'},b={'b'}})
+      end
+    end)
+    local healthy = reason == 'unloaded'
+    eq(w:go(),healthy and 0 or 1,w:output())
+    local text = w:reportText()
+    contains(text,healthy and 'Result: PASS' or 'Result: FAIL')
+    contains(text,'[b/' .. w.run .. '-b-1] ' .. (healthy and 'restarted' or 'stopped'))
+    contains(text,'[b/' .. w.run .. '-b-2] completed')
+    contains(text,'overall: 2 PASS, 0 FAIL')
+  end
 end
 
 local function integrityTests()
@@ -2197,11 +2244,13 @@ local function reportedTests()
   local w = newWorld()
   w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
   eq(w:go(), 0)
-  local reported = false
+  local reported
   for _, record in ipairs(assert(state.open(w.stateDir, w.run)):records()) do
-    if record.kind == 'run' and record.value.reported == true then reported = true end
+    if record.kind == 'run' and record.value.reported == true then reported = record.value end
   end
   assert(reported, 'the journal records that the report was written')
+  eq(reported.candidate,'report.candidate')
+  eq(reported.verdict,0)
 
   w = newWorld()
   local st = state.new(w.stateDir, 'written')
@@ -2593,7 +2642,9 @@ local function round3RecoveryTests()
   write(w.report .. '/report.txt','Run: foreign\nResult: PASS\n')
   eq(w:go(), 1)
   eq(w:go({'--recover',w.run}),0)
+  eq(w:go({'--recover',w.run}),0)
   eq(w:reportText(), 'Run: foreign\nResult: PASS\n')
+  absent(w:output(),'Report: ' .. w.report .. '/report.txt')
 end
 
 local function publicationFailureTests()
@@ -2601,7 +2652,9 @@ local function publicationFailureTests()
     local w = newWorld()
     w:at(2, function(self) self:finish('you', {{at=2,kind='pass',name='a'}},{you={'a'}}) end)
     local deps = w:deps()
+    local stderr
     if boundary == 'initial' then
+      deps.err = function(line) stderr = line end
       deps.files = setmetatable({stageReport=function(claim,name,text)
         if name == 'report.txt' then error('no space') end
         return files.stageReport(claim,name,text)
@@ -2621,7 +2674,9 @@ local function publicationFailureTests()
     if boundary == 'initial' then
       assert(not exists(w.report .. '/report.txt'))
       eq(w:count('stage'),0)
-      contains(w:output(),w.run)
+      contains(stderr,w.run)
+      contains(stderr,'no space')
+      absent(w:output(),'Report:')
     else
       contains(w:reportText(),'Result: FAIL')
     end
@@ -2643,31 +2698,67 @@ local function publicationFailureTests()
 end
 
 local function reportOwnershipTests()
-  for _, change in ipairs({'directory','provisional'}) do
+  for _, change in ipairs({'directory','public file','public link','remove link'}) do
     local w = newWorld()
     local foreign = 'Run: sibling\nResult: PASS\n'
     w:at(2,function(self)
       self:finish('you',{{at=2,kind='pass',name='a'}},{you={'a'}})
-      if change == 'provisional' then
-        write(self.report .. '/report.txt',foreign)
-      end
     end)
     local deps = w:deps()
-    -- Replace the directory after all clients are stopped and all logs collected.
-    if change == 'directory' then
-      deps.files = setmetatable({publishReport=function(...)
+    deps.files = setmetatable({publishReport=function(...)
+      local public = w.report .. '/report.txt'
+      if change == 'directory' then
         assert(os.rename(w.report,w.report .. '-original'))
         sh('mkdir','-p',w.report)
         write(w.report .. '/.report-owner','sibling')
-        write(w.report .. '/report.txt',foreign)
-        return files.publishReport(...)
-      end},{__index=files})
-    end
+        write(public,foreign)
+      elseif change == 'remove link' then
+        assert(os.remove(public))
+      else
+        local replacement = w.report .. '/replacement'
+        if change == 'public file' then
+          write(replacement,foreign)
+        else
+          write(w.dir .. '/sibling-report',foreign)
+          sh('ln','-s',w.dir .. '/sibling-report',replacement)
+        end
+        assert(os.rename(replacement,public))
+      end
+      return files.publishReport(...)
+    end},{__index=files})
     eq(main.run(w:argv(),deps),1)
-    eq(w:reportText(),foreign)
-    eq(w:go({'--recover',w.run}),0)
-    eq(w:reportText(),foreign)
+    absent(w:output(),'Report: ' .. w.report .. '/report.txt')
+    if change == 'remove link' then eq(w:reportText(),nil) else eq(w:reportText(),foreign) end
+    for _ = 1,2 do
+      eq(w:go({'--recover',w.run}),0)
+      if change == 'remove link' then
+        contains(w:reportText(),'Run: ' .. w.run)
+        contains(w:reportText(),'Result: FAIL')
+      else
+        eq(w:reportText(),foreign)
+      end
+    end
   end
+
+  local owner = newWorld()
+  owner:at(2,function(self) self:finish('you',{{at=2,kind='pass',name='a'}},{you={'a'}}) end)
+  eq(owner:go(),0)
+  local published = owner:reportText()
+  sh('test','-L',owner.report .. '/report.txt')
+  assert(os.remove(owner.report .. '/report.txt'))
+  local other = newWorld({run='other-run'})
+  other.checkout, other.report = owner.checkout, owner.report
+  other.keep, other.serverLog = owner.keep, owner.serverLog
+  eq(other:go(),1,'a second run cannot take an existing claim with a missing public link')
+  eq(other:count('stage'),0)
+  contains(other:output(),'.report-owner')
+  for _ = 1,2 do eq(other:go({'--recover',other.run}),0) end
+  eq(owner:reportText(),nil)
+  eq(owner:go({'--recover',owner.run}),0)
+  eq(owner:reportText(),published,'recovery restores the link to an already published report')
+  local copied = owner.dir .. '/copied-report'
+  sh('cp','-a',owner.report,copied)
+  eq(read(copied .. '/report.txt'),published,'archiving the report folder preserves its public entry')
 
   local w = newWorld()
   local errors = {}
@@ -2681,9 +2772,34 @@ local function reportOwnershipTests()
   absent(w:output(),'Report:')
 end
 
+local function publishedVerdictTests()
+  local w = newWorld()
+  w:at(2,function(self) self:finish('you',{{at=2,kind='pass',name='a'}},{you={'a'}}) end)
+  local deps = w:deps()
+  local out = deps.out
+  local foreign = 'Run: sibling\nResult: FAIL\n'
+  deps.files = setmetatable({publishReport=function(...)
+    files.publishReport(...)
+    write(w.report .. '/replacement',foreign)
+    assert(os.rename(w.report .. '/replacement',w.report .. '/report.txt'))
+    return true
+  end},{__index=files})
+  deps.out = function(line)
+    if line == 'Playtest passed.' then error('output closed') end
+    out(line)
+  end
+  eq(main.run(w:argv(),deps),0,'loss of the public entry or console after committing cannot change the verdict')
+  eq(w:reportText(),foreign)
+  local retained = assert(w:output():match('Retained report: ([^\n]+)'))
+  contains(read(retained),'Result: PASS')
+  for _ = 1,2 do eq(w:go({'--recover',w.run}),0) end
+  contains(read(retained),'Result: PASS')
+  eq(w:reportText(),foreign)
+end
+
 local function publicationKillTests()
   local ffi = require('ffi')
-  for _, boundary in ipairs({'reported','finished','published'}) do
+  for _, boundary in ipairs({'claimed','provisional','candidate','reported','finished','published'}) do
     local w = newWorld()
     w:at(2,function(self) self:finish('you',{{at=2,kind='pass',name='a'}},{you={'a'}}) end)
     local pid = ffi.C.fork()
@@ -2704,11 +2820,22 @@ local function publicationKillTests()
         end
         return journal
       end},{__index=state})
-      deps.files = setmetatable({publishReport=function(...)
-        local ok = files.publishReport(...)
-        if boundary == 'published' then interrupt() end
-        return ok
-      end},{__index=files})
+      deps.files = setmetatable({
+        claimReport=function(...)
+          files.claimReport(...)
+          if boundary == 'claimed' then interrupt() end
+        end,
+        stageReport=function(claim,name,text)
+          files.stageReport(claim,name,text)
+          if (boundary == 'provisional' and name == 'report.txt') or
+            (boundary == 'candidate' and name == 'report.candidate') then interrupt() end
+        end,
+        publishReport=function(...)
+          local ok = files.publishReport(...)
+          if boundary == 'published' then interrupt() end
+          return ok
+        end
+      },{__index=files})
       main.run(w:argv(),deps)
       os.exit(42)
     end
@@ -2717,7 +2844,7 @@ local function publicationKillTests()
     eq(status[0],9,'child killed at ' .. boundary)
     local verdict = boundary == 'published' and 'Result: PASS' or 'Result: FAIL'
     local original = w:reportText()
-    contains(original,verdict)
+    if boundary == 'claimed' then eq(original,nil) else contains(original,verdict) end
     for _ = 1,2 do
       eq(w:go({'--recover',w.run}),0)
       contains(w:reportText(),verdict)
@@ -2756,6 +2883,7 @@ local ok, err = xpcall(function()
   markerTests()
   createTests()
   round2Tests()
+  realRestartReportTests()
   integrityTests()
   deadlineTests()
   verifiedAndFramesTests()
@@ -2766,6 +2894,7 @@ local ok, err = xpcall(function()
   round3RecoveryTests()
   publicationFailureTests()
   publicationKillTests()
+  publishedVerdictTests()
   reportOwnershipTests()
 end, debug.traceback)
 sh('rm', '-rf', '--', tmp)

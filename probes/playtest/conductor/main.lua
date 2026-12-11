@@ -284,27 +284,25 @@ local function provisional(run)
   return 'Run: ' .. run .. '\nResult: FAIL\nFinalization incomplete\n'
 end
 
-local function pendingPublication(info, run)
-  local dir = info.report
-  if not info.reportIdentity or readAll(dir .. '/.report-owner') ~= run then return end
-  if realFiles.reportDirectory(dir) ~= info.reportIdentity then return end
-  local path = dir .. '/report.txt'
-  local f, err, code = io.open(path, 'rb')
-  if not f then
-    assert(code == 2, err)
-    return true
+local function reportClaim(info, run)
+  if info.publication and type(info.report) == 'string' and type(info.reportIdentity) == 'string'
+    and type(info.reportKey) == 'string' and #info.reportKey == 24 and info.reportKey:match('^[0-9a-f]+$') then
+    return {dir = info.report, identity = info.reportIdentity, key = info.reportKey, run = run}
   end
-  local initial = provisional(run)
-  local prefix = f:read(#initial + 1)
-  assert(f:close())
-  return prefix == initial
 end
 
-local function recoverPublication(deps, info, run)
-  if not pendingPublication(info, run) then return end
-  local claim = {dir=info.report,identity=info.reportIdentity,run=run}
+local function publicationStatus(deps, claim)
+  if claim then return deps.files.reportPublication(claim, provisional(claim.run)) end
+end
+
+local function needsPublication(status)
+  return status == 'pending' or status == 'detached' or status == 'unlinked'
+end
+
+local function recoverPublication(deps, claim)
+  local run = claim.run
   local failure = 'Run: ' .. run .. '\nResult: FAIL\nFinalization interrupted\n'
-  deps.files.restoreReport(claim,provisional(run),failure)
+  deps.files.restoreReport(claim, provisional(run), failure)
 end
 
 local function recoverClientLogs(deps, rep, c, mode)
@@ -349,8 +347,9 @@ local function recoverOne(deps, run, out)
       for k, v in pairs(value) do item[k] = v end
     end
   end
+  local claim = reportClaim(info, run)
   if st:isFinished() then
-    if info.publication then recoverPublication(deps, info, run) end
+    if needsPublication(publicationStatus(deps, claim)) then recoverPublication(deps, claim) end
     return false
   end
   local problems = {}
@@ -393,17 +392,18 @@ local function recoverOne(deps, run, out)
       if kind == 'failed' then problems[#problems + 1] = 'could not remove ' .. path .. ': ' .. tostring(why) end
     end
   end
-  local rebuild = info.publication and pendingPublication(info,run)
-  if info.publication and not rebuild then
+  local publication = publicationStatus(deps, claim)
+  if info.publication and publication ~= 'pending' then
+    if needsPublication(publication) then recoverPublication(deps, claim) end
     out('recovery: preserving the report destination for ' .. run)
-  elseif not rebuild and (info.reported == true or (type(info.report) == 'string' and exists(info.report .. '/report.txt'))) then
+  elseif not claim and (info.reported == true or (type(info.report) == 'string' and exists(info.report .. '/report.txt'))) then
     out('recovery: the report of ' .. run .. ' was written; leaving it as it is')
   elseif type(info.report) == 'string' and info.report:sub(1, 1) == '/' then
     local written, err = pcall(function()
       local rep = deps.report.new{dir = info.report, suite = info.suite, commit = info.commit, mode = info.mode,
-        run = info.publication and run or nil}
+        run = claim and run or nil}
       rep:setInterrupted()
-      if info.publication then rep:setFailure('Finalization interrupted') end
+      if claim then rep:setFailure('Finalization interrupted') end
       local roots, captures, latestPrimary = {}, {}, nil
       for _, item in ipairs(order) do
         if item.launcherLog and item.root and item.dir then latestPrimary = item end
@@ -429,11 +429,10 @@ local function recoverOne(deps, run, out)
         end
       end
       for role, root in pairs(roots) do pcall(rep.collectShots, rep, root, run, role, captures[role]) end
-      if info.publication then
-        local claim = {dir=info.report,identity=info.reportIdentity,run=run}
-        deps.files.restoreReport(claim,provisional(run),rep:render())
+      if claim then
+        deps.files.restoreReport(claim, provisional(run), rep:render())
       else
-        rep:write()
+        rep:write(nil, function(path, text) deps.files.writeAtomic(path, text, true) end)
       end
     end)
     if not written then problems[#problems + 1] = 'could not write the interrupted report: ' .. tostring(err) end
@@ -489,24 +488,51 @@ local function stopManagedServer(ctx)
   end
 end
 
+local function showReport(ctx)
+  local ok, location = pcall(ctx.deps.files.reportLocation, ctx.claim)
+  if ok and location then
+    local label = location == 'report.txt' and 'Report: ' or 'Retained report: '
+    ctx.out(label .. ctx.reportDir .. '/' .. location)
+  end
+end
+
+local function finalizeReport(ctx)
+  local function failed(message)
+    addProblem(ctx, message)
+    return ctx.rep:exitCode()
+  end
+  local initial = provisional(ctx.a.run)
+  local candidate, bytes = 'report.candidate'
+  local staged, err = pcall(ctx.rep.write, ctx.rep, candidate, function(_, text)
+    ctx.deps.files.stageReport(ctx.claim, candidate, text)
+    bytes = text
+  end)
+  if not staged then return failed('could not write the report: ' .. tostring(err)) end
+  local verdict, problems = ctx.rep:exitCode()
+  if ctx.incomplete then
+    assert(verdict ~= 0, 'pending cleanup must fail the run')
+  else
+    local journal = ctx.journal
+    local marked, why = pcall(journal.record, journal, 'run', {reported = true, candidate = candidate, verdict = verdict})
+    if not marked then return failed('could not record that the report was written: ' .. tostring(why)) end
+    local finished, finishError = pcall(journal.finish, journal)
+    if not finished then return failed('could not finish the journal: ' .. tostring(finishError)) end
+  end
+  local published, why = pcall(ctx.deps.files.publishReport, ctx.claim, initial, bytes)
+  if not published then return failed('could not publish the report: ' .. tostring(why)) end
+  return verdict, problems
+end
+
 local function finishEarly(ctx, reason)
   ctx.out('Playtest run failed: ' .. reason)
   stopManagedServer(ctx)
   if ctx.rep then
     ctx.rep:setFailure(reason)
-    local ok, err = pcall(ctx.deps.files.restoreReport,ctx.claim,provisional(ctx.a.run),ctx.rep:render())
-    if ok then
-      local marked, why = pcall(ctx.journal.record, ctx.journal, 'run', {reported = true})
-      if not marked then
-        ctx.out('could not record that the report was written: ' .. tostring(why))
-        return 1
-      end
-      ctx.out('Report: ' .. ctx.reportDir .. '/report.txt')
-    else
-      ctx.out('could not write the report: ' .. tostring(err))
-    end
+    finalizeReport(ctx)
+    showReport(ctx)
+  else
+    pcall(ctx.journal.finish, ctx.journal)
   end
-  if not ctx.incomplete then pcall(ctx.journal.finish, ctx.journal) end
   return 1
 end
 
@@ -561,11 +587,12 @@ local function observe(ctx)
         end
         local outcome = readJsonObject(c.protocol .. '/outcome.json')
         if outcome and outcome.run == ctx.a.run and outcome.launch == c.launch and outcome.invocation == ctx.invocation
-          and type(outcome.outcome) == 'string' and item.outcome ~= outcome.outcome then
+          and type(outcome.outcome) == 'string'
+          and (item.outcome ~= outcome.outcome or item.outcomeReason ~= outcome.reason) then
           if afterDeadline(ctx) then
             item.lateOutcome = outcome.outcome
           else
-            item.outcome = outcome.outcome
+            item.outcome, item.outcomeReason = outcome.outcome, outcome.reason
             if outcome.outcome == 'stopped' and outcome.reason ~= 'unloaded' then item.failedStop = true end
           end
         end
@@ -1040,6 +1067,9 @@ end
 
 local function runLocked(a, deps, out)
   local sys = deps.sys
+  local function pendingPublication(info, run)
+    return needsPublication(publicationStatus(deps, reportClaim(info, run)))
+  end
   for _, run in ipairs(deps.state.unfinished(deps.stateDir, pendingPublication)) do
     local ok, done, why = pcall(recoverOne, deps, run, out)
     if not ok or done == nil then
@@ -1056,8 +1086,9 @@ local function runLocked(a, deps, out)
     checkout = a.checkout, publication = true})
   local claimed, claimError = pcall(function()
     ctx.rep = deps.report.new{dir = ctx.reportDir, suite = a.suite, mode = a.mode, run = a.run}
-    ctx.claim = {dir=ctx.reportDir,run=a.run,identity=deps.files.reportDirectory(ctx.reportDir)}
-    journal:record('run',{reportIdentity=ctx.claim.identity})
+    ctx.claim = {dir = ctx.reportDir, run = a.run, identity = deps.files.reportDirectory(ctx.reportDir),
+      key = realSys.serviceOwner()}
+    journal:record('run', {reportIdentity = ctx.claim.identity, reportKey = ctx.claim.key})
     deps.files.claimReport(ctx.claim)
     deps.files.stageReport(ctx.claim,'report.txt',provisional(a.run))
   end)
@@ -1208,41 +1239,16 @@ local function runLocked(a, deps, out)
       phase = c and c.status and c.status.phase or 'none'}
   end
   if ctx.fps then ctx.rep:fps(ctx.fps) end
-  local candidate = ctx.reportDir .. '/report.candidate'
-  local candidateBytes
-  local written, err = pcall(ctx.rep.write, ctx.rep, candidate, function(_,text)
-    ctx.deps.files.stageReport(ctx.claim,'report.candidate',text)
-    candidateBytes = text
-  end)
-  if not written then
-    addProblem(ctx, 'could not write the report: ' .. tostring(err))
-  elseif ctx.incomplete then
-    -- Cleanup failures remain recoverable, with their diagnostics visible to the operator.
-    assert(ctx.rep:exitCode() ~= 0)
-    assert(ctx.deps.files.publishReport(ctx.claim,provisional(a.run),candidateBytes))
-  else
-    local marked, why = pcall(journal.record, journal, 'run', {reported = true, candidate = candidate,
-      verdict = ctx.rep:exitCode()})
-    if not marked then
-      addProblem(ctx, 'could not record that the report was written: ' .. tostring(why))
+  local code, problems = finalizeReport(ctx)
+  pcall(function()
+    showReport(ctx)
+    if code == 0 then
+      ctx.out(signIn and 'Managed sign-in window closed.' or 'Playtest passed.')
     else
-      local finished, finishError = pcall(journal.finish, journal)
-      if not finished then
-        addProblem(ctx, 'could not finish the journal: ' .. tostring(finishError))
-      else
-        local published, publishError = pcall(ctx.deps.files.publishReport,ctx.claim,provisional(a.run),candidateBytes)
-        if not published then addProblem(ctx, 'could not publish the report: ' .. tostring(publishError)) end
-      end
+      ctx.out('Playtest failed:')
+      for _, problem in ipairs(problems) do ctx.out('  ' .. problem) end
     end
-  end
-  local code, problems = ctx.rep:exitCode()
-  ctx.out('Report: ' .. ctx.reportDir .. '/report.txt')
-  if code == 0 then
-    ctx.out(signIn and 'Managed sign-in window closed.' or 'Playtest passed.')
-  else
-    ctx.out('Playtest failed:')
-    for _, problem in ipairs(problems) do ctx.out('  ' .. problem) end
-  end
+  end)
   return code
 end
 
