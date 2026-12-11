@@ -1,6 +1,6 @@
 local json = require('json')
 local serviceOwner = require('sys').serviceOwner
-local M = {}
+local M = {SECOND_PORT_WAIT_SECONDS=600}
 local Control = {}
 Control.__index = Control
 
@@ -397,7 +397,7 @@ local function checkOwnership(self, c, now, done)
     if (c.badSamples or 0) > 0 then c.clearedAt = self.sys.mono() end
     c.badSamples = 0
     c.verified = true
-  elseif not c.verified and mono - c.joinedAt >= 120 then
+  elseif not c.verified and mono - c.joinedAt >= M.SECOND_PORT_WAIT_SECONDS then
     fail(self,c,'second port connection timed out on port ' .. (c.port+1))
   end
 end

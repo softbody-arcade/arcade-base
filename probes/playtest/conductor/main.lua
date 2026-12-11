@@ -25,7 +25,7 @@ local MCP_URL = 'http://127.0.0.1:29292/mcp'
 local IDENTITY_CODE = 'return arcadePlaytestKit.identity().launch'
 local STARTUP_SECONDS, STAGE_SECONDS, TAIL_SECONDS = 900, 900, 600
 local SERVER_WAIT_SECONDS, PRIMARY_PORT = 60, 4450
-local VERIFY_SECONDS = 125
+local FOREIGN_SAMPLE_SECONDS = 125
 local TICK_SECONDS = 0.5
 local jobLimits = {prepare = 120, start = 180, ['primary-start'] = 180, ['own-start'] = 290, stop = 120, ['own-stop'] = 120}
 
@@ -722,25 +722,23 @@ local function finished(ctx, mono)
       done = false
     elseif item.outcome == 'completed' then
       local foreign, unverified = (c.badSamples or 0) > 0, c.verified ~= true
-      if item.verifyFrom and c.clearedAt and c.clearedAt >= item.verifyFrom + VERIFY_SECONDS then foreign = true end
+      if item.foreignFrom and c.clearedAt and c.clearedAt >= item.foreignFrom + FOREIGN_SAMPLE_SECONDS then foreign = true end
+      item.foreignFrom = foreign and (item.foreignFrom or mono) or nil
+      item.unverifiedFrom = unverified and (item.unverifiedFrom or mono) or nil
       if foreign or unverified then
-        item.verifyFrom = item.verifyFrom or mono
-        local expired = mono - item.verifyFrom >= VERIFY_SECONDS
         local gone = c.alive == false
         local port = (c.port or 4444 + 2 * (role.slot or 0)) + 1
-        if foreign and (gone or expired) then
+        if foreign and (gone or mono - item.foreignFrom >= FOREIGN_SAMPLE_SECONDS) then
           ctl.failed = ctl.failed or (role.role .. ': second port ownership failed on port ' .. port)
           ctl.over = true
           return false
         end
-        if unverified and expired then
+        if unverified and mono - (c.joinedAt or item.unverifiedFrom) >= realClientctl.SECOND_PORT_WAIT_SECONDS then
           ctl.failed = ctl.failed or (role.role .. ': second port connection timed out on port ' .. port)
           ctl.over = true
           return false
         end
-        if not gone and not expired then done = false end
-      elseif item.verifyFrom then
-        item.verifyFrom = nil
+        if not gone then done = false end
       end
     end
   end

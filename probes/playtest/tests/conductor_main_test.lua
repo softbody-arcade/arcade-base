@@ -2450,6 +2450,23 @@ local function round4Tests()
     assert(w.time < 60)
   end)
 
+  case('extension suite completes before a cold map connects', function()
+    local w = newWorld({clients = '{"you":{"kind":"own","start":"demoExtension"}}'})
+    w:at(2, function(self)
+      local c = self.ctl.clients.you
+      c.verified, c.alive = false, true
+      self:status('you', {phase = 'joining'})
+      self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}, 250)
+    end)
+    w:at(150, function(self)
+      self.ctl.clients.you.joinedAt = self.time
+      self:status('you', {phase = 'joined'})
+    end)
+    w:at(670, function(self) self.ctl.clients.you.verified = true end)
+    eq(w:go(), 0, 'the connection window starts at join even if the outcome was published earlier')
+    assert(w.time >= 670)
+  end)
+
   case('never verified at the limit', function()
     local w = newWorld()
     w:at(2, function(self)
@@ -2458,7 +2475,7 @@ local function round4Tests()
       c.verified, c.alive = false, true
     end)
     eq(w:go(), 1, 'live, completed and never verified at the limit')
-    assert(w.time >= 125 and w.time < 400, 'failed at the verification limit: ' .. w.time)
+    assert(w.time >= 602 and w.time < 605, 'failed at the initial connection limit: ' .. w.time)
     contains(w:output(), 'second port connection timed out on port 4445')
   end)
 
