@@ -24,10 +24,10 @@ local EWOULDBLOCK = 11
 local MCP_URL = 'http://127.0.0.1:29292/mcp'
 local IDENTITY_CODE = 'return arcadePlaytestKit.identity().launch'
 local STARTUP_SECONDS, STAGE_SECONDS, TAIL_SECONDS = 900, 900, 600
-local SERVER_WAIT_SECONDS = 60
+local SERVER_WAIT_SECONDS, PRIMARY_PORT = 60, 4450
 local VERIFY_SECONDS = 125
 local TICK_SECONDS = 0.5
-local jobLimits = {prepare = 120, start = 180, ['own-start'] = 290, stop = 120, ['own-stop'] = 120}
+local jobLimits = {prepare = 120, start = 180, ['primary-start'] = 180, ['own-start'] = 290, stop = 120, ['own-stop'] = 120}
 
 function M.lock(path)
   local fd = C.open(path, bit.bor(2, 0x40, 0x80000), ffi.new('unsigned int', 384))
@@ -76,7 +76,9 @@ local function parse(argv)
     if #argv ~= 2 then return nil, 'usage: main.lua --recover <run>' end
     return {mode = 'recover', run = argv[2]}
   end
-  if mode ~= 'suite' and mode ~= 'game' then return nil, 'usage: main.lua suite|game|--recover ...' end
+  if mode ~= 'suite' and mode ~= 'game' and mode ~= 'sign-in' then
+    return nil, 'usage: main.lua suite|game|sign-in|--recover ...'
+  end
   local a = {mode = mode, stageArgs = {}}
   local seen = {}
   local i = 2
@@ -111,10 +113,16 @@ local function validate(a, sys)
     if value:find('$(', 1, true) then return '--stage-arg: contains $(' end
   end
   local bad = check(a.run and a.run:match('^[A-Za-z0-9_-]+$'), 'invalid run name')
-    or check(a.serverUnit and a.serverUnit:match('^[A-Za-z0-9_.-]+$'), 'invalid server unit')
+    or check(a.checkout and a.checkout:sub(1, 1) == '/' and sys.run({'test', '-d', a.checkout}), 'checkout is not an existing directory')
+  if bad then return bad end
+  local suiteOptions = a.suite or a.keep or a.report or a.stage or a.sha or #a.stageArgs > 0
+  if a.mode == 'sign-in' then
+    if suiteOptions or a.serverUnit or a.serverPort or a.serverLog then return 'sign-in accepts only a run name and checkout' end
+    return
+  end
+  bad = check(a.serverUnit and a.serverUnit:match('^[A-Za-z0-9_.-]+$'), 'invalid server unit')
     or check(a.serverPort and a.serverPort:match('^%d+$') and tonumber(a.serverPort) >= 1 and tonumber(a.serverPort) <= 65535,
       'invalid server port')
-    or check(a.checkout and a.checkout:sub(1, 1) == '/' and sys.run({'test', '-d', a.checkout}), 'checkout is not an existing directory')
     or check(a.serverLog, 'missing --server-log')
   if bad then return bad end
   local checkout = resolvePath(sys, a.checkout)
@@ -124,7 +132,7 @@ local function validate(a, sys)
     if not resolved or not startsWith(resolved, checkout .. '/') then return name .. ': outside the checkout' end
   end
   if a.mode == 'game' then
-    if a.suite or a.keep or a.report or a.stage or a.sha or #a.stageArgs > 0 then
+    if suiteOptions then
       return 'suite options are not valid in game mode'
     end
     return inside('--server-log', a.serverLog)
@@ -248,6 +256,18 @@ local function unitAbsent(ok, text, code)
   return not ok and (code == 5 or tostring(text):find('not loaded', 1, true) ~= nil)
 end
 
+local function recoverClientLogs(deps, rep, c, mode)
+  local function copy(source, name, offset, marker)
+    local destination = c.dir .. '/' .. name
+    if exists(destination) then return end
+    local ok, err = pcall(deps.report.copyLog, source, destination, offset, marker)
+    if not ok then rep:addNote('could not recover ' .. name .. ' of ' .. c.launch .. ': ' .. tostring(err)) end
+  end
+  if mode ~= 'sign-in' then copy(c.root .. '/beamng.log', 'beamng.log', nil, 'launch ' .. c.launch)
+  elseif c.gameStart then copy(c.root .. '/beamng.log', 'beamng.log') end
+  if c.launcherLogOffset then copy(c.launcherLog, 'Launcher.log', c.launcherLogOffset) end
+end
+
 local function recoverOne(deps, run, out)
   local st = deps.state.open(deps.stateDir, run)
   if not st or st:isFinished() then return false end
@@ -293,7 +313,11 @@ local function recoverOne(deps, run, out)
     local written, err = pcall(function()
       local rep = deps.report.new{dir = info.report, suite = info.suite, commit = info.commit, mode = info.mode}
       rep:setInterrupted()
-      local roots, captures = {}, {}
+      local roots, captures, latestPrimary = {}, {}, nil
+      for _, item in ipairs(order) do
+        if item.launcherLog and item.root and item.dir then latestPrimary = item end
+      end
+      if latestPrimary then recoverClientLogs(deps, rep, latestPrimary, info.mode) end
       for _, item in ipairs(order) do
         if item.role and item.root then
           local records, meta, outcome = {}, nil, nil
@@ -308,7 +332,7 @@ local function recoverOne(deps, run, out)
           end
           local final = item.outcome
           if final == 'ended' and outcome then final = outcome end
-          rep:addLaunch(item.role, item.launch, records, final or outcome, meta, nil)
+          rep:addLaunch(item.role, item.launch, records, final or outcome, meta, item.launcherLog and item.dir or nil)
           roots[item.role] = item.root
           captures[item.role] = captures[item.role] or item.capture
         end
@@ -536,6 +560,9 @@ end
 
 local function finished(ctx, mono)
   local ctl = ctx.ctl
+  if ctx.mode == 'sign-in' then
+    return ctl.clients[ctx.ownRole.role].signInClosed == true
+  end
   if ctx.mode == 'game' then
     local c = ctl.clients[ctx.roles[1].role]
     if not (c and c.launch and c.verified == true and ctl:joined(ctx.roles[1].role)) then return false end
@@ -558,7 +585,7 @@ local function finished(ctx, mono)
         item.verifyFrom = item.verifyFrom or mono
         local expired = mono - item.verifyFrom >= VERIFY_SECONDS
         local gone = c.alive == false
-        local port = 4445 + 2 * (role.slot or 0)
+        local port = (c.port or 4444 + 2 * (role.slot or 0)) + 1
         if foreign and (gone or expired) then
           ctl.failed = ctl.failed or (role.role .. ': second port ownership failed on port ' .. port)
           ctl.over = true
@@ -660,8 +687,12 @@ local function collectLogs(ctx, c)
   local own = c.spec.kind == 'own'
   ctx.sys.run({'mkdir', '-p', '-m', '700', '--', c.dir})
   local ok, err = pcall(function()
-    ctx.deps.report.copyLog(c.root .. '/beamng.log', c.dir .. '/beamng.log', nil, own and 'launch ' .. c.launch or nil)
-    local launcher = own and deps.ownLauncherLog or deps.clientsHome .. '/' .. c.spec.name .. '/launcher/Launcher.log'
+    local signIn = ctx.mode == 'sign-in'
+    if not signIn or c.gameStart then
+      local marker = not signIn and own and 'launch ' .. c.launch or nil
+      ctx.deps.report.copyLog(c.root .. '/beamng.log', c.dir .. '/beamng.log', nil, marker)
+    end
+    local launcher = c.launcherLog or (own and deps.ownLauncherLog or deps.clientsHome .. '/' .. c.spec.name .. '/launcher/Launcher.log')
     ctx.deps.report.copyLog(launcher, c.dir .. '/Launcher.log', own and c.launcherOffset or nil)
   end)
   if not ok then ctx.out('could not collect logs for ' .. c.launch .. ': ' .. tostring(err)) end
@@ -768,7 +799,7 @@ local function buildReport(ctx)
       end
       if not outcome then
         for _, item in ipairs(ctl.history) do
-          if item.launch == c.launch and item.outcome == 'ended' then outcome = 'ended' end
+          if item.launch == c.launch and (item.outcome == 'ended' or item.outcome == 'closed') then outcome = item.outcome end
         end
       end
       rep:addLaunch(role.role, c.launch, records, outcome, meta, c.dir, c.verified == true)
@@ -817,8 +848,15 @@ local function cleanup(ctx, failure, handoff)
     if not ctx.tickBroken then settle(ctx, 120, function() return anyJob(ctx) end) end
   end
   for _, role in ipairs(ctx.roles) do
+    local c = ctl.clients[role.role]
+    local command
     if role.kind == 'extra' then
-      local ok, text = sys.run({ctx.clientsBin, 'stop', role.name, '--unit-prefix', 'arcade-playtest-' .. ctx.a.run}, 120)
+      command = {ctx.clientsBin, 'stop', role.name, '--unit-prefix', 'arcade-playtest-' .. ctx.a.run}
+    elseif c and c.primaryUnits then
+      command = {ctx.clientsBin, 'primary-stop', '--launch', c.launch}
+    end
+    if command then
+      local ok, text = sys.run(command, 120)
       if not ok then
         ctx.incomplete = true
         addProblem(ctx, 'could not stop ' .. role.name .. ': ' .. tail(tostring(text), 300))
@@ -887,6 +925,14 @@ local function runLocked(a, deps, out)
   if invalid then return finishEarly(ctx, invalid) end
   journal:record('run', {mode = a.mode, suite = a.suite, report = ctx.reportDir, keep = a.keep, checkout = a.checkout})
   ctx.rep = deps.report.new{dir = ctx.reportDir, suite = a.suite, mode = a.mode}
+  local managed, signIn = a.mode ~= 'game', a.mode == 'sign-in'
+  local ownRoot = managed and deps.clientsHome .. '/primary/current' or deps.ownRoot
+  if managed then
+    local ok, text = sys.run({ctx.clientsBin, 'primary-preflight', '--port', tostring(PRIMARY_PORT)}, limited(ctx, 120))
+    if not ok then return finishEarly(ctx, 'primary preflight failed: ' .. tail(tostring(text), 1000)) end
+    local late = startupExpired(ctx, 'staging the server or preparing sign-in')
+    if late then return late end
+  end
 
   if a.mode == 'suite' then
     local argv = {'env', 'PLAYTEST_KEEP=' .. a.keep, a.stage}
@@ -916,23 +962,34 @@ local function runLocked(a, deps, out)
   ctx.rep:setRoles(ctx.roles)
   for _, role in ipairs(ctx.roles) do if role.kind == 'own' then ctx.ownRole = role end end
 
-  local serverDeadline = sys.mono() + SERVER_WAIT_SECONDS
-  local deadline = math.min(serverDeadline, ctx.deadline)
-  local serverPort = tonumber(a.serverPort)
-  local serverReady
-  while sys.mono() < deadline do
-    serverReady = deps.ownership:serverOk(a.serverUnit, serverPort)
-    local remaining = deadline - sys.mono()
-    if serverReady or remaining <= 0 then break end
-    sys.sleep(math.min(TICK_SECONDS, remaining))
+  if not signIn then
+    local serverDeadline = sys.mono() + SERVER_WAIT_SECONDS
+    local deadline = math.min(serverDeadline, ctx.deadline)
+    local serverPort = tonumber(a.serverPort)
+    local serverReady
+    while sys.mono() < deadline do
+      serverReady = deps.ownership:serverOk(a.serverUnit, serverPort)
+      local remaining = deadline - sys.mono()
+      if serverReady or remaining <= 0 then break end
+      sys.sleep(math.min(TICK_SECONDS, remaining))
+    end
+    if not serverReady then
+      local waited = ctx.deadline < serverDeadline and ' (startup deadline reached)'
+        or ' after waiting ' .. SERVER_WAIT_SECONDS .. ' s'
+      return finishEarly(ctx, 'the test server unit ' .. a.serverUnit .. ' is not active, or the listener on port '
+        .. a.serverPort .. ' is not that unit\'s' .. waited)
+    end
   end
-  if not serverReady then
-    local waited = ctx.deadline < serverDeadline and ' (startup deadline reached)'
-      or ' after waiting ' .. SERVER_WAIT_SECONDS .. ' s'
-    return finishEarly(ctx, 'the test server unit ' .. a.serverUnit .. ' is not active, or the listener on port '
-      .. a.serverPort .. ' is not that unit\'s' .. waited)
+  local ok, text
+  if managed then
+    ok, text = sys.run({ctx.clientsBin, 'primary-prepare', '--port', tostring(PRIMARY_PORT)}, limited(ctx, 120))
+    if not ok then return finishEarly(ctx, 'primary client could not be prepared: ' .. tail(tostring(text), 1000)) end
+    local late = startupExpired(ctx, 'checking the primary client')
+    if late then return late end
+    ok, text = sys.run({ctx.clientsBin, 'check', 'primary'}, limited(ctx, 120))
+  else
+    ok, text = sys.run({ctx.clientsBin, 'own-check'}, limited(ctx, 120))
   end
-  local ok, text = sys.run({ctx.clientsBin, 'own-check'}, limited(ctx, 120))
   if not ok then return finishEarly(ctx, 'own client check failed: ' .. tail(tostring(text), 1000)) end
   local late = startupExpired(ctx, 'the extra client checks')
   if late then return late end
@@ -949,7 +1006,7 @@ local function runLocked(a, deps, out)
   for _, role in ipairs(ctx.roles) do
     late = startupExpired(ctx, 'installing into ' .. role.name)
     if late then return late end
-    local root = role.kind == 'own' and deps.ownRoot or deps.clientsHome .. '/' .. role.name .. '/current'
+    local root = role.kind == 'own' and ownRoot or deps.clientsHome .. '/' .. role.name .. '/current'
     local argv = {'bash', ctx.installer}
     if a.mode == 'suite' then argv[#argv + 1], argv[#argv + 2] = '--suites', a.keep end
     argv[#argv + 1] = root
@@ -962,8 +1019,8 @@ local function runLocked(a, deps, out)
   ctx.ctl = deps.clientctl.new{sys = sys, files = deps.files, ownership = deps.ownership, state = journal,
     dir = ctx.reportDir, run = a.run, invocation = ctx.invocation, suite = a.suite,
     serverPort = tonumber(a.serverPort), serverUnit = a.serverUnit, serverLog = a.serverLog,
-    clientsBin = ctx.clientsBin, roles = ctx.roles, ownRoot = deps.ownRoot, clientsHome = deps.clientsHome,
-    ownLauncherLog = nil}
+    clientsBin = ctx.clientsBin, roles = ctx.roles, ownRoot = ownRoot, clientsHome = deps.clientsHome,
+    ownLauncherLog = deps.ownLauncherLog, primaryManaged = managed, primaryPort = PRIMARY_PORT, signIn = signIn}
   local failure
   for _, role in ipairs(ctx.roles) do
     if sys.mono() >= ctx.deadline then
@@ -976,6 +1033,7 @@ local function runLocked(a, deps, out)
   end
   local succeeded = false
   if not failure then
+    if signIn then out('Sign in to BeamMP in the managed game window. Close the game when finished.') end
     local done, reason = loop(ctx)
     if done then succeeded = true else failure = reason end
   end
@@ -1008,7 +1066,7 @@ local function runLocked(a, deps, out)
   local code, problems = ctx.rep:exitCode()
   ctx.out('Report: ' .. ctx.reportDir .. '/report.txt')
   if code == 0 then
-    ctx.out('Playtest passed.')
+    ctx.out(signIn and 'Managed sign-in window closed.' or 'Playtest passed.')
   else
     ctx.out('Playtest failed:')
     for _, problem in ipairs(problems) do ctx.out('  ' .. problem) end

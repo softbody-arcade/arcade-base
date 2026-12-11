@@ -23,6 +23,9 @@ recover="ExecStopPost=${quoted[0]} ${quoted[1]} ${quoted[2]} ${quoted[3]}"
 command_words=("${@//\$/\$\$}")
 environment=(--setenv="ARCADE_BASE=$ARCADE_BASE" --setenv=PLAYTEST=1)
 [[ -z ${SHA:-} ]] || environment+=(--setenv="SHA=$SHA")
+for variable in PATH DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_DATA_HOME BEAMNG_GAME_DIR ARCADE_CLIENTS_HOME ARCADE_OWN_USER; do
+  [[ ! -v $variable ]] || environment+=("--setenv=$variable=${!variable}")
+done
 
 exec systemd-run --user --collect --pty --wait --unit="arcade-playtest-$run" \
   --working-directory="$checkout" --setenv=ARCADE_TEST_MODE= --setenv=ARCADE_PASSWD_HOME= \

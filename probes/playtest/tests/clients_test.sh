@@ -58,11 +58,36 @@ if $scope; then
   : > "$WORLD/scopes/$unit"
   WORLD_SCOPE=$unit exec "${command_args[@]}"
 fi
+unit=${unit%.service}
 [[ ! -e $WORLD/units/$unit ]] || { echo "Unit $unit.service was already loaded" >&2; exit 1; }
 pid=$(<"$WORLD/nextpid")
 echo $((pid + 1000)) > "$WORLD/nextpid"
 echo "$pid" > "$WORLD/units/$unit"
 printf '%s 1 unshare\n' "$pid" >> "$WORLD/processes"
+if [[ -n ${MANAGED_SCENARIO:-} ]]; then
+  mode=${command_args[1]}
+  if [[ $mode == launcher ]]; then
+    listener=$((pid + 1))
+    [[ $MANAGED_SCENARIO != unrelated ]] || listener=7200
+    printf '%s %s BeamMP-Launcher\n' "$listener" "$pid" >> "$WORLD/processes"
+    [[ $MANAGED_SCENARIO == unrelated ]] || printf '/test/%s.service\n' "$unit" > "$WORLD/group-$listener"
+    printf 'LISTEN 0 128 127.0.0.1:%s 0.0.0.0:* users:(("BeamMP-Launcher",pid=%s,fd=3))\n'       "${command_args[3]}" "$listener" >> "$WORLD/listeners"
+  else
+    grep -Fq $'show\t-p\tControlGroup' "$WORLD/calls" || exit 6
+    [[ $MANAGED_SCENARIO != game-fails ]] || exit 7
+    game=$((pid + 1))
+    [[ $MANAGED_SCENARIO != timeout ]] || exit 0
+    printf '%s %s BeamNG.drive.x6\n' "$game" "$pid" >> "$WORLD/processes"
+    printf '/test/%s.service\n' "$unit" > "$WORLD/group-$game"
+    profile=${command_args[2]}/current launch=${command_args[4]}
+    [[ $MANAGED_SCENARIO != wrong-profile ]] || profile="$ARCADE_OWN_USER"
+    [[ $MANAGED_SCENARIO != wrong-launch ]] || launch=wrong
+    game_exe=$BEAMNG_GAME_DIR/BinLinux/BeamNG.drive.x64
+    printf '%s\n' "$game_exe" > "$WORLD/exe-$game"
+    printf '%s\0' "$game_exe" -nosteam -mcpport "${command_args[3]}" -arcadeLaunch "$launch" -userpath "$profile" > "$WORLD/args-$game"
+    if [[ $MANAGED_SCENARIO == replaced ]]; then sed -i 's/pid=5001,/pid=7200,/' "$WORLD/listeners"; fi
+  fi
+fi
 echo "Running as unit: $unit.service"
 STUB
 cat > "$tmp/world-bin/systemctl" <<'STUB'
@@ -78,9 +103,12 @@ if [[ -n ${BUS_DOWN:-} ]]; then
 fi
 case $command in
   show)
-    [[ $* == '-p MainPID --value '* ]] || exit 2
     unit=${4%.service}
-    if [[ -e $WORLD/units/$unit ]]; then cat -- "$WORLD/units/$unit"; else echo 0; fi ;;
+    case $2 in
+      MainPID) if [[ -e $WORLD/units/$unit ]]; then cat -- "$WORLD/units/$unit"; else echo 0; fi ;;
+      ControlGroup) [[ -e $WORLD/units/$unit ]] && printf '/test/%s.service\n' "$unit" ;;
+      *) exit 2 ;;
+    esac ;;
   is-active)
     if [[ $1 == --quiet ]]; then
       [[ -e $WORLD/units/${2%.service} ]]
@@ -390,6 +418,7 @@ reset_world() {
   : > "$world/signals"
   rm -rf -- "$world/pair"
   rm -f -- "$world"/args-* "$world"/exe-* "$world"/rewrite-* "$world"/uid-*
+  rm -f -- "$world"/group-*
   rm -f -- "$world"/start-* "$world"/startcalls-* "$world/direct-steam" "$world/steam-ran" "$world/ps-failed-once"
   rm -rf -- "$world/scopes"
   mkdir -p "$world/pair"
@@ -778,7 +807,8 @@ proc_exe() {
   [[ -f $WORLD/exe-$1 ]] || return 1
   cat "$WORLD/exe-$1"
 }
-export -f world_die arcade_signal proc_start proc_args proc_uid proc_exe
+proc_group() { cat -- "$WORLD/group-$1" 2>/dev/null; }
+export -f world_die arcade_signal proc_start proc_args proc_uid proc_exe proc_group
 own=$ARCADE_OWN_USER
 own_settings=$own/settings/settings.json
 own_fast=(ARCADE_OWN_TIMEOUT=1 ARCADE_CLIENTS_POLL=0.05)
@@ -1360,4 +1390,64 @@ case $first in bash*) echo args-own;; esac')
 for expectation in start-absent=1 start-self=0 uid-absent=1 uid-self=0 uid-own args-absent=1 args-self=0 args-own; do
   grep -Fxq -- "$expectation" <<< "$real_probe" || fail "real process probes: expected $expectation in: $real_probe"
 done
+# This Steam handoff drops the profile argument and writes into the ordinary folder.
+cat > "$tmp/world-bin/steam" <<'STUB'
+#!/usr/bin/env bash
+: > "$WORLD/steam-ran"
+printf 'unconfined Steam write\n' > "$ARCADE_PASSWD_HOME/.local/share/BeamNG/BeamNG.drive/current/mods/multiplayer/sentinel.zip"
+STUB
+# An ordinary Steam game and launcher can stay open while we preflight the native route.
+reset_world
+own_game
+listen 127.0.0.1 4444 beammp-launcher 6101
+export BEAMNG_GAME_DIR="$tmp/BeamNG test game"
+mkdir -p "$BEAMNG_GAME_DIR/BinLinux" "$ARCADE_PASSWD_HOME/.local/bin"
+for path in "$BEAMNG_GAME_DIR/BinLinux/BeamNG.drive.x64" "$ARCADE_PASSWD_HOME/.local/bin/beammp-launcher"; do
+  printf '#!/bin/sh\nexit 1\n' > "$path"
+  chmod +x "$path"
+done
+"$clients" primary-preflight --port 4450 || fail 'native preflight refused with the ordinary game open'
+no_signals
+[[ ! -e $world/steam-ran ]]
+cmp "$tmp/expected" "$sentinel"
+listen 127.0.0.1 4450 unrelated 7200
+refused 'port 4450' primary-preflight --port 4450
+no_signals
+
+reset_world
+own_game
+"$clients" primary-prepare --port 4450
+managed=(primary-start --launch R-you-1 --port 4450 --auth account --bind-to arcade-playtest-R.service)
+export MANAGED_SCENARIO=ok
+env "${fast[@]}" "$clients" "${managed[@]}" >"$tmp/output" 2>"$tmp/error" || { cat "$tmp/error" >&2; fail 'managed native launch'; }
+for result in game_pid=6001 game_start=1000 launcher_pid=5001 launcher_start=1000 launcher_log_offset=0; do
+  grep -Fxq -- "$result" "$tmp/output" || fail "managed start omitted $result"
+done
+[[ ! -e $world/steam-ran ]]
+no_signals
+cmp "$tmp/expected" "$sentinel"
+status_args=(primary-status --launch R-you-1 --game-pid 6001 --game-start 1000 --launcher-pid 5001 --launcher-start 1000)
+"$clients" "${status_args[@]}"
+printf '2000\n' > "$world/start-6001"
+refused 'process identity changed' "${status_args[@]}"
+"$clients" primary-stop --launch R-you-1
+[[ ! -e $world/units/arcade-playtest-R-you-1-primary-game && ! -e $world/units/arcade-playtest-R-you-1-primary-launcher ]]
+no_signals
+
+for scenario in unrelated replaced wrong-profile wrong-launch timeout game-fails; do
+  reset_world
+  own_game
+  case $scenario in
+    unrelated|replaced) expected='launcher listener' ;;
+    wrong-profile|wrong-launch|timeout) expected='no matching BeamNG process' ;;
+    game-fails) expected='cannot start unit' ;;
+  esac
+  MANAGED_SCENARIO=$scenario start_refused "$expected" "${managed[@]}"
+  [[ ! -e $world/units/arcade-playtest-R-you-1-primary-launcher && ! -e $world/units/arcade-playtest-R-you-1-primary-game ]]
+  if [[ $scenario == unrelated ]]; then lacks 'R-you-1-primary-game' "$world/calls"; fi
+  no_signals
+  [[ ! -e $world/steam-ran ]]
+done
+unset MANAGED_SCENARIO
+
 echo 'client manager tests passed'

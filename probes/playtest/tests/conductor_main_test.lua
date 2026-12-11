@@ -63,12 +63,14 @@ local function newWorld(o)
   w.keep, w.report = w.checkout .. '/.playtest/keep', w.checkout .. '/.playtest/' .. w.run
   w.serverLog = w.checkout .. '/.playtest/server.log'
   w.stateDir, w.lockPath = dir .. '/state', dir .. '/lock/arcade-playtest.lock'
-  w.ownRoot, w.clientsHome = dir .. '/own', dir .. '/clients'
-  w.ownLauncherLog = dir .. '/own-launcher.log'
+  w.legacyRoot, w.clientsHome = dir .. '/own', dir .. '/clients'
+  w.ownRoot = w.mode == 'game' and w.legacyRoot or w.clientsHome .. '/primary/current'
+  w.legacyLauncherLog = dir .. '/own-launcher.log'
+  w.ownLauncherLog = w.mode == 'game' and w.legacyLauncherLog or w.clientsHome .. '/primary/launcher/Launcher.log'
   w.clientsBin, w.installer = w.base .. '/probes/playtest/clients', w.base .. '/probes/playtest/install.sh'
-  sh('mkdir', '-p', w.checkout .. '/.playtest', w.checkout .. '/scripts', w.base .. '/probes/playtest', w.ownRoot,
-    w.clientsHome .. '/slot1/current', w.clientsHome .. '/slot1/launcher', w.clientsHome .. '/slot2/current',
-    w.clientsHome .. '/slot2/launcher', dir .. '/lock')
+  sh('mkdir', '-p', w.checkout .. '/.playtest', w.checkout .. '/scripts', w.base .. '/probes/playtest', w.legacyRoot,
+    w.ownRoot, w.clientsHome .. '/primary/launcher', w.clientsHome .. '/slot1/current', w.clientsHome .. '/slot1/launcher',
+    w.clientsHome .. '/slot2/current', w.clientsHome .. '/slot2/launcher', dir .. '/lock')
   write(w.serverLog, '')
   w.clientsJson = o.clients
 
@@ -117,7 +119,19 @@ local function newWorld(o)
     if first == 'env' and second and second:match('^PLAYTEST_KEEP=') then
       return w.stage(w, argv, limit)
     elseif first == w.clientsBin then
-      if second == 'own-check' then
+      if second == 'primary-preflight' or second == 'primary-prepare' then
+        eq(table.concat(argv,' ',3),'--port 4450')
+        w:event(second)
+        return true,'',0
+      elseif second == 'primary-stop' then
+        eq(argv[3],'--launch')
+        w:event('primary-stop:' .. argv[4])
+        return true,'',0
+      elseif second == 'primary-status' then
+        local pid = tonumber(argv[6])
+        if w.alive[pid] then return true,'',0 end
+        return false,'',3
+      elseif second == 'own-check' or (second == 'check' and argv[3] == 'primary') then
         w:event('own-check')
         w.time = w.time + (w.ownCheckCost or 0)
         return not w.ownCheckFails, w.ownCheckFails and 'own game closed' or 'ok\n', w.ownCheckFails and 1 or 0
@@ -258,7 +272,7 @@ local function newWorld(o)
     for _, r in ipairs(opts.roles) do
       local root = r.kind == 'own' and opts.ownRoot or opts.clientsHome .. '/' .. r.name .. '/current'
       ctl.clients[r.role] = {role = r.role, spec = r, root = root, protocol = root .. '/settings/arcade-playtest',
-        serial = 0, leaveNow = false}
+        launcherLog = r.kind == 'own' and opts.primaryManaged and w.ownLauncherLog or nil, serial = 0, leaveNow = false}
     end
     function ctl:start(role)
       w:event('start:' .. role)
@@ -314,7 +328,9 @@ local function newWorld(o)
 
   function w:argv(extra)
     local a
-    if self.mode == 'game' then
+    if self.mode == 'sign-in' then
+      a = {'sign-in', '--run', self.run, '--checkout', self.checkout}
+    elseif self.mode == 'game' then
       a = {'game', '--run', self.run, '--checkout', self.checkout, '--server-port', '30814', '--server-unit', 'test-server',
         '--server-log', self.serverLog}
     else
@@ -328,7 +344,7 @@ local function newWorld(o)
   function w:deps()
     return {sys = self.sys, files = files, state = state, ownership = self.ownership, clientctl = self.clientctl,
       report = report, roles = roles, json = json, base = self.base, lockPath = self.lockPath, stateDir = self.stateDir,
-      ownRoot = self.ownRoot, clientsHome = self.clientsHome, ownLauncherLog = self.ownLauncherLog,
+      ownRoot = self.legacyRoot, clientsHome = self.clientsHome, ownLauncherLog = self.legacyLauncherLog,
       out = function(text) self.out[#self.out + 1] = text; self.outTimes[#self.out] = self.time end}
   end
   function w:go(argv) return main.run(argv or self:argv(), self:deps()) end
@@ -345,6 +361,75 @@ local function newWorld(o)
   end
   function w:protocol(role) return self.ctl.clients[role].protocol end
   return w
+end
+
+local function managedPreflightTest()
+  local w = newWorld()
+  local run = w.sys.run
+  function w.sys.run(argv, limit)
+    if argv[1] == w.clientsBin and argv[2] == 'primary-preflight' then
+      w:event('primary-preflight')
+      return false, 'port 4450 is already in use', 1
+    end
+    return run(argv, limit)
+  end
+  eq(w:go(), 1)
+  eq(w:count('primary-preflight'), 1)
+  eq(w:count('stage'), 0, 'a primary conflict refuses before staging')
+  eq(w:count('kill'), 0, 'preflight does not close an ordinary process')
+  contains(w:output(), 'port 4450 is already in use')
+end
+
+local function signInTest()
+  local w = newWorld({mode = 'sign-in'})
+  local protocol = w.ownRoot .. '/settings/arcade-playtest'
+  local key = w.clientsHome .. '/primary/launcher/key'
+  write(w.legacyLauncherLog, 'ordinary launcher data')
+  w.realCtl = true
+  w.clientctl = {new = function(opts)
+    eq(opts.ownRoot, w.ownRoot)
+    assert(opts.primaryManaged and opts.signIn)
+    w.ctl = require("clientctl").new(opts)
+    return w.ctl
+  end}
+  w.ownership.listener = function(_, port) eq(port,4450); return 11 end
+  local output
+  function w.sys.spawn(argv, path)
+    eq(argv[1],w.clientsBin)
+    eq(argv[2],'primary-start')
+    eq(table.concat(argv,' ',3),'--launch ' .. w.run .. '-you-1 --port 4450 --auth account --bind-to arcade-playtest-' .. w.run .. '.service')
+    local units = {}
+    for _, record in ipairs(assert(state.open(w.stateDir,w.run)):records()) do
+      if record.kind == 'unit' then units[record.value] = true end
+    end
+    local prefix = 'arcade-playtest-' .. w.run .. '-you-1-primary-'
+    assert(units[prefix .. 'launcher.service'] and units[prefix .. 'game.service'])
+    assert(not exists(protocol .. '/join.json') and not exists(protocol .. '/mailbox.json'))
+    output = path
+    return 40
+  end
+  function w.sys.wait(pid, block)
+    eq(pid,40)
+    write(output,'game_pid=10\ngame_start=1000\nlauncher_pid=11\nlauncher_start=2000\nlauncher_log_offset=0\n')
+    w.alive[10] = true
+    return true,0
+  end
+  w:at(2,function(self)
+    write(key,'managed login')
+    write(self.ownRoot .. '/beamng.log','manual sign-in log\n')
+    self.alive[10] = false
+  end)
+  eq(w:go(),0,w:output())
+  eq(w:count('stage'),0)
+  eq(w:count('server-ok'),0)
+  eq(w:count('primary-stop:' .. w.run .. '-you-1'),1)
+  eq(w:count('kill'),0)
+  eq(read(key),'managed login')
+  eq(read(w.legacyLauncherLog),'ordinary launcher data')
+  assert(not exists(protocol .. '/join.json') and not exists(protocol .. '/mailbox.json'))
+  contains(w:output(),'Close the game when finished')
+  contains(w:reportText(),'Result: PASS')
+  eq(read(w.report .. '/logs/you-' .. w.run .. '-you-1/beamng.log'),'manual sign-in log\n')
 end
 
 local function lockTests()
@@ -535,7 +620,7 @@ local function runTests()
   contains(text, '41.3')
   assert(text:find('PASS b', 1, true) < text:find('PASS a', 1, true), 'lines are ordered by at across roles')
   assert(text:find('late note', 1, true) > text:find('PASS a', 1, true))
-  local order = {'stage', 'server-ok', 'own-check', 'create:slot1', 'check:slot1', 'install:own', 'install:slot1', 'start:driver', 'start:guest'}
+  local order = {'primary-preflight', 'stage', 'server-ok', 'primary-prepare', 'own-check', 'create:slot1', 'check:slot1', 'install:own', 'install:slot1', 'start:driver', 'start:guest'}
   local last = 0
   for _, name in ipairs(order) do
     local i = w:index(name)
@@ -1622,13 +1707,13 @@ local function round2Tests()
     w.ctl = ctl
     return ctl
   end}
-  w.ownership.listener = function() return nil end
+  w.ownership.listener = function(_,port) if port == 4450 then return 11 end end
   w.ownership.connection = function() return nil end
   local jobs = {}
   function w.sys.spawn(argv, path)
     w.pids = w.pids + 1
     local command = argv[2]
-    jobs[w.pids] = {command = command, path = path, at = w.time + (command:match('start$') and 30 or 3)}
+    jobs[w.pids] = {command = command, client = argv[3], path = path, at = w.time + (command:match('start$') and 30 or 3)}
     return w.pids
   end
   function w.sys.wait(pid, block)
@@ -1636,13 +1721,13 @@ local function round2Tests()
     if w.time < job.at then return false end
     jobs[pid] = nil
     local out = ''
-    local own = job.command:match('^own%-') ~= nil
+    local own = job.command:match('^primary%-') ~= nil
     if job.command == 'prepare' then
-      files.prepareOwn(w.clientsHome .. '/slot1/current', w.run, 'demo')
+      files.prepareOwn(w.clientsHome .. '/' .. job.client .. '/current', w.run, 'demo')
     elseif job.command:match('start$') then
       local game = own and 10 or 20
       w.alive[game] = true
-      out = 'game_pid=' .. game .. '\nlauncher_pid=' .. (game + 1) .. '\nlauncher_log_offset=0\n'
+      out = 'game_pid=' .. game .. '\nlauncher_pid=' .. (game + 1) .. '\nlauncher_log_offset=0\ngame_start=1000\nlauncher_start=2000\n'
     else
       w.alive[own and 10 or 20] = nil
     end
@@ -2200,6 +2285,8 @@ local ok, err = xpcall(function()
   ownerDeadlineTests()
   logTests()
   shotThroughMain()
+  managedPreflightTest()
+  signInTest()
   recoveryTests()
   reportTests()
   shotTests()

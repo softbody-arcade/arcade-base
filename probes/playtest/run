@@ -11,7 +11,7 @@ for argument in "$@"; do
   [[ $argument != *'$('* ]] || refuse 'an argument contains $('
 done
 
-(($# >= 1)) || refuse 'usage: run suite|game|stop ...'
+(($# >= 1)) || refuse 'usage: run suite|game|sign-in|stop ...'
 mode=$1
 shift
 
@@ -25,7 +25,7 @@ if [[ $mode == stop ]]; then
   (($# == 0)) || refuse 'usage: run stop'
   exec "$base/probes/playtest/clients" own-stop
 fi
-[[ $mode == suite || $mode == game ]] || refuse 'usage: run suite|game|stop ...'
+[[ $mode == suite || $mode == game || $mode == sign-in ]] || refuse 'usage: run suite|game|sign-in|stop ...'
 
 declare -A given=()
 stage_args=()
@@ -45,30 +45,37 @@ while (($#)); do
   esac
 done
 
-for required in --checkout --server-port --server-unit --server-log; do
-  [[ -n ${given[$required]:-} ]] || refuse "missing $required"
-done
+[[ -n ${given[--checkout]:-} ]] || refuse 'missing --checkout'
+if [[ $mode == sign-in ]]; then
+  ((${#given[@]} == 1 && ${#stage_args[@]} == 0)) || refuse 'sign-in accepts only --checkout'
+else
+  for required in --server-port --server-unit --server-log; do
+    [[ -n ${given[$required]:-} ]] || refuse "missing $required"
+  done
+fi
 if [[ $mode == suite ]]; then
   for required in --suite --keep --report --stage; do
     [[ -n ${given[$required]:-} ]] || refuse "missing $required"
   done
 else
   for forbidden in --suite --keep --report --stage --sha; do
-    [[ -z ${given[$forbidden]:-} ]] || refuse "$forbidden is not valid for game"
+    [[ -z ${given[$forbidden]:-} ]] || refuse "$forbidden is not valid for $mode"
   done
-  ((${#stage_args[@]} == 0)) || refuse '--stage-arg is not valid for game'
+  ((${#stage_args[@]} == 0)) || refuse "--stage-arg is not valid for $mode"
 fi
 
 suite=${given[--suite]:-}
 sha=${given[--sha]:-}
-port=${given[--server-port]}
-unit=${given[--server-unit]}
+port=${given[--server-port]:-}
+unit=${given[--server-unit]:-}
 if [[ $mode == suite ]]; then
   [[ $suite =~ ^[A-Za-z0-9_]+$ ]] || refuse 'invalid suite name'
   [[ -z $sha || $sha =~ ^[0-9a-f]{40}$ || $sha =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] || refuse 'invalid --sha'
 fi
-[[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || refuse 'invalid server port'
-[[ $unit =~ ^[A-Za-z0-9_.-]+$ ]] || refuse 'invalid server unit'
+if [[ $mode != sign-in ]]; then
+  [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || refuse 'invalid server port'
+  [[ $unit =~ ^[A-Za-z0-9_.-]+$ ]] || refuse 'invalid server unit'
+fi
 [[ -d ${given[--checkout]} ]] || refuse 'checkout is not an existing directory'
 checkout=$(realpath -e -- "${given[--checkout]}") || refuse 'cannot resolve the checkout'
 
@@ -78,7 +85,7 @@ inside() {
   [[ $resolved == "$checkout"/* ]] || refuse "$1 is outside the checkout"
   printf '%s\n' "$resolved"
 }
-log=$(inside --server-log "${given[--server-log]}")
+if [[ $mode != sign-in ]]; then log=$(inside --server-log "${given[--server-log]}"); fi
 if [[ $mode == suite ]]; then
   stage=$(inside --stage "${given[--stage]}")
   keep=$(inside --keep "${given[--keep]}")
@@ -91,9 +98,12 @@ main=$base/probes/playtest/conductor/main.lua
 [[ -f $main ]] || refuse 'the conductor is missing'
 
 id=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
-run=${suite:-game}-$(date +%Y%m%d-%H%M%S)-$id
+run=${suite:-$mode}-$(date +%Y%m%d-%H%M%S)-$id
 
-args=("$mode" --run "$run" --checkout "$checkout" --server-port "$port" --server-unit "$unit" --server-log "$log")
+args=("$mode" --run "$run" --checkout "$checkout")
+if [[ $mode != sign-in ]]; then
+  args+=(--server-port "$port" --server-unit "$unit" --server-log "$log")
+fi
 if [[ $mode == suite ]]; then
   args+=(--suite "$suite" --keep "$keep" --report "$report" --stage "$stage")
   for value in "${stage_args[@]}"; do args+=(--stage-arg "$value"); done
