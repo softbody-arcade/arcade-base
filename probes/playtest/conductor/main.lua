@@ -593,6 +593,7 @@ local function observe(ctx)
             item.lateOutcome = outcome.outcome
           else
             item.outcome, item.outcomeReason = outcome.outcome, outcome.reason
+            if not (c.pending and c.pending.restart and c.pending.stopIssued) then c.terminal = c.terminal or outcome end
             if outcome.outcome == 'stopped' and outcome.reason ~= 'unloaded' then item.failedStop = true end
           end
         end

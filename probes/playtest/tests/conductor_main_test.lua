@@ -1916,7 +1916,10 @@ local function realClientWorld()
     w.ctl = ctl
     return ctl
   end}
-  w.ownership.listener = function(_,port) if port == 4450 then return 11 end end
+  w.ownership.listener = function(_,port)
+    if port == 4450 then return 11 end
+    if port == 4446 then return 21 end
+  end
   w.ownership.connection = function() return nil end
   local jobs = {}
   function w.sys.spawn(argv, path)
@@ -2060,14 +2063,28 @@ local function round2Tests()
 end
 
 local function realRestartReportTests()
-  for _, reason in ipairs({'abort','unloaded'}) do
+  for _, case in ipairs({'unloaded','dead','died before stop','terminal before stop','main observed','completed','abort'}) do
     local w = realClientWorld()
     function w:onClientStop(client)
       eq(client,'slot1')
-      self:putOutcome('b','stopped',{reason=reason})
+      self:putOutcome('b','stopped',{reason=case == 'abort' and 'abort' or 'unloaded'})
     end
     w:at(45,function(self)
       self.ctl.clients.a.verified = true
+      if case == 'dead' then
+        eq(self.ctl.clients.b.alive,true,'the guest was alive at the last poll')
+        self.alive[20] = false
+      elseif case == 'completed' then
+        self:putOutcome('b','completed')
+      elseif case == 'main observed' then
+        self:putOutcome('b','stopped',{reason='unloaded'})
+        local tick = self.ctl.tick
+        function self.ctl:tick(now)
+          self.tick = tick
+          assert(os.remove(self.clients.b.protocol .. '/outcome.json'))
+          return tick(self,now)
+        end
+      end
       write(self:protocol('a') .. '/requests.jsonl',json.encode({run=self.run,launch=self:launch('a'),
         invocation=self.run,id='rejoin-b',kind='rejoin',role='b'}) .. '\n')
     end)
@@ -2084,13 +2101,33 @@ local function realRestartReportTests()
         self:finish(role,{{at=90,kind='pass',name=role}},{a={'a'},b={'b'}})
       end
     end)
-    local healthy = reason == 'unloaded'
-    eq(w:go(),healthy and 0 or 1,w:output())
+    local deps = w:deps()
+    if case == 'died before stop' or case == 'terminal before stop' then
+      deps.state = setmetatable({new=function(dir,run)
+        local journal = state.new(dir,run)
+        local record = journal.record
+        function journal:record(kind,value)
+          record(self,kind,value)
+          if kind == 'client' and value.restartRequest == 'rejoin-b' and value.outcome == nil then
+            if case == 'died before stop' then w.alive[20] = false
+            else w:putOutcome('b','stopped',{reason='unloaded'}) end
+          end
+        end
+        return journal
+      end},{__index=state})
+    end
+    local healthy = case == 'unloaded' or case == 'completed'
+    eq(main.run(w:argv(),deps),healthy and 0 or 1,case .. ': ' .. w:output())
     local text = w:reportText()
     contains(text,healthy and 'Result: PASS' or 'Result: FAIL')
-    contains(text,'[b/' .. w.run .. '-b-1] ' .. (healthy and 'restarted' or 'stopped'))
+    local prior = case == 'completed' and 'completed' or healthy and 'restarted' or 'stopped'
+    contains(text,'[b/' .. w.run .. '-b-1] ' .. prior)
     contains(text,'[b/' .. w.run .. '-b-2] completed')
     contains(text,'overall: 2 PASS, 0 FAIL')
+    local history = w.ctl.history[1]
+    eq(history.restartRequest,'rejoin-b')
+    eq(history.restartStopVerified,case == 'unloaded' or case == 'abort')
+    if case == 'terminal before stop' or case == 'main observed' then eq(history.priorOutcome.reason,'unloaded') end
   end
 end
 
