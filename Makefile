@@ -46,9 +46,11 @@ playtest-check:
 	bash -n probes/playtest/clients
 	bash -n probes/playtest/lib/clients-common.sh
 	bash -n probes/playtest/lib/clients-ns.sh
+	bash -n probes/playtest/lib/discovery.sh
 	bash -n probes/playtest/lib/service-run
 	bash -n probes/playtest/run
 	bash -n probes/playtest/tests/fake-service-run
 	bash probes/playtest/tests/clients_test.sh
 	bash probes/playtest/tests/clients_ns_test.sh
+	bash probes/playtest/tests/discovery_test.sh
 	bash probes/playtest/tests/run_test.sh
