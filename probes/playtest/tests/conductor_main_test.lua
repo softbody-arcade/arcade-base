@@ -2519,6 +2519,31 @@ local function round4Tests()
     contains(w:reportText(), 'after the deadline')
   end)
 
+  case('ownership wait checks that admitted results still match the archive', function()
+    local w = newWorld()
+    completedBeforeColdLoad(w, {{at = 2, kind = 'pass', name = 'a'}})
+    w:at(500, function(self)
+      self.lineBuffers[self:launch('you')] = ''
+      self:putLines('you', {{at = 2, kind = 'fail', name = 'a'}})
+    end)
+    w:at(670, function(self) self.ctl.clients.you.verified = true end)
+    eq(w:go(), 1, 'a PASS replaced at its original index cannot pass after the ownership wait')
+    assert(w.time >= 670)
+    contains(w:reportText(), 'result integrity')
+    contains(w:reportText(), 'conflicting records')
+  end)
+
+  case('an ownership sample can finish across the suite cutoff', function()
+    local w = newWorld()
+    completedBeforeColdLoad(w, {{at = 2, kind = 'pass', name = 'a'}})
+    w:at(612, function(self)
+      self.time = 615
+      self.ctl.clients.you.verified = true
+    end)
+    eq(w:go(), 0, 'a tick already checking ownership can finish after the suite cutoff')
+    contains(w:reportText(), 'PASS a')
+  end)
+
   case('ownership wait ends at the original joined attempt limit', function()
     local w = newWorld()
     completedBeforeColdLoad(w, {{at = 2, kind = 'pass', name = 'a'}})

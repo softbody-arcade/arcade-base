@@ -760,7 +760,17 @@ local function ownershipTail(ctx, mono)
     end
     attempts[role.role] = {launch = c.launch, attempt = c.attempt, completed = completed}
   end
-  if deadline > mono then return attempts, deadline end
+  if deadline > ctx.deadline and deadline > mono then return attempts, deadline end
+end
+
+local function sameOwnershipAttempts(ctx, attempts)
+  for _, role in ipairs(ctx.roles) do
+    local c, saved = ctx.ctl.clients[role.role], attempts[role.role]
+    local outcome = saved.completed and 'completed' or 'stopped'
+    if not c or c.pending or c.job or c.launch ~= saved.launch or c.attempt ~= saved.attempt
+      or ctx.launches[saved.launch].outcome ~= outcome then return false end
+  end
+  return true
 end
 
 local function safeTick(ctx)
@@ -781,7 +791,7 @@ end
 
 local function loop(ctx)
   local sys = ctx.sys
-  local attempts, ownershipDeadline
+  local attempts, ownershipDeadline, pastAttempts, pastOwnershipDeadline
   while true do
     local mono = sys.mono()
     if not attempts and mono < ctx.deadline then
@@ -798,7 +808,11 @@ local function loop(ctx)
     if not attempts and mono >= ctx.deadline then
       ctx.frozen = true
       attempts, ownershipDeadline = ownershipTail(ctx, mono)
+      if not attempts and pastAttempts and mono < pastOwnershipDeadline and sameOwnershipAttempts(ctx, pastAttempts) then
+        attempts, ownershipDeadline = pastAttempts, pastOwnershipDeadline
+      end
       if not attempts then return false, 'deadline exceeded' end
+      ctx.ownershipWait = true
     end
     local checked, complete = pcall(finished, ctx, mono)
     if not checked then return false, 'conductor error: ' .. tostring(complete) end
@@ -811,6 +825,7 @@ local function loop(ctx)
       return true
     end
     if ownershipDeadline and mono >= ownershipDeadline then return false, 'deadline exceeded' end
+    if not attempts then pastAttempts, pastOwnershipDeadline = ownershipTail(ctx, mono) end
     local ticked, running, reason = pcall(ctx.ctl.tick, ctx.ctl, sys.now(), attempts)
     if not ticked then return false, 'conductor error: ' .. tostring(running) end
     if ctx.ctl.failed then return false, ctx.ctl.failed end
@@ -865,11 +880,12 @@ local function collectLogs(ctx, c)
   if not ok then ctx.out('could not collect logs for ' .. c.launch .. ': ' .. tostring(err)) end
 end
 
-local function lateNote(ctx, role, item)
+local function lateNote(ctx, role, item, lines)
   local parts = {}
   if item.lateMeta then parts[#parts + 1] = 'metadata' end
   if item.lateOutcome then parts[#parts + 1] = 'an outcome' end
-  if item.lateLines then parts[#parts + 1] = item.lateLines .. ' line(s)' end
+  local count = math.max(item.lateLines or 0, lines or 0)
+  if count > 0 then parts[#parts + 1] = count .. ' line(s)' end
   if #parts > 0 then
     ctx.rep:addNote(role .. ': ' .. table.concat(parts, ', ') .. ' of ' .. item.launch
       .. ' first appeared after the deadline and are not counted')
@@ -878,7 +894,7 @@ end
 
 local function launchResult(ctx, role, launch, directory, current)
   local item = ctx.launches[launch]
-  if current and ctx.frozen and item then
+  if current and ctx.frozen and not ctx.ownershipWait and item then
     local lines = {}
     for index, record in pairs(item.lines) do lines[#lines + 1] = {index = index, record = record} end
     table.sort(lines, function(a, b) return a.index < b.index end)
@@ -890,7 +906,7 @@ local function launchResult(ctx, role, launch, directory, current)
   local observed, cursor = item and item.lines or {}, item and item.cursor or 0
   local lateCount = 0
   local ok, records, meta, outcome, info = pcall(readLaunchFiles, ctx.deps, ctx.a.run, ctx.invocation, launch, directory, ctx.suite)
-  local late = current and ctx.deadline ~= nil and ctx.sys.mono() >= ctx.deadline
+  local late = current and afterDeadline(ctx)
   if not ok then
     ctx.out('could not read ' .. launch .. ': ' .. tostring(records))
     records, meta, outcome, info = {}, nil, nil, nil
@@ -933,7 +949,9 @@ local function launchResult(ctx, role, launch, directory, current)
     end
   end
   if late then
-    if lateCount > 0 then
+    if item then
+      lateNote(ctx, role, item, lateCount)
+    elseif lateCount > 0 then
       ctx.rep:addNote(role .. ': ' .. lateCount .. ' line(s) of ' .. launch
         .. ' first appeared after the deadline and are not counted')
     end
