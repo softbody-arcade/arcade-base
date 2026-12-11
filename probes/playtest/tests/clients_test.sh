@@ -155,11 +155,16 @@ case $command in
       elif [[ -n ${STOP_FAILS:-} ]]; then
         echo "Failed to stop $unit.service: Interactive authentication required." >&2
         status=1
-      else
+      elif ! grep -Fxq 'ActiveState=failed' "$WORLD/exit-$unit" 2>/dev/null; then
         rm -f -- "$WORLD/units/$unit"
       fi
     done
     exit $status ;;
+  reset-failed)
+    [[ $# == 2 && $1 == -- ]] || exit 2
+    unit=${2%.service}
+    [[ -e $WORLD/units/$unit ]] && grep -Fxq 'ActiveState=failed' "$WORLD/exit-$unit" || exit 1
+    rm -f -- "$WORLD/units/$unit" ;;
   list-units)
     [[ $* == '--plain --no-legend --all --type=service '* ]] || exit 2
     for file in "$WORLD"/units/*; do
@@ -1513,6 +1518,7 @@ printf 'ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainCode=1\nE
 refused 'managed game exited unsuccessfully (result exit-code, status 7)' "${status_args[@]}" --sign-in
 "$clients" primary-stop --launch R-you-1 --owner "$owner"
 [[ ! -e $world/units/$game_unit ]]
+has $'systemctl\t--user\treset-failed\t--\t'"$game_unit.service" "$world/calls"
 
 unset MANAGED_SCENARIO
 
