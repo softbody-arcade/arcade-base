@@ -59,6 +59,10 @@ if arg[1] == '--recover' or mode == 'hold' then
     journal:record('unit', {type = 'primary', name = 'arcade-playtest-' .. collision .. '-primary-' .. part .. '.service',
       launch = collision, owner = owner, part = part})
   end
+  for _, part in ipairs({'launcher','game'}) do
+    journal:record('unit', 'arcade-playtest-' .. run .. '-driver-4-primary-' .. part .. '.service')
+  end
+  journal:record('unit', 'arcade-playtest-' .. run .. '-slot1-game.service')
   local launcherLog = root .. '/Launcher.log'
   journal:record('client', {role = 'driver', name = 'own', launch = launch, dir = root .. '/launch', root = root,
     launcherLog = launcherLog, launcherLogOffset = 4, gamePid = 6000, gameStart = 1000, launcherPid = 5000, launcherStart = 2000})
@@ -319,7 +323,11 @@ wait "$runner" && status=0 || status=$?
 for service in game launcher; do
   grep -Fxq -- "--user stop arcade-playtest-$run_id-driver-1-primary-$service.service" "$SYSTEMCTL_LOG" || fail "recovery did not stop the recorded $service unit"
 done
-[[ $(wc -l < "$SYSTEMCTL_LOG") == 2 ]] || fail 'recovery stopped an unrecorded unit'
+if grep -Fq -- "arcade-playtest-$run_id-driver-4-primary-" "$SYSTEMCTL_LOG"; then
+  fail 'recovery stopped an unclaimed primary unit from an old journal'
+fi
+grep -Fxq -- "--user stop -- arcade-playtest-$run_id-slot1-game.service" "$SYSTEMCTL_LOG" || fail 'recovery skipped a legacy extra-client unit'
+[[ $(wc -l < "$SYSTEMCTL_LOG") == 3 ]] || fail 'recovery stopped an unrecorded unit'
 recovered_logs=$report/logs/driver-$run_id-driver-1
 [[ $(<"$recovered_logs/Launcher.log") == 'managed launcher during run' ]] || fail 'recovery lost the launcher log or its offset'
 grep -Fxq 'managed game during run' "$recovered_logs/beamng.log" || fail 'recovery lost the managed game log'

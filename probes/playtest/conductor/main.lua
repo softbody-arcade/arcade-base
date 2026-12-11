@@ -278,7 +278,12 @@ local function recoverOne(deps, run, out)
     if record.kind == 'run' and type(value) == 'table' then
       for k, v in pairs(value) do info[k] = v end
     elseif record.kind == 'unit' then
-      units[#units + 1] = value
+      local part = type(value) == 'string' and value:match('^arcade%-playtest%-.+%-primary%-([a-z]+)%.service$')
+      if part == 'launcher' or part == 'game' then
+        out('recovery: left ' .. value .. ' in place: no primary ownership claim')
+      else
+        units[#units + 1] = value
+      end
     elseif record.kind == 'created' and type(value) == 'string' then
       paths[#paths + 1] = value
     elseif record.kind == 'client' and type(value) == 'table' and type(value.launch) == 'string' then

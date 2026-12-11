@@ -71,6 +71,14 @@ printf '%s 1 unshare\n' "$pid" >> "$WORLD/processes"
 if [[ -n ${MANAGED_SCENARIO:-} ]]; then
   printf 'Description=%s\nBindsTo=%s\nRemainAfterExit=%s\n' "$description" "$binder" "$retained" > "$WORLD/properties-$unit"
   mode=${command_args[1]}
+  if [[ $MANAGED_SCENARIO == "$mode-exited" ]]; then
+    printf 'ActiveState=active\nSubState=exited\nResult=success\nExecMainCode=1\nExecMainStatus=0\n' > "$WORLD/exit-$unit"
+    exit 0
+  fi
+  if [[ $MANAGED_SCENARIO == "$mode-failed-before-ready" ]]; then
+    printf 'ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=7\n' > "$WORLD/exit-$unit"
+    exit 0
+  fi
   if [[ $mode == launcher ]]; then
     listener=$((pid + 1))
     [[ $MANAGED_SCENARIO != unrelated ]] || listener=7200
@@ -1447,6 +1455,10 @@ done
 [[ ! -e $world/steam-ran ]]
 no_signals
 cmp "$tmp/expected" "$sentinel"
+for part in launcher game; do
+  has 'RemainAfterExit=yes' "$world/properties-arcade-playtest-R-you-1-primary-$part"
+done
+lacks '--collect' "$world/calls"
 status_args=(primary-status --launch R-you-1 --owner "$owner" --game-pid 6001 --game-start 1000 --launcher-pid 5001 --launcher-start 1000)
 "$clients" "${status_args[@]}"
 printf '2000\n' > "$world/start-6001"
@@ -1455,17 +1467,20 @@ refused 'process identity changed' "${status_args[@]}"
 [[ ! -e $world/units/arcade-playtest-R-you-1-primary-game && ! -e $world/units/arcade-playtest-R-you-1-primary-launcher ]]
 no_signals
 
-for scenario in unrelated replaced wrong-profile wrong-launch timeout game-fails; do
+for scenario in unrelated replaced wrong-profile wrong-launch timeout game-fails launcher-exited game-exited game-failed-before-ready; do
   reset_world
   own_game
   case $scenario in
     unrelated|replaced) expected='launcher listener' ;;
     wrong-profile|wrong-launch|timeout) expected='no matching BeamNG process' ;;
     game-fails) expected='cannot start unit' ;;
+    launcher-exited) expected='unit stopped before the launcher listener opened (state active/exited' ;;
+    game-exited) expected='unit stopped before the game started (state active/exited' ;;
+    game-failed-before-ready) expected='result exit-code, status 7' ;;
   esac
   MANAGED_SCENARIO=$scenario start_refused "$expected" "${managed[@]}"
   [[ ! -e $world/units/arcade-playtest-R-you-1-primary-launcher && ! -e $world/units/arcade-playtest-R-you-1-primary-game ]]
-  if [[ $scenario == unrelated ]]; then lacks 'R-you-1-primary-game' "$world/calls"; fi
+  if [[ $scenario == unrelated || $scenario == launcher-exited ]]; then lacks 'R-you-1-primary-game' "$world/calls"; fi
   no_signals
   [[ ! -e $world/steam-ran ]]
 done
