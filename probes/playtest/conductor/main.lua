@@ -277,7 +277,7 @@ local function recoverOne(deps, run, out)
     local value = record.value
     if record.kind == 'run' and type(value) == 'table' then
       for k, v in pairs(value) do info[k] = v end
-    elseif record.kind == 'unit' and type(value) == 'string' then
+    elseif record.kind == 'unit' then
       units[#units + 1] = value
     elseif record.kind == 'created' and type(value) == 'string' then
       paths[#paths + 1] = value
@@ -295,9 +295,26 @@ local function recoverOne(deps, run, out)
   local issued = {}
   for _, item in ipairs(order) do issued[item.launch] = true end
   for i = #units, 1, -1 do
-    local ok, text, code = sys.run({'systemctl', '--user', 'stop', '--', units[i]}, 60)
-    if not ok and not unitAbsent(ok, text, code) then
-      problems[#problems + 1] = 'could not stop ' .. units[i] .. ': ' .. tail(tostring(text), 300)
+    local unit = units[i]
+    local argv, label
+    if type(unit) == 'string' then
+      argv, label = {'systemctl', '--user', 'stop', '--', unit}, unit
+    elseif type(unit) == 'table' and unit.type == 'primary' and type(unit.launch) == 'string'
+      and unit.launch:match('^(.*)%-[a-z][a-z0-9_]*%-[1-9]%d*$') == run
+      and type(unit.owner) == 'string' and #unit.owner == 24 and unit.owner:match('^[0-9a-f]+$')
+      and (unit.part == 'game' or unit.part == 'launcher')
+      and unit.name == 'arcade-playtest-' .. unit.launch .. '-primary-' .. unit.part .. '.service' then
+      argv = {deps.base .. '/probes/playtest/clients', 'primary-stop', '--launch', unit.launch, '--owner', unit.owner,
+        '--unit', unit.part}
+      label = unit.name
+    end
+    if argv then
+      local ok, text, code = sys.run(argv, 60)
+      if not ok and not (type(unit) == 'string' and unitAbsent(ok, text, code)) then
+        problems[#problems + 1] = 'could not stop ' .. label .. ': ' .. tail(tostring(text), 300)
+      end
+    else
+      problems[#problems + 1] = 'invalid unit record in ' .. run
     end
   end
   for _, path in ipairs(paths) do
@@ -852,8 +869,8 @@ local function cleanup(ctx, failure, handoff)
     local command
     if role.kind == 'extra' then
       command = {ctx.clientsBin, 'stop', role.name, '--unit-prefix', 'arcade-playtest-' .. ctx.a.run}
-    elseif c and c.primaryUnits then
-      command = {ctx.clientsBin, 'primary-stop', '--launch', c.launch}
+    elseif c and c.primaryOwner then
+      command = {ctx.clientsBin, 'primary-stop', '--launch', c.launch, '--owner', c.primaryOwner}
     end
     if command then
       local ok, text = sys.run(command, 120)
@@ -909,6 +926,17 @@ local function limited(ctx, seconds)
   return math.max(1, math.min(seconds, ctx.deadline - ctx.sys.mono()))
 end
 
+local function managedClientsHome(sys, path)
+  if ('/' .. path .. '/'):find('/../', 1, true) or path:find('\n', 1, true) then
+    return nil, 'invalid managed client path ' .. path
+  end
+  -- Keep symlinks visible so the client tree checks can reject them before writing.
+  local ok, text = sys.run({'realpath', '-ms', '--', path})
+  local root = ok and text:match('^(/[^\n]*)\n$')
+  if not root then return nil, 'cannot resolve the managed client directory: ' .. tostring(text) end
+  return root
+end
+
 local function runLocked(a, deps, out)
   local sys = deps.sys
   for _, run in ipairs(deps.state.unfinished(deps.stateDir)) do
@@ -926,8 +954,12 @@ local function runLocked(a, deps, out)
   journal:record('run', {mode = a.mode, suite = a.suite, report = ctx.reportDir, keep = a.keep, checkout = a.checkout})
   ctx.rep = deps.report.new{dir = ctx.reportDir, suite = a.suite, mode = a.mode}
   local managed, signIn = a.mode ~= 'game', a.mode == 'sign-in'
-  local ownRoot = managed and deps.clientsHome .. '/primary/current' or deps.ownRoot
+  local clientsHome, ownRoot = deps.clientsHome, deps.ownRoot
   if managed then
+    local root, err = managedClientsHome(sys, clientsHome)
+    if not root then return finishEarly(ctx, err) end
+    clientsHome = root:gsub('/$', '')
+    ownRoot = clientsHome .. '/primary/current'
     local ok, text = sys.run({ctx.clientsBin, 'primary-preflight', '--port', tostring(PRIMARY_PORT)}, limited(ctx, 120))
     if not ok then return finishEarly(ctx, 'primary preflight failed: ' .. tail(tostring(text), 1000)) end
     local late = startupExpired(ctx, 'staging the server or preparing sign-in')
@@ -1006,7 +1038,7 @@ local function runLocked(a, deps, out)
   for _, role in ipairs(ctx.roles) do
     late = startupExpired(ctx, 'installing into ' .. role.name)
     if late then return late end
-    local root = role.kind == 'own' and ownRoot or deps.clientsHome .. '/' .. role.name .. '/current'
+    local root = role.kind == 'own' and ownRoot or clientsHome .. '/' .. role.name .. '/current'
     local argv = {'bash', ctx.installer}
     if a.mode == 'suite' then argv[#argv + 1], argv[#argv + 2] = '--suites', a.keep end
     argv[#argv + 1] = root
@@ -1019,7 +1051,7 @@ local function runLocked(a, deps, out)
   ctx.ctl = deps.clientctl.new{sys = sys, files = deps.files, ownership = deps.ownership, state = journal,
     dir = ctx.reportDir, run = a.run, invocation = ctx.invocation, suite = a.suite,
     serverPort = tonumber(a.serverPort), serverUnit = a.serverUnit, serverLog = a.serverLog,
-    clientsBin = ctx.clientsBin, roles = ctx.roles, ownRoot = ownRoot, clientsHome = deps.clientsHome,
+    clientsBin = ctx.clientsBin, roles = ctx.roles, ownRoot = ownRoot, clientsHome = clientsHome,
     ownLauncherLog = deps.ownLauncherLog, primaryManaged = managed, primaryPort = PRIMARY_PORT, signIn = signIn}
   local failure
   for _, role in ipairs(ctx.roles) do

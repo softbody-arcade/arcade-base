@@ -128,8 +128,13 @@ local function newWorld(o)
         w:event('primary-stop:' .. argv[4])
         return true,'',0
       elseif second == 'primary-status' then
-        local pid = tonumber(argv[6])
+        local pid = tonumber(argv[8])
         if w.alive[pid] then return true,'',0 end
+        if argv[#argv] == '--sign-in' then
+          w:event('sign-in exit')
+          if w:count('sign-in exit') == 1 then return false,'',4 end
+          if w.exitFailure then return false,w.exitFailure,1 end
+        end
         return false,'',3
       elseif second == 'own-check' or (second == 'check' and argv[3] == 'primary') then
         w:event('own-check')
@@ -380,8 +385,24 @@ local function managedPreflightTest()
   contains(w:output(), 'port 4450 is already in use')
 end
 
-local function signInTest()
+local function managedRootSpellingTest()
+  local w = newWorld()
+  local original = w.deps
+  function w:deps()
+    local deps = original(self)
+    deps.clientsHome = deps.clientsHome .. '///'
+    return deps
+  end
+  w:at(2,function(self) self:finish('you',{{at=2,kind='pass',name='normalized'}},{you={'normalized'}}) end)
+  eq(w:go(),0,w:output())
+  eq(w.ctlOpts.ownRoot,w.ownRoot)
+  assert(not exists(w:protocol('you') .. '/join.json'))
+  assert(not exists(w:protocol('you') .. '/mailbox.json'))
+end
+
+local function signInTest(exitFailure)
   local w = newWorld({mode = 'sign-in'})
+  w.exitFailure = exitFailure
   local protocol = w.ownRoot .. '/settings/arcade-playtest'
   local key = w.clientsHome .. '/primary/launcher/key'
   write(w.legacyLauncherLog, 'ordinary launcher data')
@@ -397,13 +418,15 @@ local function signInTest()
   function w.sys.spawn(argv, path)
     eq(argv[1],w.clientsBin)
     eq(argv[2],'primary-start')
-    eq(table.concat(argv,' ',3),'--launch ' .. w.run .. '-you-1 --port 4450 --auth account --bind-to arcade-playtest-' .. w.run .. '.service')
+    local owner = argv[6]
+    eq(table.concat(argv,' ',3),'--launch ' .. w.run .. '-you-1 --owner ' .. owner .. ' --port 4450 --auth account --bind-to arcade-playtest-' .. w.run .. '.service --sign-in')
     local units = {}
     for _, record in ipairs(assert(state.open(w.stateDir,w.run)):records()) do
-      if record.kind == 'unit' then units[record.value] = true end
+      if record.kind == 'unit' then units[record.value.name] = record.value.owner end
     end
     local prefix = 'arcade-playtest-' .. w.run .. '-you-1-primary-'
-    assert(units[prefix .. 'launcher.service'] and units[prefix .. 'game.service'])
+    eq(units[prefix .. 'launcher.service'],owner)
+    eq(units[prefix .. 'game.service'],owner)
     assert(not exists(protocol .. '/join.json') and not exists(protocol .. '/mailbox.json'))
     output = path
     return 40
@@ -419,7 +442,8 @@ local function signInTest()
     write(self.ownRoot .. '/beamng.log','manual sign-in log\n')
     self.alive[10] = false
   end)
-  eq(w:go(),0,w:output())
+  eq(w:go(),exitFailure and 1 or 0,w:output())
+  eq(w:count('sign-in exit'),2)
   eq(w:count('stage'),0)
   eq(w:count('server-ok'),0)
   eq(w:count('primary-stop:' .. w.run .. '-you-1'),1)
@@ -428,7 +452,8 @@ local function signInTest()
   eq(read(w.legacyLauncherLog),'ordinary launcher data')
   assert(not exists(protocol .. '/join.json') and not exists(protocol .. '/mailbox.json'))
   contains(w:output(),'Close the game when finished')
-  contains(w:reportText(),'Result: PASS')
+  contains(w:reportText(),exitFailure and 'Result: FAIL' or 'Result: PASS')
+  if exitFailure then contains(w:output(),exitFailure) end
   eq(read(w.report .. '/logs/you-' .. w.run .. '-you-1/beamng.log'),'manual sign-in log\n')
 end
 
@@ -2287,6 +2312,8 @@ local ok, err = xpcall(function()
   shotThroughMain()
   managedPreflightTest()
   signInTest()
+  signInTest('managed game exited unsuccessfully (result exit-code, status 7)')
+  managedRootSpellingTest()
   recoveryTests()
   reportTests()
   shotTests()

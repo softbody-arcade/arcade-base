@@ -129,13 +129,24 @@ local function spawn(self, c, args)
   c.job = {pid=self.sys.spawn(args, path), path=path, command=command}
 end
 
+local function serviceOwner()
+  local source = assert(io.open('/dev/urandom','rb'))
+  local bytes = source:read(12)
+  assert(source:close())
+  assert(bytes and #bytes == 12, 'could not generate managed service ownership marker')
+  return (bytes:gsub('.',function(byte) return ('%02x'):format(byte:byte()) end))
+end
+
 local function startPrimary(self, c, auth)
-  local prefix = 'arcade-playtest-' .. c.launch .. '-primary'
-  self.state:record('unit', prefix .. '-launcher.service')
-  self.state:record('unit', prefix .. '-game.service')
-  c.primaryUnits = true
-  spawn(self,c,{'primary-start','--launch',c.launch,'--port',tostring(c.port),'--auth',auth,
-    '--bind-to',self.prefix .. '.service'})
+  local prefix, owner = 'arcade-playtest-' .. c.launch .. '-primary-', serviceOwner()
+  for _, part in ipairs({'launcher','game'}) do
+    self.state:record('unit',{type='primary', name=prefix .. part .. '.service', launch=c.launch, owner=owner, part=part})
+  end
+  c.primaryOwner = owner
+  local args = {'primary-start','--launch',c.launch,'--owner',owner,'--port',tostring(c.port),'--auth',auth,
+    '--bind-to',self.prefix .. '.service'}
+  if self.signIn then args[#args + 1] = '--sign-in' end
+  spawn(self,c,args)
 end
 
 local function prepared(self, c)
@@ -198,7 +209,7 @@ local function beginLaunch(self, c, resumeAt, joinNow)
   c.left, c.stopped, c.ended, c.verified, c.completed = false, false, false, false, false
   c.go, c.granted, c.status, c.joinedAt = nil, nil, nil, nil
   c.gamePid, c.launcherPid, c.gameStart, c.launcherStart, c.launcherOffset = nil, nil, nil, nil, nil
-  c.primaryUnits, c.signInClosed = nil, nil
+  c.primaryOwner, c.signInClosed = nil, nil
   c.badSamples, c.alive = 0, nil
   self.state:record('client',{role=c.role,name=c.spec.name,launch=c.launch,dir=c.dir,root=c.root,launcherLog=c.launcherLog})
   if self.signIn then
@@ -240,7 +251,7 @@ function Control:joined(role)
 end
 
 local function stop(self, c)
-  if c.managed then spawn(self,c,{'primary-stop','--launch',c.launch})
+  if c.managed then spawn(self,c,{'primary-stop','--launch',c.launch,'--owner',c.primaryOwner})
   elseif c.spec.kind == 'own' then spawn(self,c,{'own-stop'})
   else spawn(self,c,{'stop',c.spec.name,'--unit-prefix',self.prefix}) end
 end
@@ -429,9 +440,12 @@ local function request(self, source, r)
 end
 
 local function managedAlive(self, c)
-  local ok, output, code = self.sys.run({self.clientsBin,'primary-status','--launch',c.launch,
+  local args = {self.clientsBin,'primary-status','--launch',c.launch,'--owner',c.primaryOwner,
     '--game-pid',tostring(c.gamePid),'--game-start',tostring(c.gameStart),
-    '--launcher-pid',tostring(c.launcherPid),'--launcher-start',tostring(c.launcherStart)},5,0.5)
+    '--launcher-pid',tostring(c.launcherPid),'--launcher-start',tostring(c.launcherStart)}
+  if self.signIn then args[#args + 1] = '--sign-in' end
+  local ok, output, code = self.sys.run(args,5,0.5)
+  if code == 4 and self.signIn then return nil end
   if not ok and code ~= 3 then
     fail(self,c,'managed process verification failed: ' .. output)
     return false
@@ -469,8 +483,8 @@ local function advance(self, c, now)
   local alive
   if c.managed then alive = managedAlive(self,c)
   else alive = self.sys.run({'kill','-0','--',tostring(c.gamePid)}) end
+  if alive == nil or self.failed then return end
   c.alive = alive
-  if self.failed then return end
   if self.signIn then
     if not alive then c.signInClosed = true; record(self,c,'closed') end
     return

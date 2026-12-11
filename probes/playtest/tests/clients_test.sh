@@ -42,6 +42,7 @@ cat > "$tmp/world-bin/systemd-run" <<'STUB'
 (IFS=$'\t'; printf 'systemd-run\t%s\n' "$*") >> "$WORLD/calls"
 unit=
 scope=false
+description= binder= retained=no
 command_args=()
 after=false
 for argument in "$@"; do
@@ -50,6 +51,9 @@ for argument in "$@"; do
   fi
   [[ $argument != --unit=* ]] || unit=${argument#--unit=}
   [[ $argument != --scope ]] || scope=true
+  [[ $argument != --description=* ]] || description=${argument#--description=}
+  [[ $argument != BindsTo=* ]] || binder=${argument#BindsTo=}
+  [[ $argument != --remain-after-exit ]] || retained=yes
 done
 [[ -n $unit ]] || exit 2
 if $scope; then
@@ -65,6 +69,7 @@ echo $((pid + 1000)) > "$WORLD/nextpid"
 echo "$pid" > "$WORLD/units/$unit"
 printf '%s 1 unshare\n' "$pid" >> "$WORLD/processes"
 if [[ -n ${MANAGED_SCENARIO:-} ]]; then
+  printf 'Description=%s\nBindsTo=%s\nRemainAfterExit=%s\n' "$description" "$binder" "$retained" > "$WORLD/properties-$unit"
   mode=${command_args[1]}
   if [[ $mode == launcher ]]; then
     listener=$((pid + 1))
@@ -73,7 +78,7 @@ if [[ -n ${MANAGED_SCENARIO:-} ]]; then
     [[ $MANAGED_SCENARIO == unrelated ]] || printf '/test/%s.service\n' "$unit" > "$WORLD/group-$listener"
     printf 'LISTEN 0 128 127.0.0.1:%s 0.0.0.0:* users:(("BeamMP-Launcher",pid=%s,fd=3))\n'       "${command_args[3]}" "$listener" >> "$WORLD/listeners"
   else
-    grep -Fq $'show\t-p\tControlGroup' "$WORLD/calls" || exit 6
+    grep -Fq $'\t-p\tControlGroup' "$WORLD/calls" || exit 6
     [[ $MANAGED_SCENARIO != game-fails ]] || exit 7
     game=$((pid + 1))
     [[ $MANAGED_SCENARIO != timeout ]] || exit 0
@@ -105,6 +110,20 @@ case $command in
   show)
     unit=${4%.service}
     case $2 in
+      LoadState)
+        unit=${@: -1}
+        unit=${unit%.service}
+        if [[ ! -e $WORLD/units/$unit ]]; then
+          printf 'LoadState=not-found\nTransient=no\n'
+        elif [[ -f $WORLD/properties-$unit ]]; then
+          printf 'LoadState=loaded\nTransient=yes\nControlGroup=/test/%s.service\n' "$unit"
+          cat -- "$WORLD/properties-$unit"
+          if [[ -f $WORLD/exit-$unit ]]; then cat -- "$WORLD/exit-$unit"
+          else printf 'ActiveState=active\nSubState=running\n'; fi
+        else
+          printf 'LoadState=loaded\nTransient=yes\nDescription=foreign fixture\n'
+        fi ;;
+
       MainPID) if [[ -e $WORLD/units/$unit ]]; then cat -- "$WORLD/units/$unit"; else echo 0; fi ;;
       ControlGroup) [[ -e $WORLD/units/$unit ]] && printf '/test/%s.service\n' "$unit" ;;
       *) exit 2 ;;
@@ -418,7 +437,7 @@ reset_world() {
   : > "$world/signals"
   rm -rf -- "$world/pair"
   rm -f -- "$world"/args-* "$world"/exe-* "$world"/rewrite-* "$world"/uid-*
-  rm -f -- "$world"/group-*
+  rm -f -- "$world"/group-* "$world"/properties-* "$world"/exit-*
   rm -f -- "$world"/start-* "$world"/startcalls-* "$world/direct-steam" "$world/steam-ran" "$world/ps-failed-once"
   rm -rf -- "$world/scopes"
   mkdir -p "$world/pair"
@@ -1417,20 +1436,22 @@ no_signals
 reset_world
 own_game
 "$clients" primary-prepare --port 4450
-managed=(primary-start --launch R-you-1 --port 4450 --auth account --bind-to arcade-playtest-R.service)
+owner=0123456789abcdef01234567
+managed=(primary-start --launch R-you-1 --owner "$owner" --port 4450 --auth account --bind-to arcade-playtest-R.service)
 export MANAGED_SCENARIO=ok
-env "${fast[@]}" "$clients" "${managed[@]}" >"$tmp/output" 2>"$tmp/error" || { cat "$tmp/error" >&2; fail 'managed native launch'; }
+absolute_clients=$(realpath -e -- "$clients")
+(cd "$tmp" && ARCADE_CLIENTS_HOME='arcade [clients]///' env "${fast[@]}" "$absolute_clients" "${managed[@]}") >"$tmp/output" 2>"$tmp/error" || { cat "$tmp/error" >&2; fail 'managed native launch'; }
 for result in game_pid=6001 game_start=1000 launcher_pid=5001 launcher_start=1000 launcher_log_offset=0; do
   grep -Fxq -- "$result" "$tmp/output" || fail "managed start omitted $result"
 done
 [[ ! -e $world/steam-ran ]]
 no_signals
 cmp "$tmp/expected" "$sentinel"
-status_args=(primary-status --launch R-you-1 --game-pid 6001 --game-start 1000 --launcher-pid 5001 --launcher-start 1000)
+status_args=(primary-status --launch R-you-1 --owner "$owner" --game-pid 6001 --game-start 1000 --launcher-pid 5001 --launcher-start 1000)
 "$clients" "${status_args[@]}"
 printf '2000\n' > "$world/start-6001"
 refused 'process identity changed' "${status_args[@]}"
-"$clients" primary-stop --launch R-you-1
+"$clients" primary-stop --launch R-you-1 --owner "$owner"
 [[ ! -e $world/units/arcade-playtest-R-you-1-primary-game && ! -e $world/units/arcade-playtest-R-you-1-primary-launcher ]]
 no_signals
 
@@ -1448,6 +1469,36 @@ for scenario in unrelated replaced wrong-profile wrong-launch timeout game-fails
   no_signals
   [[ ! -e $world/steam-ran ]]
 done
+for part in launcher game; do
+  reset_world
+  own_game
+  collision=arcade-playtest-R-you-1-primary-$part
+  printf '9200\n' > "$world/units/$collision"
+  start_refused 'cannot start unit' "${managed[@]}"
+  [[ -e $world/units/$collision ]] || fail "failed submission stopped the foreign $part unit"
+  "$clients" primary-stop --launch R-you-1 --owner "$owner"
+  [[ -e $world/units/$collision ]] || fail "normal cleanup stopped the foreign $part unit"
+  no_signals
+done
+
+reset_world
+own_game
+env "${fast[@]}" "$clients" "${managed[@]}" --sign-in >"$tmp/output" 2>"$tmp/error"
+game_unit=arcade-playtest-R-you-1-primary-game
+has 'RemainAfterExit=yes' "$world/properties-$game_unit"
+world_die 6001
+status=0
+"$clients" "${status_args[@]}" --sign-in || status=$?
+exit_is "$status" 4 'PID exited before systemd published its result'
+printf 'ActiveState=active\nSubState=exited\nResult=success\nExecMainCode=1\nExecMainStatus=0\n' > "$world/exit-$game_unit"
+status=0
+"$clients" "${status_args[@]}" --sign-in || status=$?
+exit_is "$status" 3 'clean sign-in game shutdown'
+printf 'ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=7\n' > "$world/exit-$game_unit"
+refused 'managed game exited unsuccessfully (result exit-code, status 7)' "${status_args[@]}" --sign-in
+"$clients" primary-stop --launch R-you-1 --owner "$owner"
+[[ ! -e $world/units/$game_unit ]]
+
 unset MANAGED_SCENARIO
 
 echo 'client manager tests passed'

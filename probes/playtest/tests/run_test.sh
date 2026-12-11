@@ -17,7 +17,11 @@ sha=0123456789abcdef0123456789abcdef01234567
 
 cat > "$base/probes/playtest/clients" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$CLIENTS_LOG"
+if [[ $1 == own-stop ]]; then
+  printf '%s\n' "$*" >> "$CLIENTS_LOG"
+else
+  exec "$REPO_ROOT/probes/playtest/clients" "$@"
+fi
 STUB
 chmod +x "$base/probes/playtest/clients"
 
@@ -46,8 +50,15 @@ if arg[1] == '--recover' or mode == 'hold' then
   journal:record('run', {mode = 'suite', suite = 'demo', report = report, commit = 'abc'})
   local launch = run .. '-driver-1'
   local prefix = 'arcade-playtest-' .. launch .. '-primary-'
-  journal:record('unit', prefix .. 'launcher.service')
-  journal:record('unit', prefix .. 'game.service')
+  local owner = '0123456789abcdef01234567'
+  for _, part in ipairs({'launcher','game'}) do
+    journal:record('unit', {type = 'primary', name = prefix .. part .. '.service', launch = launch, owner = owner, part = part})
+  end
+  for serial, part in ipairs({'launcher','game'}) do
+    local collision = run .. '-driver-' .. (serial + 1)
+    journal:record('unit', {type = 'primary', name = 'arcade-playtest-' .. collision .. '-primary-' .. part .. '.service',
+      launch = collision, owner = owner, part = part})
+  end
   local launcherLog = root .. '/Launcher.log'
   journal:record('client', {role = 'driver', name = 'own', launch = launch, dir = root .. '/launch', root = root,
     launcherLog = launcherLog, launcherLogOffset = 4, gamePid = 6000, gameStart = 1000, launcherPid = 5000, launcherStart = 2000})
@@ -99,7 +110,21 @@ exit "${STUB_EXIT:-0}"
 STUB
 cat > "$tmp/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+if [[ $2 == show ]]; then
+  unit=${@: -1}
+  run=$(<"$STUB_DIR/run.id")
+  printf 'LoadState=loaded\nTransient=yes\n'
+  printf 'BindsTo=arcade-playtest-%s.service\n' "$run"
+  if [[ $unit == "arcade-playtest-$run-driver-1-primary-"* ]]; then
+    printf 'Description=Arcade playtest primary 0123456789abcdef01234567\n'
+  else
+    printf 'Description=Unrelated systemd service\n'
+  fi
+elif [[ $2 == stop ]]; then
+  printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+else
+  exit 1
+fi
 STUB
 chmod +x "$tmp/sysbin/systemd-run" "$tmp/bin/systemctl"
 export SYSTEMD_RUN_ARGS=$tmp/systemd-run.args SYSTEMCTL_LOG=$tmp/systemctl.log
@@ -292,7 +317,7 @@ wait "$runner" && status=0 || status=$?
 [[ ! -e $root/settings/arcade-playtest/join.json ]] || fail 'recovery left the managed join request'
 [[ $(<"$root/settings/arcade-playtest/mailbox.json") == *'later-driver-1'* ]] || fail 'recovery removed a later run’s mailbox'
 for service in game launcher; do
-  grep -Fxq -- "--user stop -- arcade-playtest-$run_id-driver-1-primary-$service.service" "$SYSTEMCTL_LOG" || fail "recovery did not stop the recorded $service unit"
+  grep -Fxq -- "--user stop arcade-playtest-$run_id-driver-1-primary-$service.service" "$SYSTEMCTL_LOG" || fail "recovery did not stop the recorded $service unit"
 done
 [[ $(wc -l < "$SYSTEMCTL_LOG") == 2 ]] || fail 'recovery stopped an unrecorded unit'
 recovered_logs=$report/logs/driver-$run_id-driver-1

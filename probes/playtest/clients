@@ -7,7 +7,7 @@ source "$here/lib/discovery.sh"
 my_uid=$(id -u) || refuse id 'cannot read the account id'
 
 usage() {
-  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | primary-prepare [--port <port>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all | primary-preflight --port <port> | primary-start --launch <id> --port <port> --auth <mode> --bind-to <unit> | primary-stop --launch <id> | own-check | own-start --launch <id> | own-stop'
+  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | primary-prepare [--port <port>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all | primary-preflight --port <port> | primary-start --launch <id> --owner <id> --port <port> --auth <mode> --bind-to <unit> [--sign-in] | primary-stop --launch <id> --owner <id> | own-check | own-start --launch <id> | own-stop'
 }
 
 slot_ports() {
@@ -229,15 +229,23 @@ cleanup_start() {
   local i
   $start_ok && return 0
   trap - EXIT
-  for ((i = ${#started_units[@]} - 1; i >= 0; i--)); do stop_unit "${started_units[i]}" || true; done
+  for ((i = ${#started_units[@]} - 1; i >= 0; i--)); do
+    if [[ ${name:-} == primary ]]; then stop_primary_unit "${started_units[i]}" || true
+    else stop_unit "${started_units[i]}" || true; fi
+  done
 }
 
 start_unit() {
   local unit=$1
   shift
-  # A failed systemd-run can still have submitted the managed service.
-  if [[ ${name:-} == primary ]]; then started_units+=("$unit"); fi
-  systemd-run --user --collect --unit="$unit" -p 'UnsetEnvironment=ARCADE_TEST_MODE ARCADE_PASSWD_HOME' "${bind_args[@]}" "$@" >&2 ||
+  local -a options=(--collect)
+  if [[ ${name:-} == primary ]]; then
+    # A failed systemd-run can still have submitted our transient service.
+    started_units+=("$unit")
+    if [[ $unit == "$game_unit" ]] && $sign_in; then options=(--remain-after-exit); fi
+    options+=("--description=$unit_description")
+  fi
+  systemd-run --user "${options[@]}" --unit="$unit" -p 'UnsetEnvironment=ARCADE_TEST_MODE ARCADE_PASSWD_HOME' "${bind_args[@]}" "$@" >&2 ||
     refuse "$unit" 'cannot start unit'
   if [[ ${name:-} != primary ]]; then started_units+=("$unit"); fi
 }
@@ -734,10 +742,18 @@ primary_ports() {
   mcp=29440
 }
 
-primary_root() {
-  local home
+managed_clients_home() {
+  local home given
   home=$(account_home) || exit 1
-  root=${ARCADE_CLIENTS_HOME:-$home/.local/share/BeamNG-arcade}/primary
+  given=${ARCADE_CLIENTS_HOME:-$home/.local/share/BeamNG-arcade}
+  [[ /$given/ != */../* && $given != *$'\n'* ]] || refuse "$given" 'invalid managed client path'
+  # Normalize path spelling while retaining symlinks for the destination checks.
+  realpath -ms -- "$given" || refuse "$given" 'cannot resolve the managed client directory'
+}
+
+primary_root() {
+  root=$(managed_clients_home) || exit 1
+  root=${root%/}/primary
 }
 
 primary_preflight() {
@@ -755,9 +771,33 @@ if [[ ${ARCADE_TEST_MODE:-} != 1 ]] || ! declare -F proc_group >/dev/null; then
   }
 fi
 
+declare -A primary_unit=()
+read_primary_unit() {
+  local output key value
+  primary_unit=()
+  output=$(systemctl --user show -p LoadState -p Transient -p Description -p BindsTo -p ControlGroup \
+    -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -- "$1") || return 2
+  while IFS='=' read -r key value; do
+    [[ -z $key ]] || primary_unit[$key]=$value
+  done <<< "$output"
+  [[ -n ${primary_unit[LoadState]-} ]] || return 2
+  [[ ${primary_unit[LoadState]} == loaded && ${primary_unit[Transient]-} == yes &&
+    ${primary_unit[Description]-} == "$unit_description" && ${primary_unit[BindsTo]-} == "$bind_to" ]]
+}
+
+stop_primary_unit() {
+  local status=0
+  read_primary_unit "$1" || status=$?
+  case $status in
+    0) stop_unit "$1" ;;
+    1) return 0 ;; # Missing or belongs to a different invocation.
+    *) printf '%s: cannot verify managed service ownership\n' "$1" >&2; return 1 ;;
+  esac
+}
+
 unit_group() {
-  local group
-  group=$(systemctl --user show -p ControlGroup --value "$1") || return 1
+  read_primary_unit "$1" || return 1
+  local group=${primary_unit[ControlGroup]-}
   [[ $group == /* && $group != / ]] || return 1
   printf '%s\n' "$group"
 }
@@ -862,12 +902,33 @@ primary_start() {
     "$game_pid" "$game_start" "$listener_pid" "$listener_start" "$offset"
 }
 
+primary_game_exit() {
+  # With RemainAfterExit, systemd preserves the result until we stop the unit.
+  # The PID can disappear just before the manager records that result.
+  if ! $sign_in; then return 3; fi
+  read_primary_unit "$game_unit" || refuse "$game_unit" 'cannot verify the managed game exit'
+  if [[ ${primary_unit[ActiveState]-} == active ]]; then
+    if [[ ${primary_unit[SubState]-} != exited ]]; then return 4; fi
+    if [[ ${primary_unit[Result]-} == success && ${primary_unit[ExecMainCode]-} == 1 &&
+      ${primary_unit[ExecMainStatus]-} == 0 ]]; then return 3; fi
+  elif [[ ${primary_unit[ActiveState]-} == deactivating ]]; then
+    return 4
+  fi
+  refuse "$game_unit" "managed game exited unsuccessfully (result ${primary_unit[Result]-unknown}, status ${primary_unit[ExecMainStatus]-unknown})"
+}
+
 primary_status() {
   local status=0 current group
   current=$(proc_start "$game_pid") || status=$?
-  if (( status == 1 )); then return 3; fi
-  group=$(unit_group "$game_unit") && [[ $current == "$game_start" ]] && pid_in_group "$game_pid" "$group" &&
-    [[ $(proc_start "$game_pid") == "$game_start" ]] || refuse "pid $game_pid" 'managed game process identity changed'
+  if (( status == 1 )); then primary_game_exit; return "$?"; fi
+  if [[ $current != "$game_start" ]]; then refuse "pid $game_pid" 'managed game process identity changed'; fi
+  if ! group=$(unit_group "$game_unit") || ! pid_in_group "$game_pid" "$group" ||
+    [[ $(proc_start "$game_pid") != "$game_start" ]]; then
+    status=0
+    proc_start "$game_pid" >/dev/null || status=$?
+    if (( status == 1 )); then primary_game_exit; return "$?"; fi
+    refuse "pid $game_pid" 'managed game process identity changed'
+  fi
   group=$(unit_group "$launcher_unit") && pid_in_group "$launcher_pid" "$group" &&
     [[ $(proc_start "$launcher_pid") == "$launcher_start" ]] || refuse "pid $launcher_pid" 'managed launcher process identity changed'
 }
@@ -885,29 +946,43 @@ case $command in
     primary_preflight
     exit 0 ;;
   primary-start|primary-status|primary-stop)
-    (( $# >= 3 )) && [[ $2 == --launch ]] || usage "$command"
-    launch=$3
-    [[ $launch =~ ^[A-Za-z0-9_-]+$ ]] || refuse "$launch" 'invalid managed launch id'
+    (( $# >= 5 )) && [[ $2 == --launch && $4 == --owner ]] || usage "$command"
+    launch=$3 owner=$5
+    [[ $launch =~ ^([A-Za-z0-9_-]+)-[a-z][a-z0-9_]*-[1-9][0-9]*$ ]] || refuse "$launch" 'invalid managed launch id'
+    bind_to=arcade-playtest-${BASH_REMATCH[1]}.service
+    [[ $owner =~ ^[0-9a-f]{24}$ ]] || refuse "$owner" 'invalid managed service owner'
+    unit_description="Arcade playtest primary $owner"
     name=primary prefix=arcade-playtest-$launch
     launcher_unit=$prefix-primary-launcher.service game_unit=$prefix-primary-game.service
+    sign_in=false
     if [[ $command == primary-stop ]]; then
-      (( $# == 3 )) || usage "$command"
-      stop_client
+      if (( $# == 5 )); then
+        failed=0
+        stop_primary_unit "$game_unit" || failed=1
+        stop_primary_unit "$launcher_unit" || failed=1
+        exit "$failed"
+      fi
+      (( $# == 7 )) && [[ $6 == --unit ]] || usage "$command"
+      case $7 in
+        game) stop_primary_unit "$game_unit" ;;
+        launcher) stop_primary_unit "$launcher_unit" ;;
+        *) usage "$command" ;;
+      esac
     elif [[ $command == primary-status ]]; then
-      (( $# == 11 )) && [[ $4 == --game-pid && $6 == --game-start && $8 == --launcher-pid && ${10} == --launcher-start ]] || usage "$command"
-      game_pid=$5 game_start=$7 launcher_pid=$9 launcher_start=${11}
+      if (( $# == 14 )) && [[ ${14} == --sign-in ]]; then sign_in=true; fi
+      { (( $# == 13 )) || $sign_in; } && [[ $6 == --game-pid && $8 == --game-start && ${10} == --launcher-pid && ${12} == --launcher-start ]] || usage "$command"
+      game_pid=$7 game_start=$9 launcher_pid=${11} launcher_start=${13}
       for value in "$game_pid" "$game_start" "$launcher_pid" "$launcher_start"; do
         [[ $value =~ ^[1-9][0-9]*$ ]] || refuse "$value" 'invalid process identity'
       done
       primary_status
     else
-      (( $# == 9 )) && [[ $4 == --port && $6 == --auth && $8 == --bind-to ]] || usage "$command"
-      primary_ports "$5"
-      auth=$7 bind_to=$9
+      if (( $# == 12 )) && [[ ${12} == --sign-in ]]; then sign_in=true; fi
+      { (( $# == 11 )) || $sign_in; } && [[ $6 == --port && $8 == --auth && ${10} == --bind-to ]] || usage "$command"
+      primary_ports "$7"
+      auth=$9
       [[ $auth == guest || $auth == account ]] || refuse "$auth" 'invalid primary authentication'
-      run_name=${bind_to%.service}
-      [[ $bind_to =~ ^arcade-playtest-[A-Za-z0-9_-]+\.service$ && $launch == "${run_name#arcade-playtest-}"-* ]] ||
-        refuse "$bind_to" 'invalid conductor service for this launch'
+      [[ ${11} == "$bind_to" ]] || refuse "${11}" 'invalid conductor service for this launch'
       primary_root
       check_tree "$root" run
       root=$(realpath -e -- "$root") || refuse "$root" 'cannot resolve the primary client folder'
@@ -948,8 +1023,6 @@ fi
 name=$2
 [[ $name == slot1 || $name == slot2 || $name == primary && ( $command == check || $command == prepare ) ]] ||
   refuse "$name" 'expected slot1 or slot2'
-clients_home=${ARCADE_CLIENTS_HOME:-$(account_home)/.local/share/BeamNG-arcade}
-root=$clients_home/$name
 if [[ $command == stop ]]; then
   (( $# == 4 )) && [[ $3 == --unit-prefix ]] || usage "$command"
   prefix=$4
@@ -957,6 +1030,8 @@ if [[ $command == stop ]]; then
   stop_client
   exit 0
 fi
+clients_home=$(managed_clients_home) || exit 1
+root=${clients_home%/}/$name
 check_tree "$root" "$command"
 if [[ $name == primary ]]; then
   marker=$root/current/.arcade-client

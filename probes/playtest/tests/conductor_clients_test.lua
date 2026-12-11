@@ -128,7 +128,9 @@ local function fixture(declaration, managed)
     elseif argv[1] == 'clients' and argv[2] == 'primary-status' then
       eq(argv[3],'--launch')
       eq(argv[4],f:join('first').launch)
-      eq(table.concat(argv,' ',5),'--game-pid 10 --game-start 1000 --launcher-pid 11 --launcher-start 2000')
+      eq(argv[5],'--owner')
+      eq(argv[6],f.ctl.clients.first.primaryOwner)
+      eq(table.concat(argv,' ',7),'--game-pid 10 --game-start 1000 --launcher-pid 11 --launcher-start 2000')
       if f.reused then return false,'managed game process identity changed',1 end
       if not f.alive[10] then return false,'',3 end
       return true,''
@@ -182,10 +184,21 @@ local function fixture(declaration, managed)
       if command == 'primary-start' then
         local join = f:join(role)
         eq(join.launcherPort,4450)
-        eq(table.concat(argv,' ',3),'--launch ' .. join.launch .. ' --port 4450 --auth ' .. join.auth .. ' --bind-to arcade-playtest-run1.service')
+        local owner = argv[6]
+        assert(#owner == 24 and owner:match('^[0-9a-f]+$'))
+        eq(table.concat(argv,' ',3),'--launch ' .. join.launch .. ' --owner ' .. owner .. ' --port 4450 --auth ' .. join.auth .. ' --bind-to arcade-playtest-run1.service')
+        local claims = {}
+        for _, record in ipairs(f.records) do
+          local claim = record.value
+          if record.kind == 'unit' and type(claim) == 'table' and claim.launch == join.launch then
+            eq(claim.type,'primary')
+            eq(claim.owner,owner)
+            claims[claim.part] = claim.name
+          end
+        end
         local prefix = 'arcade-playtest-' .. join.launch .. '-primary'
-        assert(journalled('unit',prefix .. '-launcher.service'))
-        assert(journalled('unit',prefix .. '-game.service'))
+        eq(claims.launcher,prefix .. '-launcher.service')
+        eq(claims.game,prefix .. '-game.service')
       elseif command == 'start' then
         local args = {}
         for i = 4,#argv,2 do args[argv[i]] = argv[i+1] end
@@ -201,7 +214,9 @@ local function fixture(declaration, managed)
       f.prepared[role] = false
     else
       assert(command == 'stop' or command == 'own-stop' or command == 'primary-stop')
-      if command == 'primary-stop' then eq(table.concat(argv,' ',3),'--launch ' .. f:join('first').launch) end
+      if command == 'primary-stop' then
+        eq(table.concat(argv,' ',3),'--launch ' .. f:join('first').launch .. ' --owner ' .. f.ctl.clients.first.primaryOwner)
+      end
     end
     nextPid = nextPid + 1
     f.jobs[nextPid] = {command=command, role=role, at=f.time + delay, path=path}
@@ -299,7 +314,7 @@ local function managedOwnershipTests()
   assert(f.ctl.failed:find('managed game process identity changed',1,true))
   eq(f:box('first').go,json.null)
   f = ready()
-  local first = f:join('first').launch
+  local first, owner = f:join('first').launch, f.ctl.clients.first.primaryOwner
   f:kit('first'):append{kind='rejoin',role='first'}
   f:tick()
   f:tick(3)
@@ -308,6 +323,7 @@ local function managedOwnershipTests()
   eq(f.calls['primary-stop'],1)
   eq(f.calls['primary-start'],2)
   assert(f:join('first').launch ~= first)
+  assert(f.ctl.clients.first.primaryOwner ~= owner)
   eq(f.ctl.history[1].outcome,'restarted')
 end
 
