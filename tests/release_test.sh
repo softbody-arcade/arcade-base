@@ -366,6 +366,15 @@ check "select refuses a release branch with a leading zero" '[[ $(cat "$tmp/stat
 select_run GITHUB_EVENT_NAME=workflow_dispatch VERSION=01.2.3
 check "select refuses a manual version with a leading zero" '[[ $(cat "$tmp/status") != 0 && ! -s $tmp/output ]] && grep -q "Expected version x.y.z" "$tmp/out" && [[ ! -s $tmp/select-state/log ]]'
 
+build_test=$(sed -n '/^  build:$/,/^  publish:$/ { /^      - name: Test$/ { n; s/^        run: //p; } }' "$ROOT/.github/workflows/release.yml")
+mkdir "$tmp/build-bin"
+cat > "$tmp/build-bin/make" <<'STUB'
+#!/usr/bin/env bash
+[[ ! -v SHA && ${VERSION:-} == 1.1.0 && $# == 1 && $1 == test ]]
+STUB
+chmod +x "$tmp/build-bin/make"
+check "the release build runs make test without the workflow SHA" '[[ -n $build_test ]] && PATH="$tmp/build-bin:$PATH" SHA="$sha" VERSION=1.1.0 bash -euo pipefail -c "$build_test"'
+
 if ((failures)); then
   echo "$failures release checks failed"
   exit 1

@@ -76,7 +76,7 @@ jobs:
       - name: Install LuaJIT
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends luajit
       - name: Test
-        run: make test
+        run: env -u SHA make test
 
   publish:
     needs: [select, build]
