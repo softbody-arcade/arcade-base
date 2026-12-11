@@ -4,7 +4,10 @@ discovery_steam_roots() {
   local -n roots_result=$1
   local home path resolved existing
   home=$(account_home) || return 1
-  for path in "$home/.local/share/Steam" "$home/.steam/steam" "$home/.steam/root" "$home/.steam/debian-installation"; do
+  local -a locations=("$home/.local/share/Steam" "$home/.steam/steam" "$home/.steam/root"
+    "$home/.steam/debian-installation" "$home/Steam")
+  if [[ ${XDG_DATA_HOME-} == /* ]]; then locations+=("$XDG_DATA_HOME/Steam"); fi
+  for path in "${locations[@]}"; do
     [[ -d $path ]] || continue
     IFS= read -r -d '' resolved < <(realpath -ez -- "$path") || return 1
     for existing in "${roots_result[@]}"; do
@@ -136,7 +139,10 @@ discover_game() {
 
 discover_launcher() {
   local launcher home
-  if launcher=$(type -P beammp-launcher) && discovery_executable "$launcher"; then return 0; fi
+  if launcher=$(
+    hash -r 2>/dev/null || :
+    type -P beammp-launcher
+  ) && discovery_executable "$launcher"; then return 0; fi
   home=$(account_home) || return 1
   launcher=$home/.local/bin/beammp-launcher
   if discovery_executable "$launcher"; then return 0; fi
@@ -168,9 +174,8 @@ discovery_steam_options_safe() (
 )
 
 steam_launch_route() {
-  local -a steam_roots=()
-  if [[ ${1-} == confined ]] && discovery_steam_roots steam_roots &&
-    [[ ${#steam_roots[@]} == 1 ]] && discovery_steam_options_safe "${steam_roots[0]}/userdata"; then
+  if [[ $# == 2 && $1 == confined && $2 == /* && -d $2 && -r $2 && -x $2 ]] &&
+    discovery_steam_options_safe "$2/userdata"; then
     printf 'steam\n'
   else
     printf 'native\n'

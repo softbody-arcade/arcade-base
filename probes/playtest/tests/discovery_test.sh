@@ -15,7 +15,7 @@ source "$here/../lib/clients-common.sh"
 source "$here/../lib/discovery.sh"
 
 export ARCADE_TEST_MODE=1 ARCADE_PASSWD_HOME="$tmp/account home" SPAWN_SENTINEL="$tmp/process-started"
-unset BEAMNG_GAME_DIR
+unset BEAMNG_GAME_DIR XDG_DATA_HOME
 home=$ARCADE_PASSWD_HOME
 steam=$home/.local/share/Steam
 catalog=$steam/steamapps/libraryfolders.vdf
@@ -57,6 +57,14 @@ with_path() (
   PATH=$1
   shift
   "$@"
+)
+
+with_hashed_launcher() (
+  local cached=$1
+  PATH=$2
+  hash -p "$cached" beammp-launcher
+  discover_launcher || return 1
+  [[ $(hash -t beammp-launcher) == "$cached" ]]
 )
 
 snapshot() {
@@ -123,10 +131,21 @@ make_executable "$path_launcher"
 snapshot
 expect "$path_launcher" with_path "${path_launcher%/*}:$toolbin" discover_launcher
 expect "$launcher" with_path "$toolbin" discover_launcher
+expect "$path_launcher" with_hashed_launcher "$launcher" "${path_launcher%/*}:$toolbin"
 unchanged
 chmod -x -- "$launcher"
 snapshot
 expect_error 'beammp-launcher' with_path "$toolbin" discover_launcher
+unchanged
+
+classic_home=$home/'classic account'
+xdg_home=$home/'desktop account'
+xdg_data=$xdg_home/'shared data'
+app "$classic_home/Steam"
+app "$xdg_data/Steam"
+snapshot
+ARCADE_PASSWD_HOME="$classic_home" expect "$classic_home/Steam/steamapps/common/BeamNG.drive/BinLinux/BeamNG.drive.x64" discover_game
+ARCADE_PASSWD_HOME="$xdg_home" XDG_DATA_HOME="$xdg_data" expect "$xdg_data/Steam/steamapps/common/BeamNG.drive/BinLinux/BeamNG.drive.x64" discover_game
 unchanged
 
 account_one=$steam/userdata/111111/config/localconfig.vdf
@@ -162,9 +181,41 @@ VDF
 config "$account_one"
 config "$account_two" '"LaunchOptions" ""'
 snapshot
-expect steam steam_launch_route confined
-expect native steam_launch_route unconfined
+expect steam steam_launch_route confined "$steam"
+expect native steam_launch_route unconfined "$steam"
+expect native steam_launch_route confined
+expect native steam_launch_route confined 'relative/Steam'
+expect native steam_launch_route confined "$steam/missing"
 expect native steam_launch_route
+unchanged
+
+alternate=$xdg_data/Steam
+alternate_config=$alternate/userdata/111111/config/localconfig.vdf
+mkdir -p -- "${alternate_config%/*}"
+config "$alternate_config" '"LaunchOptions" "env SOMETHING=yes %command%"'
+snapshot
+XDG_DATA_HOME="$xdg_data" expect native steam_launch_route confined "$alternate"
+unchanged
+
+config "$alternate_config"
+config "$account_one" '"LaunchOptions" "env SOMETHING=yes %command%"'
+snapshot
+XDG_DATA_HOME="$xdg_data" expect steam steam_launch_route confined "$alternate"
+unchanged
+config "$account_one"
+
+blocked=$home/'restricted Steam'
+mkdir -p -- "$blocked/userdata/111111/config"
+chmod 700 -- "$blocked"
+config "$blocked/userdata/111111/config/localconfig.vdf" '"LaunchOptions" "env SOMETHING=yes %command%"'
+snapshot
+(
+  trap 'chmod 700 -- "$blocked"' EXIT
+  chmod 600 -- "$blocked"
+  if [[ ! -x $blocked ]]; then
+    expect native steam_launch_route confined "$blocked"
+  fi
+)
 unchanged
 
 for options in \
@@ -175,7 +226,7 @@ for options in \
   '"LaunchOptions" { "other" "" }'; do
   config "$account_two" "$options"
   snapshot
-  expect native steam_launch_route confined
+  expect native steam_launch_route confined "$steam"
   unchanged
 done
 
@@ -183,19 +234,19 @@ config "$account_two" '"LaunchOptions" "unknown %command%"'
 snapshot
 (
   set -f
-  expect native steam_launch_route confined
+  expect native steam_launch_route confined "$steam"
 )
 unchanged
 
 printf '"UserLocalConfigStore" { "Software" {' > "$account_two"
 snapshot
-expect native steam_launch_route confined
+expect native steam_launch_route confined "$steam"
 unchanged
 
 config "$account_two"
 rm -- "$account_one"
 snapshot
-expect steam steam_launch_route confined
+expect steam steam_launch_route confined "$steam"
 unchanged
 
 printf 'Discovery tests passed\n'
