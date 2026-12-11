@@ -403,12 +403,13 @@ local function checkOwnership(self, c, now, done)
     if c.badSamples >= 2 then fail(self,c,'second port ownership failed on port ' .. (c.port+1)) end
     return
   end
-  if not listenError and not peerError and listener == c.launcherPid and peer == c.launcherPid then
-    if (c.badSamples or 0) > 0 then c.clearedAt = self.sys.mono() end
+  local checkedAt = self.sys.mono()
+  if not c.verified and checkedAt - c.joinedAt >= M.SECOND_PORT_WAIT_SECONDS then
+    fail(self,c,'second port connection timed out on port ' .. (c.port+1))
+  elseif not listenError and not peerError and listener == c.launcherPid and peer == c.launcherPid then
+    if (c.badSamples or 0) > 0 then c.clearedAt = checkedAt end
     c.badSamples = 0
     c.verified = true
-  elseif not c.verified and mono - c.joinedAt >= M.SECOND_PORT_WAIT_SECONDS then
-    fail(self,c,'second port connection timed out on port ' .. (c.port+1))
   end
 end
 
@@ -562,10 +563,32 @@ local function advance(self, c, now)
   end
 end
 
-function Control:tick(now)
+local function verifyCompleted(self, now, attempts)
+  now = now or self.sys.now()
+  for _, r in ipairs(self.roles) do
+    if self.failed then break end
+    local c, saved = self.clients[r.role], attempts[r.role]
+    if c.prepared then c.status = statusOf(c,self.run) end
+    if c.pending or c.launch ~= saved.launch or c.attempt ~= saved.attempt
+      or (c.status and c.status.attempt ~= saved.attempt) then
+      return false, r.role .. ': client changed while waiting for second port ownership'
+    end
+    if saved.completed and c.gamePid and not c.stopped and not c.ended and not c.left then
+      c.alive = launchAlive(self,c)
+      if c.alive and c.status and not self.failed then checkOwnership(self,c,now,true) end
+    end
+    if c.prepared then
+      c.go, c.startNow = nil, false
+      publish(self,c,now)
+    end
+  end
+  return not self.failed, self.failed
+end
+
+function Control:tick(now, attempts)
   local own = self.ownership
   if own and own.begin then own:begin() end
-  local ok, a, b = pcall(self.step, self, now)
+  local ok, a, b = pcall(attempts and verifyCompleted or self.step, self, now, attempts)
   if own and own.finish then own:finish() end
   if not ok then error(a, 0) end
   return a, b

@@ -261,9 +261,9 @@ local function fixture(declaration, managed)
     dir=runDir, run='run1',invocation='i1',suite='demo',serverPort=30814,serverUnit='test-server',serverLog=log,
     clientsBin='clients',roles=f.roles,ownRoot=own,clientsHome=home,ownLauncherLog=dir .. '/own-launcher.log',
     primaryManaged=managed,primaryPort=ownPort}
-  function f:tick(delta)
+  function f:tick(delta, attempts)
     self.time = self.time + (delta or 0)
-    self.ctl:tick(sys.now())
+    return self.ctl:tick(sys.now(),attempts)
   end
   function f:boot(role)
     self.ctl:start(role)
@@ -882,6 +882,39 @@ local function coldMapOwnershipTests()
   eq(f.ctl.failed,'first: second port connection timed out on port 4445')
 end
 
+local function ownershipWaitTests()
+  local f = fixture()
+  f:boot('first')
+  f:joined('first','Ann')
+  local c = f.ctl.clients.first
+  local attempts = {first={launch=c.launch,attempt=c.attempt,completed=true}}
+  local request = f:kit('first'):append{kind='rejoin',role='first'}
+  f.listeners = f.listeners .. listener(4445,11)
+  f.connections = f.connections .. pair(10,11,4445,52110)
+  eq(f:tick(1,attempts),true)
+  eq(c.verified,true)
+  eq(f:box('first').heartbeat,f.epoch + f.time)
+  eq(f:box('first').startNow,false)
+  eq(f:box('first').requests[request],nil)
+  eq(f.calls['own-stop'],nil)
+
+  f:status('first','joined','Ann',false,2)
+  eq(f:tick(1,attempts),false)
+  eq(c.attempt,1,'an ownership wait cannot switch to a new join attempt')
+
+  f = fixture()
+  f:boot('first')
+  f:joined('first','Ann')
+  c = f.ctl.clients.first
+  attempts = {first={launch=c.launch,attempt=c.attempt,completed=true}}
+  f.listeners = f.listeners .. listener(4445,11)
+  f.connections = f.connections .. pair(10,11,4445,52110)
+  f.connectionLookupSeconds = 2
+  local ok, failure = f:tick(599,attempts)
+  eq(ok,false,'ownership first proven after this attempt expires cannot pass')
+  eq(failure,'first: second port connection timed out on port 4445')
+end
+
 local function ownerSampleTests()
   local function ready()
     local f = fixture()
@@ -1199,6 +1232,7 @@ local ok, err = xpcall(function()
   captureTests()
   linkTests()
   coldMapOwnershipTests()
+  ownershipWaitTests()
   ownerSampleTests()
   queryErrorTests()
   gameCaptureTest()

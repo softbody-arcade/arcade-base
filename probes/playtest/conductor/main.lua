@@ -746,6 +746,23 @@ local function finished(ctx, mono)
   return done
 end
 
+local function ownershipTail(ctx, mono)
+  if ctx.mode ~= 'suite' then return end
+  local attempts, deadline = {}, ctx.deadline
+  for _, role in ipairs(ctx.roles) do
+    local c = ctx.ctl.clients[role.role]
+    local item = c and c.launch and ctx.launches[c.launch]
+    if not item or c.pending or c.job or not (item.outcome == 'completed' or item.outcome == 'stopped') then return end
+    local completed = item.outcome == 'completed'
+    if completed and c.verified ~= true then
+      if c.alive ~= true or not c.joinedAt or c.joinedAt >= ctx.deadline then return end
+      deadline = math.max(deadline, c.joinedAt + realClientctl.SECOND_PORT_WAIT_SECONDS)
+    end
+    attempts[role.role] = {launch = c.launch, attempt = c.attempt, completed = completed}
+  end
+  if deadline > mono then return attempts, deadline end
+end
+
 local function safeTick(ctx)
   if ctx.tickBroken then return false end
   local ok, result, reason = pcall(ctx.ctl.tick, ctx.ctl, ctx.sys.now())
@@ -764,33 +781,42 @@ end
 
 local function loop(ctx)
   local sys = ctx.sys
+  local attempts, ownershipDeadline
   while true do
     local mono = sys.mono()
-    if mono >= ctx.deadline then
-      ctx.frozen = true
-      return false, 'deadline exceeded'
+    if not attempts and mono < ctx.deadline then
+      local ok, err = pcall(function()
+        observe(ctx)
+        guard(ctx, mono)
+        updateDeadline(ctx, mono)
+        recordFrames(ctx)
+      end)
+      if not ok then return false, 'cannot read client files: ' .. tostring(err) end
+      mono = sys.mono()
     end
-    local ok, err = pcall(function()
-      observe(ctx)
-      guard(ctx, mono)
-      updateDeadline(ctx, mono)
-      recordFrames(ctx)
-    end)
-    if not ok then return false, 'cannot read client files: ' .. tostring(err) end
     if ctx.ctl.failed then return false, ctx.ctl.failed end
+    if not attempts and mono >= ctx.deadline then
+      ctx.frozen = true
+      attempts, ownershipDeadline = ownershipTail(ctx, mono)
+      if not attempts then return false, 'deadline exceeded' end
+    end
     local checked, complete = pcall(finished, ctx, mono)
     if not checked then return false, 'conductor error: ' .. tostring(complete) end
+    if ctx.ctl.failed then return false, ctx.ctl.failed end
     if complete then
-      if sys.mono() >= ctx.deadline then
+      if sys.mono() >= (ownershipDeadline or ctx.deadline) then
         ctx.frozen = true
         return false, 'deadline exceeded'
       end
       return true
     end
-    local ticked, tickError = pcall(ctx.ctl.tick, ctx.ctl, sys.now())
-    if not ticked then return false, 'conductor error: ' .. tostring(tickError) end
+    if ownershipDeadline and mono >= ownershipDeadline then return false, 'deadline exceeded' end
+    local ticked, running, reason = pcall(ctx.ctl.tick, ctx.ctl, sys.now(), attempts)
+    if not ticked then return false, 'conductor error: ' .. tostring(running) end
     if ctx.ctl.failed then return false, ctx.ctl.failed end
-    sys.sleep(TICK_SECONDS)
+    if attempts and not running then return false, reason end
+    local wait = ownershipDeadline and math.min(TICK_SECONDS, ownershipDeadline - sys.mono()) or TICK_SECONDS
+    if wait > 0 then sys.sleep(wait) end
   end
 end
 
