@@ -1,4 +1,5 @@
 local json = require('json')
+local serviceOwner = require('sys').serviceOwner
 local M = {}
 local Control = {}
 Control.__index = Control
@@ -127,14 +128,6 @@ local function spawn(self, c, args)
   local command = args[2]
   local path = c.dir .. '/' .. command .. '.log'
   c.job = {pid=self.sys.spawn(args, path), path=path, command=command}
-end
-
-local function serviceOwner()
-  local source = assert(io.open('/dev/urandom','rb'))
-  local bytes = source:read(12)
-  assert(source:close())
-  assert(bytes and #bytes == 12, 'could not generate managed service ownership marker')
-  return (bytes:gsub('.',function(byte) return ('%02x'):format(byte:byte()) end))
 end
 
 local function startPrimary(self, c, auth)
@@ -369,7 +362,7 @@ local function checkOwnership(self, c, now, done)
     local second, err = own:listener(c.port+1)
     local peer, peerError = own:connection(c.gamePid,c.port)
     if not err and (not second or second == c.launcherPid) and own:listener(c.port) == c.launcherPid
-      and not peerError and peer == c.launcherPid and own:serverOk(self.serverUnit,self.serverPort) then
+      and not peerError and peer == c.launcherPid and own:serverOk(self.serverUnit,self.serverPort,self.serverClaim) then
       if not c.go or now >= c.go['until'] then
         if not c.granted then resetEvidence(self,c); c.granted = true end
         c.go = {attempt=c.attempt,['until']=now+15}

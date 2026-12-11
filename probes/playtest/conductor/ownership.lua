@@ -1,5 +1,6 @@
 local M = {}
 local LIMIT, GRACE = 2, 0.5
+local LISTENERS = '-ltunpH'
 local Ownership = {}
 Ownership.__index = Ownership
 
@@ -25,11 +26,16 @@ local function sockets(self, option, state)
   end
   local rows = {}
   for line in output:gmatch('[^\n]+') do
-    local phase, localEnd, peerEnd, info = line:match('^%s*(%S+)%s+%d+%s+%d+%s+(%S+)%s+(%S+)%s*(.*)$')
-    if phase == state then
+    local protocol
+    if option == LISTENERS then
+      protocol, line = line:match('^%s*(%S+)%s+(.+)$')
+    end
+    local phase, localEnd, peerEnd, info = (line or ''):match('^%s*(%S+)%s+%d+%s+%d+%s+(%S+)%s+(%S+)%s*(.*)$')
+    if phase and (phase == state or (not state and (protocol == 'tcp' and phase == 'LISTEN'
+      or protocol == 'udp' and phase == 'UNCONN'))) then
       local owners = {}
       for pid in info:gmatch('",pid=(%d+),') do owners[tonumber(pid)] = true end
-      rows[#rows + 1] = {localEnd=localEnd, peerEnd=peerEnd, owners=owners}
+      rows[#rows + 1] = {protocol=protocol, localEnd=localEnd, peerEnd=peerEnd, owners=owners}
     end
   end
   if snapshot then snapshot[option] = rows end
@@ -46,11 +52,11 @@ local function sole(set)
 end
 
 function Ownership:listener(port)
-  local rows = sockets(self, '-ltnpH', 'LISTEN')
+  local rows = sockets(self, LISTENERS)
   if not rows then return nil, 'cannot list listeners' end
   local pids, unowned, seen = {}, false, false
   for _, row in ipairs(rows) do
-    if tonumber(row.localEnd:match(':(%d+)$')) == port then
+    if row.protocol == 'tcp' and tonumber(row.localEnd:match(':(%d+)$')) == port then
       seen = true
       if next(row.owners) == nil then unowned = true end
       named(pids, row.owners)
@@ -89,21 +95,59 @@ function Ownership:connection(pid, port)
   return owner, incomplete
 end
 
-function Ownership:serverOk(unit, port)
-  local pid = self:listener(port)
-  if not pid then return false end
-  local ok, result = self.sys.run({'systemctl','--user','show','-p','ActiveState','-p','MainPID','-p','ControlGroup','--',unit}, LIMIT, GRACE)
-  if not ok then return false end
+local function unitProperties(self, unit, managed)
+  local argv = {'systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'MainPID', '-p', 'ControlGroup'}
+  if managed then
+    for _, key in ipairs({'Id', 'LoadState', 'Transient', 'RemainAfterExit', 'CollectMode', 'Description', 'BindsTo', 'After'}) do
+      argv[#argv + 1], argv[#argv + 2] = '-p', key
+    end
+  end
+  argv[#argv + 1], argv[#argv + 2] = '--', unit
+  local ok, result = self.sys.run(argv, LIMIT, GRACE)
+  if not ok then return nil end
   local properties = {}
   for line in result:gmatch('[^\r\n]+') do
     local key, value = line:match('^(%w+)=(.*)$')
     if key then properties[key] = value end
   end
-  if properties.ActiveState ~= 'active' then return false end
+  return properties
+end
+
+local function hasUnit(list, unit)
+  for item in (list or ''):gmatch('%S+') do if item == unit then return true end end
+  return false
+end
+
+function Ownership:serverUnitStatus(claim)
+  local p = unitProperties(self, claim.name, true)
+  if not p or not p.Id or not p.LoadState then return 'unknown' end
+  if p.Id ~= claim.name then return 'foreign' end
+  if p.LoadState == 'not-found' then return 'absent' end
+  if p.LoadState ~= 'loaded' or p.Transient ~= 'yes' or p.RemainAfterExit ~= 'yes' or p.CollectMode ~= 'inactive'
+    or p.Description ~= 'Arcade playtest server ' .. claim.owner or p.BindsTo ~= claim.conductor
+    or not hasUnit(p.After, claim.conductor) then return 'foreign' end
+  return 'owned', p
+end
+
+function Ownership:stopServer(claim)
+  local status = self:serverUnitStatus(claim)
+  if status == 'absent' or status == 'foreign' then return true, status end
+  if status ~= 'owned' then return false, 'cannot verify managed server unit ownership' end
+  local ok, text = self.sys.run({'systemctl', '--user', 'stop', '--', claim.name}, 60)
+  if not ok then return false, text end
+  local after, p = self:serverUnitStatus(claim)
+  if after == 'unknown' then return false, 'cannot verify the managed server after stopping it' end
+  if after == 'owned' and p.ActiveState == 'failed' then
+    return self.sys.run({'systemctl', '--user', 'reset-failed', '--', claim.name}, LIMIT, GRACE)
+  end
+  return true, after
+end
+
+local function unitOwnsPid(self, properties, pid)
   if tonumber(properties.MainPID) == pid then return true end
   local group = properties.ControlGroup
-  if not group or group == '' or group == '/' then return false end
-  ok, result = self.sys.run({'cat', '/proc/' .. pid .. '/cgroup'}, LIMIT, GRACE)
+  if not group or group:sub(1, 1) ~= '/' or group == '/' then return false end
+  local ok, result = self.sys.run({'cat', '/proc/' .. pid .. '/cgroup'}, LIMIT, GRACE)
   if not ok then return false end
   for line in result:gmatch('[^\r\n]+') do
     local hierarchy, controllers, path = line:match('^(%d+):([^:]*):(/.*)$')
@@ -112,6 +156,31 @@ function Ownership:serverOk(unit, port)
     end
   end
   return false
+end
+
+function Ownership:serverOk(unit, port, claim)
+  local rows = sockets(self, LISTENERS)
+  if not rows then return false end
+  local protocols, pids = {}, {}
+  for _, row in ipairs(rows) do
+    if tonumber(row.localEnd:match(':(%d+)$')) == port then
+      if ipv4(row.localEnd) ~= '127.0.0.1:' .. port or not next(row.owners) then return false end
+      protocols[row.protocol] = true
+      named(pids, row.owners)
+    end
+  end
+  local pid = sole(pids)
+  if not (pid and protocols.tcp and protocols.udp) then return false end
+  local properties
+  if claim then
+    if claim.name ~= unit then return false end
+    local status
+    status, properties = self:serverUnitStatus(claim)
+    if status ~= 'owned' then return false end
+  else
+    properties = unitProperties(self, unit)
+  end
+  return properties ~= nil and properties.ActiveState == 'active' and unitOwnsPid(self, properties, pid)
 end
 
 return M

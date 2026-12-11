@@ -29,6 +29,7 @@ probes-check:
 	bash probes/engine/tests/install_test.sh
 
 playtest-check:
+	bash probes/playtest/tests/provision_server_test.sh
 	bash probes/playtest/tests/app_test.sh
 	luajit probes/playtest/tests/runner_test.lua
 	luajit probes/playtest/tests/extension_test.lua

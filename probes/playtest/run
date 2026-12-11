@@ -29,6 +29,7 @@ fi
 
 declare -A given=()
 stage_args=()
+managed_server=false
 while (($#)); do
   option=$1
   case $option in
@@ -41,15 +42,25 @@ while (($#)); do
       (($# >= 2)) || refuse "$option: missing value"
       stage_args+=("$2")
       shift 2 ;;
+    --managed-server)
+      ! $managed_server || refuse '--managed-server: given twice'
+      managed_server=true
+      shift ;;
     *) refuse "unknown option: $option" ;;
   esac
 done
 
 [[ -n ${given[--checkout]:-} ]] || refuse 'missing --checkout'
+if $managed_server; then
+  [[ $mode == suite ]] || refuse '--managed-server is valid only for suite'
+  [[ ! -v given[--server-unit] ]] || refuse '--managed-server supplies its own server unit'
+else
+  [[ $mode == sign-in || -n ${given[--server-unit]:-} ]] || refuse 'missing --server-unit'
+fi
 if [[ $mode == sign-in ]]; then
   ((${#given[@]} == 1 && ${#stage_args[@]} == 0)) || refuse 'sign-in accepts only --checkout'
 else
-  for required in --server-port --server-unit --server-log; do
+  for required in --server-port --server-log; do
     [[ -n ${given[$required]:-} ]] || refuse "missing $required"
   done
 fi
@@ -74,7 +85,7 @@ if [[ $mode == suite ]]; then
 fi
 if [[ $mode != sign-in ]]; then
   [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || refuse 'invalid server port'
-  [[ $unit =~ ^[A-Za-z0-9_.-]+$ ]] || refuse 'invalid server unit'
+  $managed_server || [[ $unit =~ ^[A-Za-z0-9_.-]+$ ]] || refuse 'invalid server unit'
 fi
 [[ -d ${given[--checkout]} ]] || refuse 'checkout is not an existing directory'
 checkout=$(realpath -e -- "${given[--checkout]}") || refuse 'cannot resolve the checkout'
@@ -102,6 +113,10 @@ run=${suite:-$mode}-$(date +%Y%m%d-%H%M%S)-$id
 
 args=("$mode" --run "$run" --checkout "$checkout")
 if [[ $mode != sign-in ]]; then
+  if $managed_server; then
+    unit=arcade-$run-server.service
+    args+=(--managed-server)
+  fi
   args+=(--server-port "$port" --server-unit "$unit" --server-log "$log")
 fi
 if [[ $mode == suite ]]; then

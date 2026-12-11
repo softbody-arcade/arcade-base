@@ -3,6 +3,7 @@ local json = require('json')
 local files = require('files')
 local state = require('state')
 local roles = require('roles')
+local ownership = require('ownership')
 local realSys = require('sys')
 local main = require('main')
 local report = require('report')
@@ -73,6 +74,9 @@ local function newWorld(o)
     w.clientsHome .. '/slot2/current', w.clientsHome .. '/slot2/launcher', dir .. '/lock')
   write(w.serverLog, '')
   w.clientsJson = o.clients
+  w.managedServer = o.managedServer
+  w.serverUnit = 'arcade-' .. w.run .. '-server.service'
+  w.conductorUnit = 'arcade-playtest-' .. w.run .. '.service'
 
   function w:event(name) self.events[#self.events + 1] = name end
   function w:count(name)
@@ -88,9 +92,31 @@ local function newWorld(o)
   w.stage = function(self, argv, limit)
     self:event('stage')
     self.time = self.time + (self.stageCost or 0)
-    eq(argv[2], 'PLAYTEST_KEEP=' .. self.keep)
-    eq(argv[3], self.checkout .. '/scripts/server')
-    eq(argv[4], 'start-test')
+    local nextArg = 2
+    for _, variable in ipairs({'PLAYTEST_SERVER_UNIT', 'PLAYTEST_SERVER_BIND_TO', 'PLAYTEST_SERVER_OWNER'}) do
+      eq(argv[nextArg], '-u')
+      eq(argv[nextArg + 1], variable)
+      nextArg = nextArg + 2
+    end
+    eq(argv[nextArg], 'PLAYTEST_KEEP=' .. self.keep)
+    if self.managedServer then
+      eq(argv[nextArg + 1], 'PLAYTEST_SERVER_UNIT=' .. self.serverUnit)
+      eq(argv[nextArg + 2], 'PLAYTEST_SERVER_BIND_TO=' .. self.conductorUnit)
+      local owner = assert(argv[nextArg + 3]:match('^PLAYTEST_SERVER_OWNER=([a-f0-9]+)$'))
+      eq(#owner, 24)
+      local journal = assert(state.open(self.stateDir, self.run))
+      local claimed = false
+      for _, entry in ipairs(journal:records()) do
+        local claim = entry.value
+        if entry.kind == 'unit' and type(claim) == 'table' and claim.type == 'server'
+          and claim.name == self.serverUnit and claim.owner == owner then claimed = true end
+      end
+      assert(claimed, 'journal ownership must be recorded before the stager can create a unit')
+      self.serverOwner = owner
+      nextArg = nextArg + 3
+    end
+    eq(argv[nextArg + 1], self.checkout .. '/scripts/server')
+    eq(argv[nextArg + 2], 'start-test')
     sh('mkdir', '-p', self.keep)
     write(self.keep .. '/demo.lua', 'return {}\n')
     write(self.keep .. '/COMMIT', COMMIT .. '\n')
@@ -116,7 +142,7 @@ local function newWorld(o)
     w.calls[#w.calls + 1] = call
     w.limits[#w.calls] = limit
     local first, second = argv[1], argv[2]
-    if first == 'env' and second and second:match('^PLAYTEST_KEEP=') then
+    if first == 'env' and (second == '-u' or second and second:match('^PLAYTEST_KEEP=')) then
       return w.stage(w, argv, limit)
     elseif first == w.clientsBin then
       if second == 'primary-preflight' or second == 'primary-prepare' then
@@ -170,11 +196,45 @@ local function newWorld(o)
       return w.curl(w, argv)
     elseif first == 'systemctl' then
       eq(argv[2], '--user')
+      if argv[3] == 'show' then
+        eq(argv[#argv], w.serverUnit)
+        if not w.serverOwner and not w.foreign then
+          return true, 'Id=' .. w.serverUnit .. '\nLoadState=not-found\n', 0
+        end
+        local description = w.foreign and 'Foreign service' or 'Arcade playtest server ' .. w.serverOwner
+        return true, 'Id=' .. w.serverUnit .. '\nLoadState=loaded\nTransient=yes\nRemainAfterExit=yes\nCollectMode=inactive\nDescription='
+          .. description .. '\nBindsTo=' .. w.conductorUnit .. '\nAfter=' .. w.conductorUnit
+          .. ' other.service\nActiveState=' .. (w.unitState or 'active')
+          .. '\nMainPID=77\nControlGroup=/unit/server\n', 0
+      end
+      if argv[3] == 'reset-failed' then
+        eq(argv[#argv], w.serverUnit)
+        w:event('reset-failed:' .. w.serverUnit)
+        w.serverOwner = nil
+        return true, '', 0
+      end
       eq(argv[3], 'stop')
       eq(argv[4], '--')
       w:event('systemctl-stop:' .. argv[5])
+      if argv[5] == w.serverUnit then
+        if w.failServerStop then return false, 'busy', 1 end
+        if w.replaceAfterStop then w.foreign = true end
+        if w.unitState ~= 'failed' then w.serverOwner = nil end
+      end
       if w.systemctl then return w.systemctl(w, argv[5]) end
       return true, '', 0
+    elseif first == 'ss' and w.managedServer then
+      eq(second, '-ltunpH')
+      local tcp = 'tcp LISTEN 0 128 127.0.0.1:30814 *:* users:(("BeamMP-Server",pid=77,fd=5))\n'
+      local udp = 'udp UNCONN 0 0 127.0.0.1:30814 *:* users:(("BeamMP-Server",pid=77,fd=6))\n'
+      if w.socket == 'wildcard' then
+        return true, tcp .. udp .. udp:gsub('127%.0%.0%.1:', '*:')
+      elseif w.socket == 'missing UDP' then
+        return true, tcp
+      elseif w.socket == 'foreign PID' then
+        return true, tcp .. udp:gsub('pid=77', 'pid=88')
+      end
+      return true, tcp .. udp
     elseif first == 'kill' and argv[2] == '-0' then
       return w.alive[tonumber(argv[#argv])] == true, '', 0
     elseif first == 'kill' then
@@ -330,6 +390,7 @@ local function newWorld(o)
     eq(port, 30814)
     return w.serverOk and w:count('server-ok') > (w.serverUnreadyChecks or 0)
   end}
+  if w.managedServer then w.ownership = ownership.new{sys = sys} end
 
   function w:argv(extra)
     local a
@@ -340,8 +401,13 @@ local function newWorld(o)
         '--server-log', self.serverLog}
     else
       a = {'suite', '--run', self.run, '--suite', 'demo', '--checkout', self.checkout, '--keep', self.keep,
-        '--report', self.report, '--server-port', '30814', '--server-unit', 'test-server',
+        '--report', self.report, '--server-port', '30814',
         '--server-log', self.serverLog, '--stage', self.checkout .. '/scripts/server', '--stage-arg', 'start-test'}
+      if self.managedServer then
+        a[#a + 1] = '--managed-server'
+      else
+        a[#a + 1], a[#a + 2] = '--server-unit', 'test-server'
+      end
     end
     for _, v in ipairs(extra or {}) do a[#a + 1] = v end
     return a
@@ -572,6 +638,96 @@ local function stageTests()
   contains(w:output(), 'COMMIT')
 end
 
+local function managedServerTests()
+  local function setup()
+    local w = newWorld{managedServer = true}
+    return w, 'systemctl-stop:' .. w.serverUnit
+  end
+
+  local w, stop = setup()
+  local stage = w.stage
+  w.stage = function(self, argv, limit)
+    stage(self, argv, limit)
+    error('conductor interrupted just after the server started')
+  end
+  eq(w:go(), 1)
+  eq(w:count('stage'), 1, 'managed stage was reached')
+  eq(w:count(stop), 0)
+  eq(#state.unfinished(w.stateDir), 1)
+  eq(w:go({'--recover', w.run}), 0)
+  eq(w:count(stop), 1, 'recovery stops the claimed server before finishing the journal')
+  eq(w:go({'--recover', w.run}), 0)
+  eq(w:count(stop), 1, 'second recovery has no server left to stop')
+
+  w, stop = setup()
+  stage = w.stage
+  w.stage = function(self, argv, limit)
+    stage(self, argv, limit)
+    return false, 'stage failed after starting the unit', 2
+  end
+  eq(w:go(), 1)
+  eq(w:count(stop), 1, 'early stage failure stops the owned server')
+  eq(#state.unfinished(w.stateDir), 0)
+  eq(#w.installs, 0)
+
+  w, stop = setup()
+  w.unitState = 'failed'
+  w.failServerStop = true
+  eq(w:go(), 1)
+  eq(w:count(stop), 1)
+  eq(#state.unfinished(w.stateDir), 1, 'failed stop leaves the managed claim available for recovery')
+  w.failServerStop = false
+  eq(w:go({'--recover', w.run}), 0)
+  eq(w:count(stop), 2)
+  eq(w:count('reset-failed:' .. w.serverUnit), 1)
+
+  w, stop = setup()
+  w.unitState, w.replaceAfterStop = 'failed', true
+  eq(w:go(), 1)
+  eq(w:count(stop), 1)
+  eq(w:count('reset-failed:' .. w.serverUnit), 0, 'replacement must be rechecked before reset-failed')
+
+  for _, invalid in ipairs({'wildcard', 'missing UDP', 'foreign PID', 'foreign unit'}) do
+    w, stop = setup()
+    stage = w.stage
+    w.stage = function(self, argv, limit)
+      local ok, text, code = stage(self, argv, limit)
+      if invalid == 'foreign unit' then self.foreign = true else self.socket = invalid end
+      return ok, text, code
+    end
+    eq(w:go(), 1, invalid)
+    eq(w:count('primary-prepare'), 0, invalid .. ' prevents a join')
+    eq(w:count(stop), invalid == 'foreign unit' and 0 or 1, invalid .. ' stops only an owned server')
+  end
+
+  w, stop = setup()
+  w.foreign = true
+  eq(w:go(), 1)
+  eq(w:count('stage'), 0, 'an occupied name is refused before staging')
+  eq(w:count(stop), 0, 'refusal leaves the foreign unit running')
+
+  w, stop = setup()
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 0, 'managed server allows the suite to complete')
+  eq(w:count(stop), 1)
+  eq(w:count('start:you'), 1)
+  eq(w.ctlOpts.serverClaim.name, w.serverUnit, 'client ownership checks retain the claim through join')
+
+  w = newWorld()
+  w:at(2, function(self) self:finish('you', {{at = 2, kind = 'pass', name = 'a'}}, {you = {'a'}}) end)
+  eq(w:go(), 0, 'caller-provided server still allows the suite')
+  eq(w:count('systemctl-stop:test-server'), 0, 'caller-provided server is not stopped')
+  for _, entry in ipairs(assert(state.open(w.stateDir, w.run)):records()) do
+    assert(entry.kind ~= 'unit' or entry.value ~= 'test-server', 'caller-provided server is not journalled for cleanup')
+  end
+
+  w, stop = setup()
+  local st = state.new(w.stateDir, w.run)
+  st:record('unit', w.serverUnit)
+  eq(w:go({'--recover', w.run}), 0)
+  eq(w:count(stop), 0, 'a bare managed server name does not authorize recovery')
+end
+
 local function gateTests()
   local delayed = newWorld()
   delayed.serverUnreadyChecks = 3
@@ -587,7 +743,7 @@ local function gateTests()
     eq(w:go(), 1)
     assert(w:count('server-ok') >= 2, 'retry an unavailable server')
     eq(w.time, 60, 'stop polling after the server wait budget')
-    contains(w:output(), "the test server unit test-server is not active, or the listener on port 30814 is not that unit's after waiting 60 s")
+    contains(w:output(), 'the test server unit test-server does not own active loopback TCP and UDP listeners on port 30814 after waiting 60 s')
     eq(w:count('own-check'), 0, mode .. ' own-check')
     eq(#w.installs, 0)
     assert(w.ctl == nil, 'no client action for an unavailable server')
@@ -2301,6 +2457,7 @@ end
 
 lockTests()
 local ok, err = xpcall(function()
+  managedServerTests()
   validationTests()
   stageTests()
   gateTests()

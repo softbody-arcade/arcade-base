@@ -84,19 +84,34 @@ local function parse(argv)
   local i = 2
   while i <= #argv do
     local name, value = argv[i], argv[i + 1]
-    if value == nil then return nil, name .. ': missing value' end
-    if name == '--stage-arg' then
+    if name == '--managed-server' then
+      if a.managedServer then return nil, name .. ': given twice' end
+      a.managedServer = true
+      i = i + 1
+    elseif value == nil then
+      return nil, name .. ': missing value'
+    elseif name == '--stage-arg' then
       a.stageArgs[#a.stageArgs + 1] = value
+      i = i + 2
     elseif valueOptions[name] then
       if seen[name] then return nil, name .. ': given twice' end
       seen[name] = true
       a[valueOptions[name]] = value
+      i = i + 2
     else
       return nil, 'unknown option: ' .. name
     end
-    i = i + 2
   end
   return a
+end
+
+local function serverUnit(run) return 'arcade-' .. run .. '-server.service' end
+local function conductorUnit(run) return 'arcade-playtest-' .. run .. '.service' end
+
+local function validServerClaim(claim, run)
+  return type(claim) == 'table' and claim.type == 'server'
+    and claim.name == serverUnit(run) and claim.conductor == conductorUnit(run)
+    and type(claim.owner) == 'string' and #claim.owner == 24 and claim.owner:match('^[0-9a-f]+$')
 end
 
 local function resolvePath(sys, path)
@@ -115,6 +130,14 @@ local function validate(a, sys)
   local bad = check(a.run and a.run:match('^[A-Za-z0-9_-]+$'), 'invalid run name')
     or check(a.checkout and a.checkout:sub(1, 1) == '/' and sys.run({'test', '-d', a.checkout}), 'checkout is not an existing directory')
   if bad then return bad end
+  if a.managedServer then
+    if a.mode ~= 'suite' then return '--managed-server is valid only for suite' end
+    local name = serverUnit(a.run)
+    if #name > 255 or #conductorUnit(a.run) > 255 or (a.serverUnit and a.serverUnit ~= name) then
+      return 'invalid managed server unit'
+    end
+    a.serverUnit = name
+  end
   local suiteOptions = a.suite or a.keep or a.report or a.stage or a.sha or #a.stageArgs > 0
   if a.mode == 'sign-in' then
     if suiteOptions or a.serverUnit or a.serverPort or a.serverLog then return 'sign-in accepts only a run name and checkout' end
@@ -281,6 +304,8 @@ local function recoverOne(deps, run, out)
       local part = type(value) == 'string' and value:match('^arcade%-playtest%-.+%-primary%-([a-z]+)%.service$')
       if part == 'launcher' or part == 'game' then
         out('recovery: left ' .. value .. ' in place: no primary ownership claim')
+      elseif type(value) == 'string' and value:match('^arcade%-[A-Za-z0-9_-]+%-server%.service$') then
+        out('recovery: left ' .. value .. ' in place: no managed server ownership claim')
       else
         units[#units + 1] = value
       end
@@ -302,7 +327,14 @@ local function recoverOne(deps, run, out)
   for i = #units, 1, -1 do
     local unit = units[i]
     local argv, label
-    if type(unit) == 'string' then
+    if validServerClaim(unit, run) then
+      local ok, detail = deps.ownership:stopServer(unit)
+      if not ok then
+        problems[#problems + 1] = 'could not stop ' .. unit.name .. ': ' .. tail(tostring(detail), 300)
+      elseif detail == 'foreign' then
+        out('recovery: left ' .. unit.name .. ' in place: it belongs to another service')
+      end
+    elseif type(unit) == 'string' then
       argv, label = {'systemctl', '--user', 'stop', '--', unit}, unit
     elseif type(unit) == 'table' and unit.type == 'primary' and type(unit.launch) == 'string'
       and unit.launch:match('^(.*)%-[a-z][a-z0-9_]*%-[1-9]%d*$') == run
@@ -312,14 +344,14 @@ local function recoverOne(deps, run, out)
       argv = {deps.base .. '/probes/playtest/clients', 'primary-stop', '--launch', unit.launch, '--owner', unit.owner,
         '--unit', unit.part}
       label = unit.name
+    else
+      problems[#problems + 1] = 'invalid unit record in ' .. run
     end
     if argv then
       local ok, text, code = sys.run(argv, 60)
       if not ok and not (type(unit) == 'string' and unitAbsent(ok, text, code)) then
         problems[#problems + 1] = 'could not stop ' .. label .. ': ' .. tail(tostring(text), 300)
       end
-    else
-      problems[#problems + 1] = 'invalid unit record in ' .. run
     end
   end
   for _, path in ipairs(paths) do
@@ -397,8 +429,27 @@ local function newContext(a, deps, journal, out)
     installer = deps.base .. '/probes/playtest/install.sh', startMono = deps.sys.mono(), nextProbe = 0}
 end
 
+local function addProblem(ctx, text)
+  ctx.problems[#ctx.problems + 1] = text
+  if ctx.rep then ctx.rep:addProblem(text) end
+  ctx.out(text)
+end
+
+local function stopManagedServer(ctx)
+  local claim = ctx.serverClaim
+  if not claim then return end
+  local ok, detail = ctx.deps.ownership:stopServer(claim)
+  if not ok then
+    ctx.incomplete = true
+    addProblem(ctx, 'could not stop ' .. claim.name .. ': ' .. tail(tostring(detail), 300))
+  elseif detail == 'foreign' then
+    ctx.out('left ' .. claim.name .. ' in place: it belongs to another service')
+  end
+end
+
 local function finishEarly(ctx, reason)
   ctx.out('Playtest run failed: ' .. reason)
+  stopManagedServer(ctx)
   if ctx.rep then
     ctx.rep:setFailure(reason)
     local ok, err = pcall(ctx.rep.write, ctx.rep)
@@ -413,14 +464,8 @@ local function finishEarly(ctx, reason)
       ctx.out('could not write the report: ' .. tostring(err))
     end
   end
-  pcall(ctx.journal.finish, ctx.journal)
+  if not ctx.incomplete then pcall(ctx.journal.finish, ctx.journal) end
   return 1
-end
-
-local function addProblem(ctx, text)
-  ctx.problems[#ctx.problems + 1] = text
-  if ctx.rep then ctx.rep:addProblem(text) end
-  ctx.out(text)
 end
 
 local function recordCreated(ctx)
@@ -918,6 +963,7 @@ local function cleanup(ctx, failure, handoff)
       end
     end
   end
+  stopManagedServer(ctx)
   return failure
 end
 
@@ -972,7 +1018,21 @@ local function runLocked(a, deps, out)
   end
 
   if a.mode == 'suite' then
-    local argv = {'env', 'PLAYTEST_KEEP=' .. a.keep, a.stage}
+    local argv = {'env', '-u', 'PLAYTEST_SERVER_UNIT', '-u', 'PLAYTEST_SERVER_BIND_TO', '-u', 'PLAYTEST_SERVER_OWNER',
+      'PLAYTEST_KEEP=' .. a.keep}
+    if a.managedServer then
+      local claim = {type = 'server', name = a.serverUnit, conductor = conductorUnit(a.run), owner = realSys.serviceOwner()}
+      local status = deps.ownership:serverUnitStatus(claim)
+      if status ~= 'absent' then
+        return finishEarly(ctx, 'cannot reserve managed server unit ' .. a.serverUnit .. ' (' .. status .. ')')
+      end
+      journal:record('unit', claim)
+      ctx.serverClaim = claim
+      argv[#argv + 1] = 'PLAYTEST_SERVER_UNIT=' .. claim.name
+      argv[#argv + 1] = 'PLAYTEST_SERVER_BIND_TO=' .. claim.conductor
+      argv[#argv + 1] = 'PLAYTEST_SERVER_OWNER=' .. claim.owner
+    end
+    argv[#argv + 1] = a.stage
     for _, value in ipairs(a.stageArgs) do argv[#argv + 1] = value end
     local ok, text, code = sys.run(argv, limited(ctx, STAGE_SECONDS))
     if not ok then
@@ -1005,7 +1065,7 @@ local function runLocked(a, deps, out)
     local serverPort = tonumber(a.serverPort)
     local serverReady
     while sys.mono() < deadline do
-      serverReady = deps.ownership:serverOk(a.serverUnit, serverPort)
+      serverReady = deps.ownership:serverOk(a.serverUnit, serverPort, ctx.serverClaim)
       local remaining = deadline - sys.mono()
       if serverReady or remaining <= 0 then break end
       sys.sleep(math.min(TICK_SECONDS, remaining))
@@ -1013,8 +1073,8 @@ local function runLocked(a, deps, out)
     if not serverReady then
       local waited = ctx.deadline < serverDeadline and ' (startup deadline reached)'
         or ' after waiting ' .. SERVER_WAIT_SECONDS .. ' s'
-      return finishEarly(ctx, 'the test server unit ' .. a.serverUnit .. ' is not active, or the listener on port '
-        .. a.serverPort .. ' is not that unit\'s' .. waited)
+      return finishEarly(ctx, 'the test server unit ' .. a.serverUnit .. ' does not own active loopback TCP and UDP listeners on port '
+        .. a.serverPort .. waited)
     end
   end
   local ok, text
@@ -1055,7 +1115,7 @@ local function runLocked(a, deps, out)
 
   ctx.ctl = deps.clientctl.new{sys = sys, files = deps.files, ownership = deps.ownership, state = journal,
     dir = ctx.reportDir, run = a.run, invocation = ctx.invocation, suite = a.suite,
-    serverPort = tonumber(a.serverPort), serverUnit = a.serverUnit, serverLog = a.serverLog,
+    serverPort = tonumber(a.serverPort), serverUnit = a.serverUnit, serverLog = a.serverLog, serverClaim = ctx.serverClaim,
     clientsBin = ctx.clientsBin, roles = ctx.roles, ownRoot = ownRoot, clientsHome = clientsHome,
     ownLauncherLog = deps.ownLauncherLog, primaryManaged = managed, primaryPort = PRIMARY_PORT, signIn = signIn}
   local failure

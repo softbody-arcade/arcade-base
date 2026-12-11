@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+import argparse
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        sys.exit('provision-server: install Python 3.11 or provide tomli to Python 3.9 or newer')
+
+
+MANIFEST = Path(__file__).with_name('server-assets.json')
+CONFIG = 'ServerConfig.toml'
+BINARY = 'BeamMP-Server'
+MARKER = '.arcade-playtest-server'
+LOOPBACK = '127.0.0.1'
+PORT = 30814
+PLACEHOLDER = 'local-playtest'
+RENAME_NOREPLACE = 1
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def plain_file(path):
+    mode = path.lstat()
+    if not stat.S_ISREG(mode.st_mode) or mode.st_nlink != 1:
+        fail(f'{path} must be a regular file with one link')
+    return mode
+
+
+def mount_check(directory):
+    with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as mounts:
+        for line in mounts:
+            encoded = line.split()[4]
+            path = Path(re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), encoded))
+            if path.is_relative_to(directory):
+                fail(f'{path} is a mount in the test server directory')
+
+
+def tree_check(directory):
+    pending = [directory]
+    while pending:
+        for path in pending.pop().iterdir():
+            entry = path.lstat()
+            if stat.S_ISDIR(entry.st_mode):
+                pending.append(path)
+            elif path == directory / 'console.in' and stat.S_ISFIFO(entry.st_mode):
+                continue
+            elif not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                fail(f'{path} is not a plain file or directory')
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open('rb') as binary:
+        for chunk in iter(lambda: binary.read(128 * 1024), b''):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def server_port(directory):
+    try:
+        with (directory / CONFIG).open('rb') as config:
+            general = tomllib.load(config).get('General')
+    except (UnicodeError, tomllib.TOMLDecodeError):
+        fail(f'invalid {CONFIG}')
+    if not isinstance(general, dict):
+        fail(f'{CONFIG} needs a [General] section')
+    port = general.get('Port')
+    if type(port) is not int or not 1 <= port <= 65535:
+        fail(f'{CONFIG} needs a decimal port between 1 and 65535 in [General]')
+    if general.get('IP') != LOOPBACK:
+        fail(f'{CONFIG} must explicitly bind to {LOOPBACK} in [General]')
+    key = general.get('AuthKey')
+    if not isinstance(key, str) or not key.strip():
+        fail(f'{CONFIG} needs a nonempty AuthKey in [General]')
+    if general.get('ResourceFolder', 'Resources') not in ('Resources', './Resources'):
+        fail(f'{CONFIG} must keep the Resources folder in the test server directory')
+    return port, general
+
+
+def validate(directory, asset):
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        fail(f'{directory} is not a plain test server directory')
+    mount_check(directory)
+    tree_check(directory)
+    binary = directory / BINARY
+    try:
+        if not plain_file(binary).st_size or not os.access(binary, os.X_OK):
+            fail(f'{binary} must be a nonempty executable')
+        plain_file(directory / CONFIG)
+    except FileNotFoundError:
+        fail(f'incomplete test server in {directory}; expected {BINARY} and {CONFIG}')
+    port, general = server_port(directory)
+    marker = directory / MARKER
+    if not marker.exists():
+        return port, 'no'
+    for private in (directory, marker, directory / CONFIG):
+        info = private.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            fail(f'{private} must be private and owned by the current account')
+    try:
+        recorded = json.loads(marker.read_text(encoding='utf-8'))
+    except (UnicodeError, json.JSONDecodeError):
+        fail(f'invalid managed server marker in {directory}')
+    if recorded != {'version': asset['version'], 'sha256': digest(binary)}:
+        fail(f'managed {BINARY} version or digest does not match the recorded installation')
+    if general.get('Private') is not True or general.get('AllowGuests') is not True or general['AuthKey'] != PLACEHOLDER:
+        fail(f'managed {CONFIG} must use private guest defaults')
+    for child in ('Client', 'Server'):
+        if not (directory / 'Resources' / child).is_dir():
+            fail(f'incomplete managed server in {directory}; missing Resources/{child}')
+    return port, 'yes'
+
+
+def compatible(binary, version):
+    try:
+        result = subprocess.run([f'./{binary.name}', '--version'], cwd=binary.parent, timeout=10,
+                                stdin=subprocess.DEVNULL, capture_output=True, check=False,
+                                env={name: value for name, value in os.environ.items() if not name.startswith('BEAMMP_')})
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == f'BeamMP-Server v{version}'.encode()
+
+
+def stage_binary(directory, asset):
+    binary = directory / BINARY
+    explicit = os.environ.get('ARCADE_BEAMMP_SERVER')
+    installed = explicit or shutil.which(BINARY)
+    if installed and Path(installed).is_file() and os.access(installed, os.X_OK):
+        shutil.copyfile(installed, binary)
+        binary.chmod(0o700)
+        if compatible(binary, asset['version']):
+            return
+        binary.unlink()
+    if explicit:
+        fail(f'ARCADE_BEAMMP_SERVER must name a runnable {BINARY} v{asset["version"]}')
+    try:
+        subprocess.run(['curl', '--disable', '--fail', '--location', '--silent', '--show-error',
+                        '--connect-timeout', '15', '--max-time', '180', '--proto', '=https', '--proto-redir', '=https',
+                        '--output', str(binary), '--', asset['url']], check=True, stdin=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        fail(f'could not download the pinned {BINARY} release')
+    if digest(binary) != asset['sha256']:
+        fail(f'downloaded {BINARY} SHA-256 does not match the pinned asset')
+    binary.chmod(0o700)
+    if not compatible(binary, asset['version']):
+        fail(f'the pinned {BINARY} v{asset["version"]} cannot run on this system')
+
+
+def publish(parent_fd, staging, directory):
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(parent_fd, os.fsencode(staging.name), parent_fd, os.fsencode(directory.name), RENAME_NOREPLACE) != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            fail(f'{directory} appeared during setup; retry to validate its contents')
+        raise OSError(error, os.strerror(error), directory)
+
+
+def provision(directory, asset):
+    if directory == directory.parent or not directory.parent.is_dir():
+        fail('expected a test server directory with an existing parent')
+    if directory.resolve() != directory:
+        fail(f'{directory} traverses a symbolic link or parent directory')
+    if os.path.lexists(directory):
+        return validate(directory, asset)
+    if (platform.system(), platform.machine()) != (asset['system'], asset['machine']):
+        fail(f'no pinned {BINARY} for this operating system and architecture')
+
+    parent_fd = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lock_name = f'.{directory.name}.arcade-provision.lock'
+        lock = os.open(lock_name, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent_fd)
+        try:
+            entry = os.fstat(lock)
+            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or entry.st_uid != os.getuid() or entry.st_mode & 0o077:
+                fail(f'{lock_name} is not a private provisioning lock')
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if os.path.lexists(directory):
+                return validate(directory, asset)
+            with tempfile.TemporaryDirectory(prefix=f'.{directory.name}.arcade-provision.', dir=directory.parent) as temp:
+                staging = Path(temp)
+                stage_binary(staging, asset)
+                for child in ('Client', 'Server'):
+                    (staging / 'Resources' / child).mkdir(parents=True, mode=0o700)
+                (staging / CONFIG).write_text(
+                    f'[General]\nName = "Arcade local playtest"\nIP = "{LOOPBACK}"\nPort = {PORT}\n'
+                    f'Private = true\nAllowGuests = true\nAuthKey = "{PLACEHOLDER}"\n', encoding='utf-8')
+                marker = {'version': asset['version'], 'sha256': digest(staging / BINARY)}
+                (staging / MARKER).write_text(json.dumps(marker) + '\n', encoding='utf-8')
+                ready = validate(staging, asset)
+                if directory.parent.resolve() != directory.parent or not os.path.samestat(directory.parent.stat(), os.fstat(parent_fd)):
+                    fail(f'{directory.parent} changed during setup')
+                publish(parent_fd, staging, directory)
+                return ready
+        finally:
+            os.close(lock)
+    finally:
+        os.close(parent_fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Validate or provision the private BeamMP test server.')
+    parser.add_argument('directory', metavar='test-directory', type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        asset = json.loads(MANIFEST.read_text(encoding='utf-8'))
+        port, managed = provision(Path.cwd() / args.directory, asset)
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f'provision-server: {error}\n')
+    print(f'port={port}\nmanaged={managed}')
+
+
+if __name__ == '__main__':
+    main()

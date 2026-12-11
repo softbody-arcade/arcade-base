@@ -169,6 +169,18 @@ refuse_with() {
 invoke "${valid[@]}" || fail 'the valid call was refused'
 [[ -e $ADAPTER_LOG ]] || fail 'the valid call did not reach the adapter'
 
+managed=(suite --managed-server --suite demo --checkout "$co" --keep "$co/.playtest/keep" --report "$co/.playtest/rep"
+  --server-port 30814 --server-log "$co/.playtest/server.log" --stage "$co/scripts/server")
+invoke "${managed[@]}" || fail 'managed suite was refused'
+managed_run=$(sed -n 's/^arg=\(demo-[0-9]\{8\}-[0-9]\{6\}-[0-9a-f]\{6\}\)$/\1/p' "$ADAPTER_LOG" | sort -u)
+[[ -n $managed_run ]] || fail 'managed suite did not generate a run ID'
+grep -Fxq 'arg=--managed-server' "$ADAPTER_LOG" || fail 'the managed flag did not reach the conductor'
+grep -Fxq "arg=arcade-$managed_run-server.service" "$ADAPTER_LOG" || fail 'the managed unit did not derive from the run ID'
+expect_refusal "${managed[@]}" --server-unit test-server
+expect_refusal "${managed[@]}" --managed-server
+expect_refusal sign-in --checkout "$co" --managed-server
+expect_refusal game --checkout "$co" --managed-server --server-port 30814 --server-log "$co/.playtest/server.log"
+
 for bad in 'a b' 'a-b' '' 'a/b'; do refuse_with --suite "$bad"; done
 for bad in abc "${sha:0:39}" "${sha^^}" 'v' 'x1.0' "${sha}0"; do refuse_with --sha "$bad"; done
 for bad in 0 65536 abc '' 1e3 '-1'; do refuse_with --server-port "$bad"; done

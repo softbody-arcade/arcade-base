@@ -62,7 +62,12 @@ local function write(path, text, append)
 end
 
 local function listener(port, pid)
-  return ('LISTEN 0 128 *:%d *:* users:(("launcher",pid=%d,fd=5))\n'):format(port, pid)
+  return ('tcp LISTEN 0 128 *:%d *:* users:(("launcher",pid=%d,fd=5))\n'):format(port, pid)
+end
+
+local function serverListeners(port, pid)
+  return ('tcp LISTEN 0 128 127.0.0.1:%d *:* users:(("BeamMP-Server",pid=%d,fd=5))\n'
+    .. 'udp UNCONN 0 0 127.0.0.1:%d *:* users:(("BeamMP-Server",pid=%d,fd=6))\n'):format(port, pid, port, pid)
 end
 
 local function pair(game, peer, port, ephemeral)
@@ -81,7 +86,7 @@ local function fixture(declaration, managed)
   local ownPort = managed and 4450 or 4444
   local extra, third, runDir = home .. '/slot1/current', home .. '/slot2/current', dir .. '/report'
   fsCommand({'mkdir','-p',own,extra,third,home .. '/slot1/launcher',home .. '/slot2/launcher',home .. '/primary/launcher/guest',runDir})
-  local f = {time=0, epoch=1800000000, listeners=listener(30814, 77) .. listener(ownPort, 11) .. listener(4446, 21)
+  local f = {time=0, epoch=1800000000, listeners=serverListeners(30814, 77) .. listener(ownPort, 11) .. listener(4446, 21)
       .. listener(4448, 31),
     connections=pair(10,11,ownPort,52010) .. pair(20,21,4446,52020) .. pair(30,31,4448,52030), active=true, jobs={},
     calls={}, alive={}, roots={first=own,second=extra,third=third}, records={}, firstBoxes={}, prepared={},
@@ -113,7 +118,7 @@ local function fixture(declaration, managed)
       f.ssCalls = f.ssCalls + 1
       if f.hangSs then return filesystem.run({'sh','-c','trap "" TERM; sleep 30'}, limit, grace) end
       if f.failSs then return false,'ss: failed' end
-      if argv[2] == '-ltnpH' then return true,f.listeners end
+      if argv[2] == '-ltunpH' then return true,f.listeners end
       eq(argv[2], '-tnpH')
       return true,f.connections
     elseif argv[1] == 'systemctl' then
@@ -344,6 +349,10 @@ local function goTests()
   f.listeners = goodListeners .. listener(4445,99)
   noGo()
   f.listeners = goodListeners:gsub('pid=77,','pid=99,')
+  noGo()
+  f.listeners = goodListeners .. listener(30814,77)
+  noGo()
+  f.listeners = goodListeners:gsub('udp UNCONN [^\n]+\n','')
   noGo()
   f.listeners = goodListeners:gsub('pid=11,','pid=99,')
   noGo()
@@ -872,11 +881,11 @@ end
 
 local function ownershipTests()
   local limits = {}
-  local rows = {listen=listener(4444,11), conn=pair(10,11,4444,52010)}
+  local rows = {listen=serverListeners(4444,11), conn=pair(10,11,4444,52010)}
   local spy = {}
   function spy.run(argv, limit)
     limits[#limits + 1] = {argv[1], limit}
-    if argv[1] == 'ss' then return true, argv[2] == '-ltnpH' and rows.listen or rows.conn end
+    if argv[1] == 'ss' then return true, argv[2] == '-ltunpH' and rows.listen or rows.conn end
     if argv[1] == 'systemctl' then return true, 'ActiveState=active\nMainPID=11\nControlGroup=/unit/x\n' end
     error('unexpected ' .. argv[1])
   end
@@ -1011,7 +1020,7 @@ local function round4Tests()
     local f = verified()
     f.connections = foreign
     f:tick()
-    f.listeners = f.listeners .. 'LISTEN 0 4096 0.0.0.0:4445 0.0.0.0:*\n'
+    f.listeners = f.listeners .. 'tcp LISTEN 0 4096 0.0.0.0:4445 0.0.0.0:*\n'
     f:tick()
     assert(not f.ctl.failed,'an unowned listener row is not a foreign sample: ' .. tostring(f.ctl.failed))
     eq(f.ctl.clients.first.badSamples,1)
