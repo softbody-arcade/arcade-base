@@ -198,13 +198,18 @@ local function newWorld(o)
       eq(argv[2], '--user')
       if argv[3] == 'show' then
         eq(argv[#argv], w.serverUnit)
+        if w.serverStopAttempted and w.afterStopState == 'unknown' then
+          return false, 'user manager temporarily unavailable', 1
+        end
         if not w.serverOwner and not w.foreign then
           return true, 'Id=' .. w.serverUnit .. '\nLoadState=not-found\n', 0
         end
         local description = w.foreign and 'Foreign service' or 'Arcade playtest server ' .. w.serverOwner
+        local binding = w.badServerBinding or w.conductorUnit
+        local active = w.serverStopAttempted and w.afterStopState or w.unitState or 'active'
         return true, 'Id=' .. w.serverUnit .. '\nLoadState=loaded\nTransient=yes\nRemainAfterExit=yes\nCollectMode=inactive\nDescription='
-          .. description .. '\nBindsTo=' .. w.conductorUnit .. '\nAfter=' .. w.conductorUnit
-          .. ' other.service\nActiveState=' .. (w.unitState or 'active')
+          .. description .. '\nBindsTo=' .. binding .. '\nAfter=' .. w.conductorUnit
+          .. ' other.service\nActiveState=' .. active
           .. '\nMainPID=77\nControlGroup=/unit/server\n', 0
       end
       if argv[3] == 'reset-failed' then
@@ -219,7 +224,8 @@ local function newWorld(o)
       if argv[5] == w.serverUnit then
         if w.failServerStop then return false, 'busy', 1 end
         if w.replaceAfterStop then w.foreign = true end
-        if w.unitState ~= 'failed' then w.serverOwner = nil end
+        w.serverStopAttempted = true
+        if w.unitState ~= 'failed' and not w.afterStopState then w.serverOwner = nil end
       end
       if w.systemctl then return w.systemctl(w, argv[5]) end
       return true, '', 0
@@ -671,6 +677,46 @@ local function managedServerTests()
   eq(#w.installs, 0)
 
   w, stop = setup()
+  w.badServerBinding = ''
+  stage = w.stage
+  w.stage = function(self, argv, limit)
+    stage(self, argv, limit)
+    return false, 'stage failed after starting a unit without BindsTo', 2
+  end
+  eq(w:go(), 1)
+  eq(w:count(stop), 1, 'a matching ownership claim authorizes cleanup after an incorrect stage')
+  eq(#state.unfinished(w.stateDir), 0)
+
+  w, stop = setup()
+  w.badServerBinding = 'another-conductor.service'
+  stage = w.stage
+  w.stage = function(self, argv, limit)
+    stage(self, argv, limit)
+    error('conductor interrupted after starting a unit bound to another service')
+  end
+  eq(w:go(), 1)
+  eq(w:go({'--recover', w.run}), 0)
+  eq(w:count(stop), 1, 'recovery stops an owned unit despite the incorrect BindsTo')
+  eq(#state.unfinished(w.stateDir), 0)
+
+  for _, status in ipairs({'active', 'deactivating', 'unknown'}) do
+    w, stop = setup()
+    w.afterStopState = status
+    stage = w.stage
+    w.stage = function(self, argv, limit)
+      stage(self, argv, limit)
+      return false, 'stage failed after starting the unit', 2
+    end
+    eq(w:go(), 1)
+    eq(w:count(stop), 1)
+    eq(#state.unfinished(w.stateDir), 1, 'cleanup must retain the claim with post-stop status ' .. status)
+    w.afterStopState = nil
+    eq(w:go({'--recover', w.run}), 0)
+    eq(w:count(stop), 2)
+    eq(#state.unfinished(w.stateDir), 0)
+  end
+
+  w, stop = setup()
   w.unitState = 'failed'
   w.failServerStop = true
   eq(w:go(), 1)
@@ -687,12 +733,18 @@ local function managedServerTests()
   eq(w:count(stop), 1)
   eq(w:count('reset-failed:' .. w.serverUnit), 0, 'replacement must be rechecked before reset-failed')
 
-  for _, invalid in ipairs({'wildcard', 'missing UDP', 'foreign PID', 'foreign unit'}) do
+  for _, invalid in ipairs({'wildcard', 'missing UDP', 'foreign PID', 'foreign unit', 'bad binding'}) do
     w, stop = setup()
     stage = w.stage
     w.stage = function(self, argv, limit)
       local ok, text, code = stage(self, argv, limit)
-      if invalid == 'foreign unit' then self.foreign = true else self.socket = invalid end
+      if invalid == 'foreign unit' then
+        self.foreign = true
+      elseif invalid == 'bad binding' then
+        self.badServerBinding = 'another-conductor.service'
+      else
+        self.socket = invalid
+      end
       return ok, text, code
     end
     eq(w:go(), 1, invalid)

@@ -123,9 +123,8 @@ function Ownership:serverUnitStatus(claim)
   if not p or not p.Id or not p.LoadState then return 'unknown' end
   if p.Id ~= claim.name then return 'foreign' end
   if p.LoadState == 'not-found' then return 'absent' end
-  if p.LoadState ~= 'loaded' or p.Transient ~= 'yes' or p.RemainAfterExit ~= 'yes' or p.CollectMode ~= 'inactive'
-    or p.Description ~= 'Arcade playtest server ' .. claim.owner or p.BindsTo ~= claim.conductor
-    or not hasUnit(p.After, claim.conductor) then return 'foreign' end
+  if p.LoadState ~= 'loaded' or not p.Transient or not p.Description then return 'unknown' end
+  if p.Transient ~= 'yes' or p.Description ~= 'Arcade playtest server ' .. claim.owner then return 'foreign' end
   return 'owned', p
 end
 
@@ -136,11 +135,14 @@ function Ownership:stopServer(claim)
   local ok, text = self.sys.run({'systemctl', '--user', 'stop', '--', claim.name}, 60)
   if not ok then return false, text end
   local after, p = self:serverUnitStatus(claim)
-  if after == 'unknown' then return false, 'cannot verify the managed server after stopping it' end
   if after == 'owned' and p.ActiveState == 'failed' then
-    return self.sys.run({'systemctl', '--user', 'reset-failed', '--', claim.name}, LIMIT, GRACE)
+    ok, text = self.sys.run({'systemctl', '--user', 'reset-failed', '--', claim.name}, LIMIT, GRACE)
+    if not ok then return false, text end
+    after, p = self:serverUnitStatus(claim)
   end
-  return true, after
+  if after == 'absent' or after == 'foreign' then return true, after end
+  if after == 'owned' and p.ActiveState == 'inactive' then return true end
+  return false, 'cannot confirm the managed server stopped (state ' .. (p and p.ActiveState or 'unknown') .. ')'
 end
 
 local function unitOwnsPid(self, properties, pid)
@@ -177,6 +179,8 @@ function Ownership:serverOk(unit, port, claim)
     local status
     status, properties = self:serverUnitStatus(claim)
     if status ~= 'owned' then return false end
+    if properties.RemainAfterExit ~= 'yes' or properties.CollectMode ~= 'inactive'
+      or properties.BindsTo ~= claim.conductor or not hasUnit(properties.After, claim.conductor) then return false end
   else
     properties = unitProperties(self, unit)
   end

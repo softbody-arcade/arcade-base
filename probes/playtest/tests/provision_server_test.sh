@@ -55,7 +55,11 @@ fresh="$work/checkout with spaces/.testserver"
 cmp "$TEST_RELEASE" "$fresh/BeamMP-Server"
 [[ -x $fresh/BeamMP-Server && -d $fresh/Resources/Server && -d $fresh/Resources/Client && -f $fresh/.arcade-playtest-server ]] || fail 'incomplete managed layout'
 python3 - "$fresh/ServerConfig.toml" <<'PY'
-import sys, tomllib
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 with open(sys.argv[1], 'rb') as config:
     general = tomllib.load(config)['General']
 assert general['IP'] == '127.0.0.1'
@@ -116,6 +120,15 @@ count=$(wc -l < "$TEST_DOWNLOAD_LOG")
 [[ $(ARCADE_BEAMMP_SERVER="$installed" provision "$work/from-installed") == $'port=30814\nmanaged=yes' ]] || fail 'compatible installed source was not used'
 cmp "$installed" "$work/from-installed/BeamMP-Server"
 [[ $(wc -l < "$TEST_DOWNLOAD_LOG") == "$count" ]] || fail 'installed source unexpectedly downloaded'
+
+[[ $(provision "$work/pinned-cache") == $'port=30814\nmanaged=yes' ]] || fail 'cache did not use the initial pin'
+cp "$manifest" "$work/initial-manifest"
+sed -E 's/"sha256":"[0-9a-f]{64}"/"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/' \
+  "$work/initial-manifest" > "$manifest"
+refuse "$work/pinned-cache"
+cmp "$TEST_RELEASE" "$work/pinned-cache/BeamMP-Server"
+[[ $(provision "$work/from-installed") == $'port=30814\nmanaged=yes' ]] || fail 'the upstream digest change invalidated a compatible installed source'
+cp "$work/initial-manifest" "$manifest"
 
 for failure in early digest; do
   TEST_DOWNLOAD=$failure refuse "$work/retry"

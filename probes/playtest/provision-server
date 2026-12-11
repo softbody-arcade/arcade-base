@@ -120,8 +120,18 @@ def validate(directory, asset):
         recorded = json.loads(marker.read_text(encoding='utf-8'))
     except (UnicodeError, json.JSONDecodeError):
         fail(f'invalid managed server marker in {directory}')
-    if recorded != {'version': asset['version'], 'sha256': digest(binary)}:
+    if not isinstance(recorded, dict) or set(recorded) != {'version', 'sha256', 'source'}:
+        fail(f'invalid managed server marker in {directory}')
+    if recorded['version'] != asset['version'] or recorded['sha256'] != digest(binary):
         fail(f'managed {BINARY} version or digest does not match the recorded installation')
+    if recorded['source'] == 'download':
+        if recorded['sha256'] != asset['sha256']:
+            fail(f'managed {BINARY} no longer matches the pinned download digest')
+    elif recorded['source'] == 'installed':
+        if not compatible(binary, asset['version']):
+            fail(f'managed {BINARY} v{asset["version"]} cannot run on this system')
+    else:
+        fail(f'invalid managed server source in {directory}')
     if general.get('Private') is not True or general.get('AllowGuests') is not True or general['AuthKey'] != PLACEHOLDER:
         fail(f'managed {CONFIG} must use private guest defaults')
     for child in ('Client', 'Server'):
@@ -148,7 +158,7 @@ def stage_binary(directory, asset):
         shutil.copyfile(installed, binary)
         binary.chmod(0o700)
         if compatible(binary, asset['version']):
-            return
+            return 'installed'
         binary.unlink()
     if explicit:
         fail(f'ARCADE_BEAMMP_SERVER must name a runnable {BINARY} v{asset["version"]}')
@@ -163,6 +173,7 @@ def stage_binary(directory, asset):
     binary.chmod(0o700)
     if not compatible(binary, asset['version']):
         fail(f'the pinned {BINARY} v{asset["version"]} cannot run on this system')
+    return 'download'
 
 
 def publish(parent_fd, staging, directory):
@@ -199,13 +210,13 @@ def provision(directory, asset):
                 return validate(directory, asset)
             with tempfile.TemporaryDirectory(prefix=f'.{directory.name}.arcade-provision.', dir=directory.parent) as temp:
                 staging = Path(temp)
-                stage_binary(staging, asset)
+                source = stage_binary(staging, asset)
                 for child in ('Client', 'Server'):
                     (staging / 'Resources' / child).mkdir(parents=True, mode=0o700)
                 (staging / CONFIG).write_text(
                     f'[General]\nName = "Arcade local playtest"\nIP = "{LOOPBACK}"\nPort = {PORT}\n'
                     f'Private = true\nAllowGuests = true\nAuthKey = "{PLACEHOLDER}"\n', encoding='utf-8')
-                marker = {'version': asset['version'], 'sha256': digest(staging / BINARY)}
+                marker = {'version': asset['version'], 'sha256': digest(staging / BINARY), 'source': source}
                 (staging / MARKER).write_text(json.dumps(marker) + '\n', encoding='utf-8')
                 ready = validate(staging, asset)
                 if directory.parent.resolve() != directory.parent or not os.path.samestat(directory.parent.stat(), os.fstat(parent_fd)):

@@ -21,7 +21,7 @@ Single-client suites work as before: see [probes/playtest/README.md](../probes/p
 
 ## Private test server
 
-Run `probes/playtest/provision-server <test-directory>` with an existing parent directory. The helper prints two lines, `port=<decimal>` and `managed=<yes|no>`. A missing directory gets a private, guest-enabled BeamMP server with a local placeholder key and a loopback bind. The helper publishes the binary, config and resource folders together. It verifies the managed binary on reuse.
+Run `probes/playtest/provision-server <test-directory>` with an existing parent directory. The helper prints two lines, `port=<decimal>` and `managed=<yes|no>`. A missing directory gets a private, guest-enabled BeamMP server with a local placeholder key and a loopback bind. The helper publishes the binary, config and resource folders together. On reuse, it checks the recorded digest and validates downloaded binaries against the current pin.
 
 Automatic provisioning supports Linux x86-64 on systems that can run the pinned BeamMP release. Use Python 3.11 or newer, or a Python 3.9+ installation with `tomli` available. Set `ARCADE_BEAMMP_SERVER` to an installed executable of the pinned version to use it. The helper also checks for that version on `PATH` and uses `curl` to download the pinned release if no compatible installation is available. The [server asset manifest](../probes/playtest/server-assets.json) records the release, platform and SHA-256 digest.
 
