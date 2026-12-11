@@ -1,0 +1,14 @@
+{
+  "domElement": "<arcade-playtest></arcade-playtest>",
+  "name": "Arcade Playtest",
+  "types": ["ui.apps.categories.info"],
+  "description": "Playtest progress and questions.",
+  "css": {"left":"2em", "top":"10em", "width":"22em", "height":"20em", "min-width":"12em", "min-height":"6em"},
+  "author": "Softbody Arcade",
+  "version": "1.0",
+  "directive": "arcadePlaytest",
+  "vue": true,
+  "category": "Gameplay",
+  "isAuxiliary": false,
+  "interactive": "required"
+}

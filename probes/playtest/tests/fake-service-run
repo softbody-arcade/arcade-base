@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+unset CDPATH
+run=$1 checkout=$2
+shift 3
+recover=("$1" "$2" --recover "$run")
+variables=("PATH=$PATH" "ARCADE_BASE=$ARCADE_BASE" PLAYTEST=1)
+[[ -z ${SHA:-} ]] || variables+=("SHA=$SHA")
+for assignment in ${FAKE_SERVICE_ENV:-}; do variables+=("$assignment"); done
+cd -- "$checkout"
+status=0
+env -i "${variables[@]}" "$@" || status=$?
+env -i "${variables[@]}" "${recover[@]}" || true
+exit "$status"

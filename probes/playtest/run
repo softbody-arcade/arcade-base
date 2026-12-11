@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+unset CDPATH ARCADE_TEST_MODE ARCADE_PASSWD_HOME
+
+refuse() {
+  printf 'run: %s\n' "$1" >&2
+  exit 1
+}
+
+for argument in "$@"; do
+  [[ $argument != *'$('* ]] || refuse 'an argument contains $('
+done
+
+(($# >= 1)) || refuse 'usage: run suite|game|sign-in|stop ...'
+mode=$1
+shift
+
+[[ -n ${ARCADE_BASE:-} && $ARCADE_BASE == /* ]] || refuse 'ARCADE_BASE must be an absolute path'
+self=$(realpath -e -- "${BASH_SOURCE[0]}") || refuse 'cannot resolve this script'
+expected=$(realpath -e -- "$ARCADE_BASE/probes/playtest/run" 2>/dev/null) || refuse 'ARCADE_BASE has no probes/playtest/run'
+[[ $self == "$expected" ]] || refuse 'ARCADE_BASE does not point at the base this script belongs to'
+base=$ARCADE_BASE
+
+if [[ $mode == stop ]]; then
+  (($# == 0)) || refuse 'usage: run stop'
+  exec "$base/probes/playtest/clients" own-stop
+fi
+[[ $mode == suite || $mode == game || $mode == sign-in ]] || refuse 'usage: run suite|game|sign-in|stop ...'
+
+declare -A given=()
+stage_args=()
+managed_server=false
+while (($#)); do
+  option=$1
+  case $option in
+    --suite | --checkout | --keep | --report | --server-port | --server-unit | --server-log | --stage | --sha)
+      (($# >= 2)) || refuse "$option: missing value"
+      [[ -z ${given[$option]:-} ]] || refuse "$option: given twice"
+      given[$option]=$2
+      shift 2 ;;
+    --stage-arg)
+      (($# >= 2)) || refuse "$option: missing value"
+      stage_args+=("$2")
+      shift 2 ;;
+    --managed-server)
+      ! $managed_server || refuse '--managed-server: given twice'
+      managed_server=true
+      shift ;;
+    *) refuse "unknown option: $option" ;;
+  esac
+done
+
+[[ -n ${given[--checkout]:-} ]] || refuse 'missing --checkout'
+if $managed_server; then
+  [[ $mode == suite ]] || refuse '--managed-server is valid only for suite'
+  [[ ! -v given[--server-unit] ]] || refuse '--managed-server supplies its own server unit'
+else
+  [[ $mode == sign-in || -n ${given[--server-unit]:-} ]] || refuse 'missing --server-unit'
+fi
+if [[ $mode == sign-in ]]; then
+  ((${#given[@]} == 1 && ${#stage_args[@]} == 0)) || refuse 'sign-in accepts only --checkout'
+else
+  for required in --server-port --server-log; do
+    [[ -n ${given[$required]:-} ]] || refuse "missing $required"
+  done
+fi
+if [[ $mode == suite ]]; then
+  for required in --suite --keep --report --stage; do
+    [[ -n ${given[$required]:-} ]] || refuse "missing $required"
+  done
+else
+  for forbidden in --suite --keep --report --stage --sha; do
+    [[ -z ${given[$forbidden]:-} ]] || refuse "$forbidden is not valid for $mode"
+  done
+  ((${#stage_args[@]} == 0)) || refuse "--stage-arg is not valid for $mode"
+fi
+
+suite=${given[--suite]:-}
+sha=${given[--sha]:-}
+port=${given[--server-port]:-}
+unit=${given[--server-unit]:-}
+if [[ $mode == suite ]]; then
+  [[ $suite =~ ^[A-Za-z0-9_]+$ ]] || refuse 'invalid suite name'
+  [[ -z $sha || $sha =~ ^[0-9a-f]{40}$ || $sha =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] || refuse 'invalid --sha'
+fi
+if [[ $mode != sign-in ]]; then
+  [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || refuse 'invalid server port'
+  $managed_server || [[ $unit =~ ^[A-Za-z0-9_.-]+$ ]] || refuse 'invalid server unit'
+fi
+[[ -d ${given[--checkout]} ]] || refuse 'checkout is not an existing directory'
+checkout=$(realpath -e -- "${given[--checkout]}") || refuse 'cannot resolve the checkout'
+
+inside() {
+  local resolved
+  resolved=$(realpath -m -- "$2") || refuse "cannot resolve $1"
+  [[ $resolved == "$checkout"/* ]] || refuse "$1 is outside the checkout"
+  printf '%s\n' "$resolved"
+}
+if [[ $mode != sign-in ]]; then log=$(inside --server-log "${given[--server-log]}"); fi
+if [[ $mode == suite ]]; then
+  stage=$(inside --stage "${given[--stage]}")
+  keep=$(inside --keep "${given[--keep]}")
+  report=$(inside --report "${given[--report]}")
+fi
+
+luajit=$(command -v luajit) || refuse 'luajit is not installed'
+luajit=$(realpath -e -- "$luajit") || refuse 'cannot resolve luajit'
+main=$base/probes/playtest/conductor/main.lua
+[[ -f $main ]] || refuse 'the conductor is missing'
+
+id=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
+run=${suite:-$mode}-$(date +%Y%m%d-%H%M%S)-$id
+
+args=("$mode" --run "$run" --checkout "$checkout")
+if [[ $mode != sign-in ]]; then
+  if $managed_server; then
+    unit=arcade-$run-server.service
+    args+=(--managed-server)
+  fi
+  args+=(--server-port "$port" --server-unit "$unit" --server-log "$log")
+fi
+if [[ $mode == suite ]]; then
+  args+=(--suite "$suite" --keep "$keep" --report "$report" --stage "$stage")
+  for value in "${stage_args[@]}"; do args+=(--stage-arg "$value"); done
+  [[ -z $sha ]] || args+=(--sha "$sha")
+fi
+
+export ARCADE_BASE=$base
+if [[ -n $sha ]]; then export SHA=$sha; else unset SHA; fi
+adapter=${ARCADE_SERVICE_RUN:-$base/probes/playtest/lib/service-run}
+exec "$adapter" "$run" "$checkout" -- "$luajit" "$main" "${args[@]}"

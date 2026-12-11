@@ -280,7 +280,7 @@ case "$*" in
   "release edit "*) echo false > "$state/draft" ;;
   "release create "*) [[ " $* " == *" --verify-tag "* && -f $state/refs/tags/$3 ]] || exit 1; mkdir -p "$state/release"; echo false > "$state/draft"; echo false > "$state/pre"; printf '%s\n' "$@" > "$state/created" ;;
   "api --paginate repos/test/repo/milestones"*) echo 7 ;;
-  "api --method PATCH repos/test/repo/milestones/7"*) touch "$state/milestone-closed" ;;
+  "api --method PATCH repos/test/repo/milestones/7 -f state=closed") touch "$state/milestone-closed" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -333,6 +333,38 @@ PUB_STATE="$state" GH_REPO=test/repo PATH="$pub/bin:$PATH" "$ROOT/scripts/publis
 echo $? > "$tmp/status"
 set -e
 check "publish refuses a missing commit" '[[ $(cat "$tmp/status") == 1 && ! -e $state/log ]]'
+
+state="$pub/leading-zero"; mkdir -p "$state"
+set +e
+PUB_STATE="$state" GH_REPO=test/repo PATH="$pub/bin:$PATH" "$ROOT/scripts/publish-release" 01.2.3 "$sha" > "$tmp/out" 2>&1
+echo $? > "$tmp/status"
+set -e
+check "publish refuses a version with a leading zero" '[[ $(cat "$tmp/status") == 1 && ! -e $state/log ]]'
+
+select_script="$tmp/select.sh"
+extract_select() {
+  awk '/^      - id: select$/ {found = 1} found && /^        run: \|$/ {inrun = 1; next} inrun && /^ *$/ {blank = blank substr($0, 11) "\n"; next} inrun && /^          / {printf "%s", blank; blank = ""; print substr($0, 11); next} inrun {exit}' "$1"
+}
+extract_select "$ROOT/.github/workflows/release.yml" > "$select_script"
+printf '%s\n' '      - id: select' '        run: |' '          echo one' '' '            ' '          echo two' '      - id: next' '        run: echo three' > "$tmp/select-fixture.yml"
+check "the select extraction keeps blank lines and their spaces" '[[ $(extract_select "$tmp/select-fixture.yml") == $'"'"'echo one\n\n  \necho two'"'"' ]]'
+select_run() {
+  set +e
+  : > "$tmp/output"
+  rm -rf "$tmp/select-state" && mkdir -p "$tmp/select-state"
+  env "$@" PUB_STATE="$tmp/select-state" GITHUB_OUTPUT="$tmp/output" GITHUB_REPOSITORY=test/repo PATH="$pub/bin:$PATH" bash -euo pipefail "$select_script" > "$tmp/out" 2>&1
+  echo $? > "$tmp/status"
+  set -e
+}
+check "the workflow's select step was extracted" 'grep -q "GITHUB_OUTPUT" "$select_script"'
+select_run GITHUB_EVENT_NAME=pull_request HEAD_REF=release/1.2.3 MERGE_SHA="$sha"
+check "select picks the version of a release branch" '[[ $(cat "$tmp/status") == 0 ]] && grep -qx "version=1.2.3" "$tmp/output" && grep -qx "sha=$sha" "$tmp/output"'
+select_run GITHUB_EVENT_NAME=pull_request HEAD_REF=feature/x MERGE_SHA="$sha"
+check "select skips a branch that isn't a release" '[[ $(cat "$tmp/status") == 0 && ! -s $tmp/output ]]'
+select_run GITHUB_EVENT_NAME=pull_request HEAD_REF=release/01.2.3 MERGE_SHA="$sha"
+check "select refuses a release branch with a leading zero" '[[ $(cat "$tmp/status") != 0 && ! -s $tmp/output ]]'
+select_run GITHUB_EVENT_NAME=workflow_dispatch VERSION=01.2.3
+check "select refuses a manual version with a leading zero" '[[ $(cat "$tmp/status") != 0 && ! -s $tmp/output ]] && grep -q "Expected version x.y.z" "$tmp/out" && [[ ! -s $tmp/select-state/log ]]'
 
 if ((failures)); then
   echo "$failures release checks failed"

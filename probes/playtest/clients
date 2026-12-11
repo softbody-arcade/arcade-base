@@ -1,0 +1,1101 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+unset CDPATH
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+source "$here/lib/clients-common.sh"
+source "$here/lib/discovery.sh"
+my_uid=$(id -u) || refuse id 'cannot read the account id'
+
+usage() {
+  refuse "${1:-clients}" 'usage: clients ports <k> | create <name> <k> | check <name> | prepare <name> <run> [<suite>] | primary-prepare [--port <port>] | start <name> --slot <k> --launch <id> --unit-prefix <p> [--bind-to <unit>] | stop <name> --unit-prefix <p> | stop-all | primary-preflight --port <port> | primary-start --launch <id> --owner <id> --port <port> --auth <mode> --bind-to <unit> [--sign-in] | primary-stop --launch <id> --owner <id> | own-check | own-start --launch <id> | own-stop'
+}
+
+slot_ports() {
+  [[ $1 == 1 || $1 == 2 ]] || refuse "$1" 'expected slot 1 or 2'
+  launcher=$((4444 + 2 * $1))
+  second=$((launcher + 1))
+  mcp=$((29400 + 20 * ($1 - 1)))
+}
+
+ensure_dir() {
+  check_destination "$1"
+  [[ ! -e $1 || -d $1 ]] || refuse "$1" 'expected a directory'
+  mkdir -p -- "$1" || refuse "$1" 'cannot create directory'
+}
+
+check_file() {
+  check_destination "$1"
+  [[ ! -e $1 || -f $1 ]] || refuse "$1" 'expected a regular file'
+}
+
+replace_file() (
+  local file=$1 temp
+  shift
+  check_file "$file"
+  check_destination "${file%/*}/.arcade-write.XXXXXXXX"
+  temp=$(mktemp -- "${file%/*}/.arcade-write.XXXXXXXX") || refuse "$file" 'cannot create temporary file'
+  trap 'rm -f -- "$temp"' EXIT
+  check_destination "$temp"
+  "$@" > "$temp" || refuse "$file" 'cannot write contents'
+  check_file "$file"
+  mv -fT -- "$temp" "$file" || refuse "$file" 'cannot replace file'
+)
+
+seed_settings() {
+  local source=$1 target=$2 entry dest
+  (cd -- "$source" && find . -mindepth 1 \( -path ./cloud -o -path ./arcade-playtest \) -prune -o -printf '%P\0') |
+    while IFS= read -r -d '' entry; do
+      case $entry in settings.json|beammp/config.json) continue ;; esac
+      dest=$target/$entry
+      entry=$source/$entry
+      if [[ -d $entry ]]; then
+        ensure_dir "$dest"
+      elif [[ -f $entry ]]; then
+        check_file "$dest"
+        if [[ ! -e $dest ]]; then replace_file "$dest" cat -- "$entry"; fi
+      else
+        refuse "$entry" 'expected a regular settings file'
+      fi
+    done
+}
+
+game_settings() {
+  local game=$1 port=$2 ip=${3-} input='{}'
+  if [[ -f $game ]]; then input=$(cat -- "$game") || return 1; fi
+  jq -es --argjson port "$port" --arg launcherIp "$ip" '
+    select(length == 1) | .[0] | select(type == "object") | del(.launcherIp) | . + {
+      launcherPort: $port, enableMcp: true,
+      GraphicDisplayModes: "Window", GraphicDisplayResolutions: "1280 720",
+      GraphicOverallQuality: "Lowest", GraphicMeshQuality: "Lowest", GraphicTextureQuality: "Lowest",
+      GraphicLightingQuality: "Lowest", GraphicShaderQuality: "Lowest", GraphicPostfxQuality: "Lowest", GraphicShadowsQuality: "Lowest", GraphicTerrainQuality: "Lowest",
+      GraphicAntialias: 0, fpsLimitBackgroundEnabled: true, fpsLimitBackground: 20
+    } | if $launcherIp == "" then . else .launcherIp = $launcherIp end' <<< "$input"
+}
+
+write_launcher_config() {
+  replace_file "$1/Launcher.cfg" jq -n --argjson port "$launcher" '{Port:$port,Build:"Default",CachingDirectory:"./Resources"}'
+}
+
+primary_prepare() (
+  umask 077
+  local settings=$root/current/settings game=$root/current/settings/settings.json
+  local marker=$root/current/.arcade-client lock
+  check_tree "$root" create
+  ensure_dir "$root"
+  exec {lock}<"$root" || refuse "$root" 'cannot open the primary profile'
+  flock "$lock" || refuse "$root" 'cannot lock the primary profile'
+  check_tree "$root" create
+  check_file "$game"
+  check_file "$marker"
+  ensure_dir "$settings/BeamMP"
+  ensure_dir "$root/launcher/guest"
+  rm -f -- "$marker"
+  replace_file "$game" game_settings "$game" "$launcher" 127.0.0.1
+  write_launcher_config "$root/launcher"
+  write_launcher_config "$root/launcher/guest"
+  replace_file "$marker" printf '%s\n' primary
+)
+
+create_client() {
+  local other=$clients_home/slot$((3 - $1)) settings=$root/current/settings
+  local marker=$root/current/.arcade-client game=$settings/settings.json seed=false
+  local settings_input=$game
+  if [[ ! -f $marker || ! -f $game ]]; then
+    if [[ -d $other/current/settings ]]; then
+      check_tree "$other" create
+      if [[ ! -e $game ]]; then settings_input=$other/current/settings/settings.json; fi
+      check_file "$settings_input"
+      seed=true
+    else
+      printf '%s: first start shows the intro\n' "$name" >&2
+    fi
+  fi
+  ensure_dir "$settings"
+  if $seed; then seed_settings "$other/current/settings" "$settings"; fi
+  ensure_dir "$root/launcher"
+  ensure_dir "$settings/beammp"
+  replace_file "$game" game_settings "$settings_input" "$launcher"
+  replace_file "$settings/beammp/config.json" printf '%s\n' '{"tos":true}'
+  write_launcher_config "$root/launcher"
+  replace_file "$marker" printf '%s\n' "$name"
+}
+
+prepare_client() {
+  local run=$1 suite=${2-} file protocol=$root/current/settings/arcade-playtest
+  local capture=$root/current/screenshots/arcade-playtest/$run
+  local files=(join.json mailbox.json status.json meta.json requests.jsonl outcome.json)
+  [[ -n $run && $run != */* && $run != . && $run != .. ]] || refuse "$run" 'invalid run directory'
+  if (( $# == 2 )); then
+    [[ $suite =~ ^[A-Za-z0-9_]+$ ]] || refuse "$suite" 'invalid suite name'
+    files+=("$suite.txt" "$suite.lines.jsonl")
+  fi
+  for file in "${files[@]}"; do check_file "$protocol/$file"; done
+  ensure_dir "$capture"
+  ensure_dir "$protocol"
+  for file in "${files[@]}"; do replace_file "$protocol/$file" true; done
+}
+
+unit_arg() { printf '%s' "${1//\$/\$\$}"; }
+
+poll_interval=0.5
+launcher_wait=90
+game_wait=60
+own_term_wait=20
+own_port_wait=10
+own_steam_wait=150
+own_join_wait=90
+
+load_timing() {
+  local value
+  [[ ${ARCADE_TEST_MODE:-} == 1 ]] || return 0
+  poll_interval=${ARCADE_CLIENTS_POLL:-$poll_interval}
+  launcher_wait=${ARCADE_CLIENTS_LAUNCHER_WAIT:-$launcher_wait}
+  game_wait=${ARCADE_CLIENTS_GAME_WAIT:-$game_wait}
+  for value in "$poll_interval" "$launcher_wait" "$game_wait"; do
+    [[ $value =~ ^[0-9]+(\.[0-9]+)?$ ]] || refuse "$value" 'invalid wait setting'
+  done
+  if [[ -n ${ARCADE_OWN_TIMEOUT:-} ]]; then
+    [[ $ARCADE_OWN_TIMEOUT =~ ^[0-9]+(\.[0-9]+)?$ ]] || refuse "$ARCADE_OWN_TIMEOUT" 'invalid wait setting'
+    own_term_wait=$ARCADE_OWN_TIMEOUT own_port_wait=$ARCADE_OWN_TIMEOUT
+    own_steam_wait=$ARCADE_OWN_TIMEOUT own_join_wait=$ARCADE_OWN_TIMEOUT
+  fi
+}
+
+now_ms() {
+  local up
+  read -r up _ < /proc/uptime || refuse /proc/uptime 'cannot read the monotonic clock'
+  awk -v seconds="$up" 'BEGIN { printf "%d", seconds * 1000 }'
+}
+
+wait_ms() { awk -v seconds="$1" 'BEGIN { printf "%d", seconds * 1000 }'; }
+
+listener_owners() {
+  local port=$1 line rest found
+  local -a fields
+  while IFS= read -r line; do
+    read -ra fields <<< "$line"
+    (( ${#fields[@]} >= 4 )) && [[ ${fields[3]##*:} == "$port" ]] || continue
+    found=false
+    if [[ $line == *'users:(('* ]]; then
+      rest=${line#*users:(}
+      while [[ $rest =~ \(\"([^\"]*)\",pid=([0-9]+) ]]; do
+        printf '%s\t%s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
+        found=true
+        rest=${rest#*"${BASH_REMATCH[0]}"}
+      done
+    fi
+    if ! $found; then printf '0\tunknown process\n'; fi
+  done <<< "$2"
+}
+
+process_table() {
+  ps -eo pid=,ppid=,comm= || refuse ps 'cannot list processes'
+}
+
+in_tree() {
+  local pid=$1 top=$2 table=$3 child parent rest steps=0
+  local -A parents=()
+  while read -r child parent rest; do parents[$child]=$parent; done <<< "$table"
+  while (( pid > 1 && steps++ < 512 )); do
+    (( pid != top )) || return 0
+    pid=${parents[$pid]:-0}
+  done
+  return 1
+}
+
+main_pid() {
+  local pid
+  pid=$(systemctl --user show -p MainPID --value "$1") || return 1
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+unit_active() { systemctl --user is-active --quiet "$1"; }
+
+stop_unit() {
+  local unit=$1 output state
+  if output=$(systemctl --user stop "$unit" 2>&1); then return 0; fi
+  state=$(systemctl --user is-active "$unit" 2>/dev/null) || true
+  case $state in
+    inactive|failed) return 0 ;;
+  esac
+  printf '%s: %s\n' "$unit" "${output:-cannot stop unit}" >&2
+  return 1
+}
+
+started_units=()
+start_ok=false
+cleanup_start() {
+  local i
+  $start_ok && return 0
+  trap - EXIT
+  for ((i = ${#started_units[@]} - 1; i >= 0; i--)); do
+    if [[ ${name:-} == primary ]]; then stop_primary_unit "${started_units[i]}" || true
+    else stop_unit "${started_units[i]}" || true; fi
+  done
+}
+
+start_unit() {
+  local unit=$1
+  shift
+  local -a options=(--collect)
+  if [[ ${name:-} == primary ]]; then
+    # A failed systemd-run can still have submitted our transient service.
+    started_units+=("$unit")
+    # Keep the name reserved until cleanup verifies and stops this service.
+    options=(--remain-after-exit "--description=$unit_description")
+  fi
+  systemd-run --user "${options[@]}" --unit="$unit" -p 'UnsetEnvironment=ARCADE_TEST_MODE ARCADE_PASSWD_HOME' "${bind_args[@]}" "$@" >&2 ||
+    refuse "$unit" 'cannot start unit'
+  if [[ ${name:-} != primary ]]; then started_units+=("$unit"); fi
+}
+
+client_unit_environment() {
+  local variable
+  env_args=()
+  for variable in PATH DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_DATA_HOME ARCADE_OWN_USER; do
+    [[ -n ${!variable:-} ]] || continue
+    env_args+=("--setenv=$variable=${!variable}")
+  done
+}
+
+discover_client_executables() {
+  native_game=$(discover_game) || exit 1
+  native_launcher=$(discover_launcher) || exit 1
+}
+
+check_ports_free() {
+  local listeners port owners pid holder
+  listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
+  for port in "$launcher" "$second" $(seq "$mcp" $((mcp + 19))); do
+    owners=$(listener_owners "$port" "$listeners")
+    [[ -z $owners ]] && continue
+    IFS=$'\t' read -r pid holder <<< "${owners%%$'\n'*}"
+    refuse "port $port" "already in use by $holder (pid $pid)"
+  done
+}
+
+start_client() {
+  local marker=$root/current/.arcade-client ns_script=$here/lib/clients-ns.sh
+  local launcher_unit=$prefix-$name-launcher game_unit=$prefix-$name-game
+  local deadline listeners owners table main listener_pid holder pid comm parent native_game native_launcher
+  local -a bind_args env_args
+  load_timing
+  [[ -f $marker && ! -L $marker && $(cat -- "$marker") == "$name" ]] || refuse "$marker" 'missing client marker'
+  check_ports_free
+  discover_client_executables
+  client_unit_environment
+  bind_args=()
+  if [[ -n $bind_to ]]; then bind_args=(-p "BindsTo=$bind_to" -p "After=$bind_to"); fi
+  trap cleanup_start EXIT
+  trap 'exit 130' INT TERM
+  start_unit "$launcher_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" launcher "$(unit_arg "$root")" "$launcher" "" "$(unit_arg "$native_launcher")"
+  deadline=$(( $(now_ms) + $(wait_ms "$launcher_wait") ))
+  listener_pid=
+  while :; do
+    unit_active "$launcher_unit" || refuse "$launcher_unit" 'unit stopped before the launcher port opened'
+    listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
+    owners=$(listener_owners "$launcher" "$listeners")
+    if main=$(main_pid "$launcher_unit") && (( main > 0 )) && [[ -n $owners ]]; then
+      table=$(process_table)
+      while IFS=$'\t' read -r pid holder; do
+        if (( pid > 0 )) && in_tree "$pid" "$main" "$table"; then listener_pid=$pid; break; fi
+      done <<< "$owners"
+      [[ -z $listener_pid ]] || break
+    fi
+    if (( $(now_ms) >= deadline )); then
+      if [[ -z $owners ]]; then
+        refuse "port $launcher" "no launcher listener within ${launcher_wait}s"
+      fi
+      IFS=$'\t' read -r pid holder <<< "${owners%%$'\n'*}"
+      refuse "port $launcher" "listener $holder (pid $pid) does not belong to $launcher_unit"
+    fi
+    sleep "$poll_interval"
+  done
+  start_unit "$game_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" game "$(unit_arg "$root")" "$mcp" "$(unit_arg "$launch")" "$(unit_arg "$native_game")"
+  deadline=$(( $(now_ms) + $(wait_ms "$game_wait") ))
+  game_pid=
+  while :; do
+    unit_active "$game_unit" || refuse "$game_unit" 'unit stopped before the game started'
+    if main=$(main_pid "$game_unit") && (( main > 0 )); then
+      table=$(process_table)
+      while read -r pid parent comm; do
+        if in_tree "$pid" "$main" "$table" && managed_game "$pid"; then game_pid=$pid; break; fi
+      done <<< "$table"
+      [[ -z $game_pid ]] || break
+    fi
+    (( $(now_ms) < deadline )) || refuse BeamNG.drive.x64 "no game process in $game_unit within ${game_wait}s"
+    sleep "$poll_interval"
+  done
+  start_ok=true
+  printf 'launcher_pid=%s\ngame_pid=%s\n' "$listener_pid" "$game_pid"
+}
+
+stop_client() {
+  local failed=0 kind
+  for kind in game launcher; do stop_unit "$prefix-$name-$kind" || failed=1; done
+  (( failed == 0 )) || exit 1
+}
+
+stop_all() {
+  local listing unit failed=0 pass
+  listing=$(systemctl --user list-units --plain --no-legend --all --type=service 'arcade-*-slot*-*') ||
+    refuse systemctl 'cannot list units'
+  for pass in games others; do
+    while read -r unit _; do
+      [[ $unit == arcade-*-slot*-* ]] || continue
+      if [[ $unit == *-game.service ]]; then [[ $pass == games ]] || continue; else [[ $pass == others ]] || continue; fi
+      stop_unit "$unit" || failed=1
+    done <<< "$listing"
+  done
+  (( failed == 0 )) || exit 1
+}
+
+own_check() {
+  local own file input check
+  own=$(own_user) || exit 1
+  own=${own%/}
+  [[ -d $own ]] || refuse "$own" 'missing own game folder'
+  [[ -d $own/settings ]] || refuse "$own/settings" 'missing own settings folder'
+  file=$own/settings/settings.json
+  input='{}'
+  if [[ -f $file ]]; then input=$(cat -- "$file") || refuse "$file" 'cannot read settings.json'; fi
+  jq -es 'length == 1 and (.[0] | type) == "object"' <<< "$input" >/dev/null 2>&1 || refuse "$file" 'invalid settings.json'
+  jq -e '(has("launcherPort") | not) or .launcherPort == 4444' <<< "$input" >/dev/null 2>&1 ||
+    refuse "$file" 'launcherPort must be absent or 4444'
+  jq -e '(has("launcherIp") | not) or .launcherIp == "127.0.0.1"' <<< "$input" >/dev/null 2>&1 ||
+    refuse "$file" 'launcherIp must be absent or 127.0.0.1'
+  jq -e '.enableMcp == true' <<< "$input" >/dev/null 2>&1 || refuse "$file" 'enableMcp must be true'
+}
+
+declare -A own_target_start=()
+own_selected_pid= own_selected_start=
+
+read_args() {
+  read_args_words=()
+  mapfile -d '' -t read_args_words < <(proc_args "$1")
+  wait "$!"
+}
+
+valid_args() {
+  local word
+  for word in "${read_args_words[@]}"; do
+    if [[ $word == *$'\t'* || $word == *$'\n'* || $word == *$'\037'* ]]; then
+      printf 'pid %s: control character in the process arguments\n' "$1" >&2
+      return 1
+    fi
+  done
+}
+
+owned_by_me() {
+  local status=0 owner
+  owner=$(proc_uid "$1") || status=$?
+  if (( status == 1 )); then return 1; fi
+  if (( status != 0 )); then printf 'pid %s: cannot read the process owner\n' "$1" >&2; return 2; fi
+  [[ $owner == "$my_uid" ]]
+}
+
+if [[ ${ARCADE_TEST_MODE:-} != 1 ]] || ! declare -F proc_exe >/dev/null; then
+  proc_exe() {
+    local exe
+    exe=$(readlink -- "/proc/$1/exe" 2>/dev/null) || return 1
+    printf '%s\n' "${exe% (deleted)}"
+  }
+fi
+
+main_game() {
+  local first=${read_args_words[0]-} word exe
+  local -a words=("${read_args_words[@]}")
+  local flattened=false count=${#words[@]}
+  while (( count > 1 )) && [[ -z ${words[count - 1]} ]]; do
+    (( count -= 1 ))
+  done
+  if (( count == 1 )) && [[ $first == *' '* ]]; then
+    flattened=true
+    IFS=' ' read -ra words <<< "$first"
+  fi
+  for word in "${words[@]}"; do
+    case ${word,,} in --type=*|-nosteam) return 1 ;; esac
+  done
+
+  if ! $flattened && [[ ${first##*/} == BeamNG.drive.x64 ]]; then
+    return 0
+  fi
+  exe=$(proc_exe "$1") || return 1
+  [[ ${exe##*/} == BeamNG.drive.x64 ]]
+}
+
+own_wrapper() {
+  local want=$1 status=0 executable script
+  owned_by_me "$want" || status=$?
+  if (( status == 1 )); then return 1; fi
+  if (( status != 0 )); then return 2; fi
+  read_args "$want" || status=$?
+  if (( status == 1 )); then return 1; fi
+  if (( status != 0 )); then
+    printf 'pid %s: cannot read the process arguments\n' "$want" >&2
+    return 2
+  fi
+  executable=${read_args_words[0]-}
+  script=${read_args_words[1]-}
+  case ${executable##*/} in
+    beammp-steam) ;;
+    bash|sh|dash) [[ ${script##*/} == beammp-steam ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  valid_args "$want"
+}
+
+wrapper_of() {
+  local -n wrapper_parents=$2
+  local pid=${wrapper_parents[$1]:-0} steps=0 status
+  wrapper_pid= wrapper_launch=
+  while (( pid > 1 && steps++ < 64 )); do
+    status=0
+    own_wrapper "$pid" || status=$?
+    if (( status == 2 )); then return 2; fi
+    if (( status == 0 )); then
+      wrapper_pid=$pid
+      local i
+      for (( i = 0; i + 1 < ${#read_args_words[@]}; i++ )); do
+        if [[ ${read_args_words[i]} == -arcadeLaunch ]]; then wrapper_launch=${read_args_words[i + 1]}; break; fi
+      done
+      return 0
+    fi
+    pid=${wrapper_parents[$pid]:-0}
+  done
+  return 1
+}
+
+own_games() {
+  local table pid parent comm start status child exe
+  local -A parents=()
+  table=$(process_table) || return 1
+  while read -r child parent comm; do [[ -z $child ]] || parents[$child]=$parent; done <<< "$table"
+  while read -r pid parent comm; do
+    [[ -n $pid ]] || continue
+    status=0
+    owned_by_me "$pid" || status=$?
+    if (( status == 1 )); then continue; fi
+    (( status == 0 )) || return 1
+    status=0
+    read_args "$pid" || status=$?
+    if (( status == 1 )); then continue; fi
+    if (( status != 0 )); then
+      if exe=$(proc_exe "$pid") && [[ ${exe##*/} != BeamNG.drive.x64 ]]; then continue; fi
+      printf 'pid %s: cannot read the process arguments\n' "$pid" >&2
+      return 1
+    fi
+    [[ ${#read_args_words[@]} -gt 0 ]] || continue
+    main_game "$pid" || continue
+    if ! valid_args "$pid"; then
+      [[ ${1:-} == lenient ]] || return 1
+      continue
+    fi
+    local own_launch= i
+    if (( ${#read_args_words[@]} > 1 )); then
+      for (( i = 0; i + 1 < ${#read_args_words[@]}; i++ )); do
+        if [[ ${read_args_words[i]} == -arcadeLaunch ]]; then own_launch=${read_args_words[i + 1]}; break; fi
+      done
+    fi
+    status=0
+    start=$(proc_start "$pid") || status=$?
+    if (( status == 1 )); then continue; fi
+    if (( status != 0 )); then printf 'pid %s: cannot read the process start time\n' "$pid" >&2; return 1; fi
+    status=0
+    wrapper_of "$pid" parents || status=$?
+    (( status != 2 )) || return 1
+    if [[ -n $wrapper_pid ]]; then own_launch=$wrapper_launch; fi
+    printf '%s\t%s\t%s\t%s\n' "$pid" "${wrapper_pid:-0}" "$start" "${own_launch:-.}"
+  done <<< "$table"
+  return 0
+}
+
+own_launch_match() {
+  local pid wrapper start launched match=
+  while IFS=$'\t' read -r pid wrapper start launched; do
+    [[ -n $pid && $wrapper != 0 && $launched == "$1" ]] || continue
+    [[ -z $match ]] || return 1
+    printf -v match '%s\t%s\t%s' "$pid" "$wrapper" "$start"
+  done <<< "$2"
+  [[ -n $match ]] || return 1
+  printf '%s\n' "$match"
+}
+
+own_launched() {
+  local games
+  games=$(own_games lenient) || return 2
+  own_launch_match "$1" "$games"
+}
+
+parent_of() {
+  local want=$1 pid parent rest
+  while read -r pid parent rest; do
+    if [[ $pid == "$want" ]]; then printf '%s\n' "$parent"; return 0; fi
+  done <<< "$2"
+  return 1
+}
+
+own_survivors() {
+  local games pid wrapper start launched
+  games=$(own_games lenient) || return 1
+  while IFS=$'\t' read -r pid wrapper start launched; do
+    if [[ -n $pid && ${own_target_start[$pid]-} == "$start" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done <<< "$games"
+  return 0
+}
+
+own_signal() {
+  local signal=$1 target=$2 launch_id=${3:-} games pid wrapper start launched match
+  games=$(own_games lenient) || return 1
+  while IFS=$'\t' read -r pid wrapper start launched; do
+    [[ $pid == "$target" ]] || continue
+    if [[ ${own_target_start[$pid]-} == "$start" ]]; then
+      if [[ -n $launch_id ]]; then
+        match=$(own_launch_match "$launch_id" "$games") || return 0
+        [[ ${match%%$'\t'*} == "$pid" ]] || return 0
+      fi
+      arcade_signal "$signal" "$pid" || printf 'pid %s: cannot send %s\n' "$pid" "$signal" >&2
+    else
+      printf 'pid %s: process identity changed, not sending %s\n' "$pid" "$signal" >&2
+    fi
+    return 0
+  done <<< "$games"
+  return 0
+}
+
+own_stop_targets() {
+  local deadline survivors listeners owners holder pid killed=false launch_id=${1:-}
+  for pid in "${!own_target_start[@]}"; do own_signal TERM "$pid" "$launch_id" || return 1; done
+  deadline=$(( $(now_ms) + $(wait_ms "$own_term_wait") ))
+  while :; do
+    survivors=$(own_survivors) || return 1
+    [[ -n $survivors ]] || break
+    if (( $(now_ms) >= deadline )); then
+      for pid in $survivors; do own_signal KILL "$pid" "$launch_id" || return 1; done
+      killed=true
+      break
+    fi
+    sleep "$poll_interval"
+  done
+  if $killed; then
+    deadline=$(( $(now_ms) + $(wait_ms "$own_port_wait") ))
+    while :; do
+      survivors=$(own_survivors) || return 1
+      [[ -n $survivors ]] || break
+      if (( $(now_ms) >= deadline )); then
+        printf 'pid %s: still running after KILL\n' "${survivors//$'\n'/, }" >&2
+        return 1
+      fi
+      sleep "$poll_interval"
+    done
+  fi
+  deadline=$(( $(now_ms) + $(wait_ms "$own_port_wait") ))
+  while :; do
+    listeners=$(ss -ltnpH) || { printf 'ss: cannot list listeners\n' >&2; return 1; }
+    owners=$(listener_owners 4444 "$listeners")
+    [[ -n $owners ]] || return 0
+    if (( $(now_ms) >= deadline )); then
+      IFS=$'\t' read -r pid holder <<< "${owners%%$'\n'*}"
+      printf 'port 4444: still held by %s (pid %s) after the game stopped\n' "$holder" "$pid" >&2
+      return 1
+    fi
+    sleep "$poll_interval"
+  done
+}
+
+own_stop() {
+  local games pid wrapper start launched
+  own_target_start=()
+  games=$(own_games) || return 1
+  while IFS=$'\t' read -r pid wrapper start launched; do
+    [[ -n $pid ]] || continue
+    own_target_start[$pid]=$start
+  done <<< "$games"
+  own_stop_targets
+}
+
+own_stop_launched() {
+  local found pid wrapper start status=0
+  own_target_start=()
+  if [[ -n $own_selected_pid ]]; then
+    own_target_start[$own_selected_pid]=$own_selected_start
+  else
+    found=$(own_launched "$1") || status=$?
+    if (( status == 1 )); then return 0; fi
+    (( status == 0 )) || return 1
+    IFS=$'\t' read -r pid wrapper start <<< "$found"
+    own_target_start[$pid]=$start
+  fi
+  own_stop_targets "$1"
+}
+
+own_paired() {
+  local game=$1 wrapper=$2 listeners owners table pid holder listener_parent conns line local_address peer_address status
+  local -a fields
+  local -a game_ends=()
+  own_reason='no listener on port 4444'
+  listeners=$(ss -ltnpH) || { own_reason='cannot list listeners'; return 2; }
+  owners=$(listener_owners 4444 "$listeners")
+  [[ -n $owners ]] || return 1
+  table=$(process_table) || { own_reason='cannot list processes'; return 2; }
+  conns=$(ss -tnpH) || { own_reason='cannot list connections'; return 2; }
+  while IFS= read -r line; do
+    read -ra fields <<< "$line"
+    (( ${#fields[@]} >= 5 )) && [[ ${fields[0]} == ESTAB && ${fields[4]##*:} == 4444 && $line =~ pid=$game[,\)] ]] || continue
+    game_ends+=("${fields[3]} ${fields[4]}")
+  done <<< "$conns"
+  while IFS=$'\t' read -r pid holder; do
+    listener_parent=$(parent_of "$pid" "$table") || listener_parent=
+    if (( pid <= 0 )) || [[ $listener_parent != "$wrapper" ]]; then
+      own_reason="the listener on port 4444 ($holder, pid $pid) is not a child of the game's Steam wrapper beammp-steam (parent ${listener_parent:-unknown} instead of $wrapper)"
+      continue
+    fi
+    status=0
+    owned_by_me "$pid" || status=$?
+    if (( status == 2 )); then own_reason='cannot read the process owner'; return 2; fi
+    if (( status == 1 )); then
+      own_reason="the listener on port 4444 ($holder, pid $pid) is not owned by this account"
+      continue
+    fi
+    status=0
+    own_wrapper "$wrapper" || status=$?
+    if (( status == 2 )); then own_reason='cannot list processes'; return 2; fi
+    if (( status == 1 )); then
+      own_reason="the game's wrapper (pid $wrapper) is no longer the Steam wrapper beammp-steam"
+      continue
+    fi
+    own_reason="the game (pid $game) has no established connection to the listener on port 4444 ($holder, pid $pid)"
+    while IFS= read -r line; do
+      read -ra fields <<< "$line"
+      (( ${#fields[@]} >= 5 )) && [[ ${fields[0]} == ESTAB && $line =~ pid=$pid[,\)] ]] || continue
+      for peer_address in "${game_ends[@]}"; do
+        read -r local_address peer_address <<< "$peer_address"
+        if [[ ${fields[3]} == "$peer_address" && ${fields[4]} == "$local_address" ]]; then
+          own_listener=$pid
+          return 0
+        fi
+      done
+    done <<< "$conns"
+  done <<< "$owners"
+  return 1
+}
+
+fail_own_start() {
+  own_stop_launched "$launch" || true
+  refuse "$1" "$2"
+}
+
+own_start() {
+  local log offset=0 deadline listeners owners port pid holder found game wrapper running status game_start current
+  load_timing
+  own_check
+  command -v steam >/dev/null || refuse steam 'command not found'
+  command -v systemd-run >/dev/null || refuse systemd-run 'command not found'
+  running=$(own_games) || exit 1
+  if [[ -n $running ]]; then
+    printf 'Closing the running game to restart it for the playtest.\n' >&2
+    own_stop || exit 1
+  fi
+  listeners=$(ss -ltnpH) || refuse ss 'cannot list listeners'
+  for port in 4444 4445; do
+    owners=$(listener_owners "$port" "$listeners")
+    [[ -z $owners ]] && continue
+    IFS=$'\t' read -r pid holder <<< "${owners%%$'\n'*}"
+    refuse "port $port" "already in use by $holder (pid $pid)"
+  done
+  log=$(own_launcher_log) || exit 1
+  if [[ -f $log ]]; then offset=$(stat -c %s -- "$log") || refuse "$log" 'cannot read the log size'; fi
+  systemd-run --user --scope --collect --unit="arcade-own-steam-$launch" -- steam -applaunch 284160 -arcadeLaunch "$launch" </dev/null >/dev/null &
+  disown
+  deadline=$(( $(now_ms) + $(wait_ms "$own_steam_wait") ))
+  while :; do
+    status=0
+    found=$(own_launched "$launch") || status=$?
+    (( status < 2 )) || fail_own_start "$launch" 'cannot list processes'
+    if (( status == 0 )); then
+      IFS=$'\t' read -r game wrapper game_start <<< "$found"
+      own_selected_pid=$game own_selected_start=$game_start
+      break
+    fi
+    if (( $(now_ms) >= deadline )); then
+      printf 'The game did not start through Steam within %ss (launch %s). Check Steam shader processing before retrying.\n' "$own_steam_wait" "$launch" >&2
+      exit 1
+    fi
+    sleep "$poll_interval"
+  done
+  deadline=$(( $(now_ms) + $(wait_ms "$own_join_wait") ))
+  own_listener=
+  while :; do
+    status=0
+    own_paired "$game" "$wrapper" || status=$?
+    if (( status == 0 )); then
+      status=0
+      current=$(own_launched "$launch") || status=$?
+      if (( status != 0 )) || [[ $current != "$found" ]]; then
+        fail_own_start "$game" 'the game process changed before the pairing was accepted'
+      fi
+      break
+    fi
+    if (( status == 2 || $(now_ms) >= deadline )); then fail_own_start "$game" "$own_reason"; fi
+    sleep "$poll_interval"
+  done
+  printf 'game_pid=%s\nlauncher_pid=%s\nlauncher_log_offset=%s\n' "$game" "$own_listener" "$offset"
+}
+
+primary_ports() {
+  launcher=$1
+  [[ $launcher =~ ^[1-9][0-9]{0,4}$ ]] && (( launcher <= 65534 )) || refuse "$launcher" 'invalid launcher port'
+  second=$((launcher + 1))
+  mcp=29440
+}
+
+managed_clients_home() {
+  local home given
+  home=$(account_home) || exit 1
+  given=${ARCADE_CLIENTS_HOME:-$home/.local/share/BeamNG-arcade}
+  [[ /$given/ != */../* && $given != *$'\n'* ]] || refuse "$given" 'invalid managed client path'
+  # Normalize path spelling while retaining symlinks for the destination checks.
+  realpath -ms -- "$given" || refuse "$given" 'cannot resolve the managed client directory'
+}
+
+primary_root() {
+  root=$(managed_clients_home) || exit 1
+  root=${root%/}/primary
+}
+
+primary_preflight() {
+  # Steam may hand off the launch to an unconfined process. Only the native command
+  # executed by clients-ns.sh can currently guarantee the managed mount at startup.
+  discover_client_executables
+  command -v systemd-run >/dev/null || refuse systemd-run 'command not found'
+  check_ports_free
+}
+
+if [[ ${ARCADE_TEST_MODE:-} != 1 ]] || ! declare -F proc_group >/dev/null; then
+  proc_group() {
+    awk -F: '$1 == "0" && $2 == "" || $2 == "name=systemd" {print $3; exit}' "/proc/$1/cgroup" 2>/dev/null
+  }
+fi
+
+declare -A primary_unit=()
+read_primary_unit() {
+  local output key value
+  primary_unit=()
+  output=$(systemctl --user show -p LoadState -p Transient -p Description -p BindsTo -p ControlGroup \
+    -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -- "$1") || return 2
+  while IFS='=' read -r key value; do
+    [[ -z $key ]] || primary_unit[$key]=$value
+  done <<< "$output"
+  [[ -n ${primary_unit[LoadState]-} ]] || return 2
+  [[ ${primary_unit[LoadState]} == loaded && ${primary_unit[Transient]-} == yes &&
+    ${primary_unit[Description]-} == "$unit_description" && ${primary_unit[BindsTo]-} == "$bind_to" ]]
+}
+
+stop_primary_unit() {
+  local status=0
+  read_primary_unit "$1" || status=$?
+  if (( status == 0 )); then
+    stop_unit "$1" || return 1
+    read_primary_unit "$1" || status=$?
+    if (( status == 0 )) && [[ ${primary_unit[ActiveState]-} == failed ]]; then
+      systemctl --user reset-failed -- "$1"
+      return
+    fi
+  fi
+  if (( status == 2 )); then
+    printf '%s: cannot verify managed service ownership\n' "$1" >&2
+    return 1
+  fi
+}
+
+check_primary_startup() {
+  local unit=$1 ready=$2 state
+  read_primary_unit "$unit" || refuse "$unit" "cannot verify service ownership before $ready"
+  state=${primary_unit[ActiveState]-unknown}/${primary_unit[SubState]-unknown}
+  case $state in
+    active/running|activating/*) return 0 ;;
+    *) refuse "$unit" "unit stopped before $ready (state $state, result ${primary_unit[Result]-unknown}, status ${primary_unit[ExecMainStatus]-unknown})" ;;
+  esac
+}
+
+unit_group() {
+  read_primary_unit "$1" || return 1
+  local group=${primary_unit[ControlGroup]-}
+  [[ $group == /* && $group != / ]] || return 1
+  printf '%s\n' "$group"
+}
+
+pid_in_group() {
+  local group
+  [[ $2 == /* && $2 != / ]] && group=$(proc_group "$1") && [[ $group == "$2" || $group == "$2"/* ]]
+}
+
+primary_listener() {
+  local group=$1 listing owners pid holder selected=
+  listing=$(ss -ltnpH) || return 2
+  owners=$(listener_owners "$launcher" "$listing")
+  [[ -n $owners ]] || return 1
+  while IFS=$'\t' read -r pid holder; do
+    if (( pid <= 1 )) || ! pid_in_group "$pid" "$group" || ! owned_by_me "$pid" ||
+      [[ -n $selected && $selected != "$pid" ]]; then return 2; fi
+    selected=$pid
+  done <<< "$owners"
+  printf '%s\n' "$selected"
+}
+
+managed_game() {
+  local pid=$1 exe word i first launch_count=0 profile_count=0 port_count=0
+  owned_by_me "$pid" && read_args "$pid" || return 1
+  exe=$(proc_exe "$pid") || return 1
+  [[ $exe -ef $native_game ]] || return 1
+  first=${read_args_words[0]-}
+  # BeamNG can replace argv with a single string containing the lowercased
+  # switches followed by their values. Match the complete string so spaces in
+  # the executable and profile paths do not change argument boundaries.
+  if [[ $first == "$native_game -nosteam -mcpport -arcadelaunch -userpath $mcp $launch $root" ]]; then
+    for word in "${read_args_words[@]:1}"; do [[ -z $word ]] || return 1; done
+    return 0
+  fi
+  [[ $first -ef $native_game ]] || return 1
+  for (( i = 1; i < ${#read_args_words[@]}; i++ )); do
+    word=${read_args_words[i],,}
+    case $word in
+      --type=*) return 1 ;;
+      -mcpport)
+        [[ ${read_args_words[i+1]-} == "$mcp" ]] || return 1
+        port_count=$((port_count + 1))
+        i=$((i + 1)) ;;
+      -arcadelaunch)
+        [[ ${read_args_words[i+1]-} == "$launch" ]] || return 1
+        launch_count=$((launch_count + 1))
+        i=$((i + 1)) ;;
+      -userpath)
+        [[ ${read_args_words[i+1]-} == "$root" ]] || return 1
+        profile_count=$((profile_count + 1))
+        i=$((i + 1)) ;;
+    esac
+  done
+  (( port_count == 1 && launch_count == 1 && profile_count == 1 ))
+}
+
+find_primary_game() {
+  local group=$1 main pid parent comm table
+  main=$(main_pid "$game_unit") && (( main > 1 )) || return 1
+  table=$(process_table) || return 1
+  while read -r pid parent comm; do
+    [[ -n $pid ]] && in_tree "$pid" "$main" "$table" || continue
+    if pid_in_group "$pid" "$group" && managed_game "$pid"; then
+      printf '%s\n' "$pid"
+      return 0
+    fi
+  done <<< "$table"
+  return 1
+}
+
+primary_start() {
+  local log=$root/launcher offset=0 ns_script=$here/lib/clients-ns.sh
+  local deadline listener_pid listener_start game_pid game_start status current native_game native_launcher
+  local -a bind_args env_args
+  [[ $auth != guest ]] || log=$log/guest
+  log=$log/Launcher.log
+  load_timing
+  primary_preflight
+  if [[ -f $log ]]; then offset=$(stat -c %s -- "$log") || refuse "$log" 'cannot read the log size'; fi
+  bind_args=(-p "BindsTo=$bind_to" -p "After=$bind_to" -p 'KillMode=control-group')
+  client_unit_environment
+  trap cleanup_start EXIT
+  trap 'exit 130' INT TERM
+  start_unit "$launcher_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" launcher "$(unit_arg "$root")" "$launcher" "$auth" "$(unit_arg "$native_launcher")"
+  deadline=$(( $(now_ms) + $(wait_ms "$launcher_wait") ))
+  while :; do
+    check_primary_startup "$launcher_unit" 'the launcher listener opened'
+    status=0
+    listener_pid=$(primary_listener "${primary_unit[ControlGroup]-}") || status=$?
+    (( status != 2 )) || refuse "port $launcher" "launcher listener does not belong to $launcher_unit"
+    if (( status == 0 )) && listener_start=$(proc_start "$listener_pid"); then break; fi
+    (( $(now_ms) < deadline )) || refuse "port $launcher" "no launcher listener within ${launcher_wait}s"
+    sleep "$poll_interval"
+  done
+  start_unit "$game_unit" "${env_args[@]}" -- "$(unit_arg "$ns_script")" game "$(unit_arg "$root")" "$mcp" "$launch" "$(unit_arg "$native_game")"
+  deadline=$(( $(now_ms) + $(wait_ms "$game_wait") ))
+  while :; do
+    check_primary_startup "$launcher_unit" 'the game started'
+    current=$(primary_listener "${primary_unit[ControlGroup]-}") &&
+      [[ $current == "$listener_pid" && $(proc_start "$current") == "$listener_start" ]] ||
+      refuse "port $launcher" 'launcher listener changed while starting the game'
+    check_primary_startup "$game_unit" 'the game started'
+    if game_pid=$(find_primary_game "${primary_unit[ControlGroup]-}") && game_start=$(proc_start "$game_pid") && managed_game "$game_pid" &&
+      [[ $(proc_start "$game_pid") == "$game_start" ]]; then break; fi
+    (( $(now_ms) < deadline )) || refuse "$game_unit" "no matching BeamNG process for $launch and $root/current within ${game_wait}s"
+    sleep "$poll_interval"
+  done
+  start_ok=true
+  printf 'game_pid=%s\ngame_start=%s\nlauncher_pid=%s\nlauncher_start=%s\nlauncher_log_offset=%s\n' \
+    "$game_pid" "$game_start" "$listener_pid" "$listener_start" "$offset"
+}
+
+primary_game_exit() {
+  # With RemainAfterExit, systemd preserves the result until we stop the unit.
+  # The PID can disappear just before the manager records that result.
+  if ! $sign_in; then return 3; fi
+  read_primary_unit "$game_unit" || refuse "$game_unit" 'cannot verify the managed game exit'
+  if [[ ${primary_unit[ActiveState]-} == active ]]; then
+    if [[ ${primary_unit[SubState]-} != exited ]]; then return 4; fi
+    if [[ ${primary_unit[Result]-} == success && ${primary_unit[ExecMainCode]-} == 1 &&
+      ${primary_unit[ExecMainStatus]-} == 0 ]]; then return 3; fi
+  elif [[ ${primary_unit[ActiveState]-} == deactivating ]]; then
+    return 4
+  fi
+  refuse "$game_unit" "managed game exited unsuccessfully (result ${primary_unit[Result]-unknown}, status ${primary_unit[ExecMainStatus]-unknown})"
+}
+
+primary_status() {
+  local status=0 current group
+  current=$(proc_start "$game_pid") || status=$?
+  if (( status == 1 )); then primary_game_exit; return "$?"; fi
+  if [[ $current != "$game_start" ]]; then refuse "pid $game_pid" 'managed game process identity changed'; fi
+  if ! group=$(unit_group "$game_unit") || ! pid_in_group "$game_pid" "$group" ||
+    [[ $(proc_start "$game_pid") != "$game_start" ]]; then
+    status=0
+    proc_start "$game_pid" >/dev/null || status=$?
+    if (( status == 1 )); then primary_game_exit; return "$?"; fi
+    refuse "pid $game_pid" 'managed game process identity changed'
+  fi
+  group=$(unit_group "$launcher_unit") && pid_in_group "$launcher_pid" "$group" &&
+    [[ $(proc_start "$launcher_pid") == "$launcher_start" ]] || refuse "pid $launcher_pid" 'managed launcher process identity changed'
+}
+
+command=${1:-}
+case $command in
+  ports)
+    (( $# == 2 )) || usage "$command"
+    slot_ports "$2"
+    printf 'launcher=%d\nsecond=%d\nmcp=%d\n' "$launcher" "$second" "$mcp"
+    exit 0 ;;
+  primary-preflight)
+    (( $# == 3 )) && [[ $2 == --port ]] || usage "$command"
+    primary_ports "$3"
+    primary_preflight
+    exit 0 ;;
+  primary-start|primary-status|primary-stop)
+    (( $# >= 5 )) && [[ $2 == --launch && $4 == --owner ]] || usage "$command"
+    launch=$3 owner=$5
+    [[ $launch =~ ^([A-Za-z0-9_-]+)-[a-z][a-z0-9_]*-[1-9][0-9]*$ ]] || refuse "$launch" 'invalid managed launch id'
+    bind_to=arcade-playtest-${BASH_REMATCH[1]}.service
+    [[ $owner =~ ^[0-9a-f]{24}$ ]] || refuse "$owner" 'invalid managed service owner'
+    unit_description="Arcade playtest primary $owner"
+    name=primary prefix=arcade-playtest-$launch
+    launcher_unit=$prefix-primary-launcher.service game_unit=$prefix-primary-game.service
+    sign_in=false
+    if [[ $command == primary-stop ]]; then
+      if (( $# == 5 )); then
+        failed=0
+        stop_primary_unit "$game_unit" || failed=1
+        stop_primary_unit "$launcher_unit" || failed=1
+        exit "$failed"
+      fi
+      (( $# == 7 )) && [[ $6 == --unit ]] || usage "$command"
+      case $7 in
+        game) stop_primary_unit "$game_unit" ;;
+        launcher) stop_primary_unit "$launcher_unit" ;;
+        *) usage "$command" ;;
+      esac
+    elif [[ $command == primary-status ]]; then
+      if (( $# == 14 )) && [[ ${14} == --sign-in ]]; then sign_in=true; fi
+      { (( $# == 13 )) || $sign_in; } && [[ $6 == --game-pid && $8 == --game-start && ${10} == --launcher-pid && ${12} == --launcher-start ]] || usage "$command"
+      game_pid=$7 game_start=$9 launcher_pid=${11} launcher_start=${13}
+      for value in "$game_pid" "$game_start" "$launcher_pid" "$launcher_start"; do
+        [[ $value =~ ^[1-9][0-9]*$ ]] || refuse "$value" 'invalid process identity'
+      done
+      primary_status
+    else
+      if (( $# == 12 )) && [[ ${12} == --sign-in ]]; then sign_in=true; fi
+      { (( $# == 11 )) || $sign_in; } && [[ $6 == --port && $8 == --auth && ${10} == --bind-to ]] || usage "$command"
+      primary_ports "$7"
+      auth=$9
+      [[ $auth == guest || $auth == account ]] || refuse "$auth" 'invalid primary authentication'
+      [[ ${11} == "$bind_to" ]] || refuse "${11}" 'invalid conductor service for this launch'
+      primary_root
+      check_tree "$root" run
+      root=$(realpath -e -- "$root") || refuse "$root" 'cannot resolve the primary client folder'
+      primary_start
+    fi
+    exit 0 ;;
+  primary-prepare)
+    launcher=4444
+    if (( $# == 3 )) && [[ $2 == --port ]]; then launcher=$3
+    elif (( $# != 1 )); then usage "$command"
+    fi
+    [[ $launcher =~ ^[1-9][0-9]{0,4}$ ]] && (( launcher <= 65534 )) || refuse "$launcher" 'invalid launcher port'
+    primary_root
+    primary_prepare
+    exit 0 ;;
+  create) (( $# == 3 )) || usage "$command"; slot_ports "$3" ;;
+  check) (( $# == 2 )) || usage "$command" ;;
+  prepare) (( $# == 3 || $# == 4 )) || usage "$command" ;;
+  start|stop|stop-all) ;;
+  own-check|own-stop)
+    (( $# == 1 )) || usage "$command"
+    load_timing
+    if [[ $command == own-check ]]; then own_check; printf 'ok\n'; else own_stop || exit 1; fi
+    exit 0 ;;
+  own-start)
+    (( $# == 3 )) && [[ $2 == --launch ]] || usage "$command"
+    launch=$3
+    [[ $launch =~ ^[A-Za-z0-9_.-]+$ && $launch != . && $launch != .. ]] || refuse "$launch" 'invalid launch id'
+    own_start
+    exit 0 ;;
+  *) usage "$command" ;;
+esac
+if [[ $command == stop-all ]]; then
+  (( $# == 1 )) || usage "$command"
+  stop_all
+  exit 0
+fi
+name=$2
+[[ $name == slot1 || $name == slot2 || $name == primary && ( $command == check || $command == prepare ) ]] ||
+  refuse "$name" 'expected slot1 or slot2'
+if [[ $command == stop ]]; then
+  (( $# == 4 )) && [[ $3 == --unit-prefix ]] || usage "$command"
+  prefix=$4
+  [[ $prefix =~ ^arcade-[A-Za-z0-9_-]+$ ]] || refuse "$prefix" 'invalid unit prefix'
+  stop_client
+  exit 0
+fi
+clients_home=$(managed_clients_home) || exit 1
+root=${clients_home%/}/$name
+check_tree "$root" "$command"
+if [[ $name == primary ]]; then
+  marker=$root/current/.arcade-client
+  [[ -f $marker && ! -L $marker && $(cat -- "$marker") == primary ]] || refuse "$marker" 'missing client marker'
+fi
+if [[ $command == start ]]; then
+  slot= launch= prefix= bind_to=
+  shift 2
+  while (( $# > 0 )); do
+    (( $# >= 2 )) || usage "$command"
+    case $1 in
+      --slot) slot=$2 ;;
+      --launch) launch=$2 ;;
+      --unit-prefix) prefix=$2 ;;
+      --bind-to) bind_to=$2 ;;
+      *) usage "$command" ;;
+    esac
+    shift 2
+  done
+  [[ -n $slot && -n $launch && -n $prefix ]] || usage "$command"
+  slot_ports "$slot"
+  [[ $name == "slot$slot" ]] || refuse "$name" 'name and slot disagree'
+  [[ $launch =~ ^[A-Za-z0-9_.-]+$ && $launch != . && $launch != .. ]] || refuse "$launch" 'invalid launch id'
+  [[ $prefix =~ ^arcade-[A-Za-z0-9_-]+$ ]] || refuse "$prefix" 'invalid unit prefix'
+  [[ -z $bind_to || $bind_to =~ ^[A-Za-z0-9_.@:-]+\.service$ ]] || refuse "$bind_to" 'expected a unit name ending in .service'
+  start_client
+elif [[ $command == create ]]; then
+  [[ $name == "slot$3" ]] || refuse "$name" 'name and slot disagree'
+  create_client "$3"
+else
+  if [[ $command == check ]]; then printf 'ok\n'; else prepare_client "${@:3}"; fi
+fi
